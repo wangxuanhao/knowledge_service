@@ -1550,6 +1550,69 @@ class Repository:
             records = [self._record(row) for row in rows]
         return records
 
+    def ontology_impact_records(self, project_id, target_iris, candidate_names):
+        """Read direct, linked and pending impact inputs for one set of terms."""
+        self.get_project(project_id)
+        with self._lock:
+            rows = self._db.execute('''
+                WITH targets AS (
+                    SELECT ?::text[] AS iris, ?::text[] AS names
+                ), direct AS MATERIALIZED (
+                    SELECT id FROM record_versions CROSS JOIN targets
+                    WHERE project_id=? AND superseded_at IS NULL
+                      AND (read_type=ANY(iris)
+                           OR jsonb_exists_any(payload::jsonb->'properties', iris)
+                           OR jsonb_typeof(payload::jsonb->'properties')='string')
+                )
+                SELECT r.id, r.read_kind AS kind, r.read_type AS type,
+                       r.read_subject_id AS subject_id, r.read_object_id AS object_id,
+                       CASE WHEN hit.record_matches THEN r.payload::json->>'text'
+                       END AS text,
+                       CASE json_typeof(fields.properties)
+                           WHEN 'object' THEN (
+                               SELECT json_agg(key)::text
+                               FROM json_object_keys(fields.properties) AS property(key)
+                               WHERE key=ANY(targets.iris))
+                           WHEN 'array' THEN fields.properties::text
+                           WHEN 'string' THEN fields.properties::text
+                       END AS property_keys,
+                       pending.items
+                FROM record_versions r CROSS JOIN targets
+                CROSS JOIN LATERAL (SELECT r.payload::json->'properties' AS properties) fields
+                CROSS JOIN LATERAL (
+                    SELECT r.id IN (SELECT id FROM direct)
+                       OR (r.read_kind='relation'
+                           AND (r.read_subject_id IN (SELECT id FROM direct)
+                                OR r.read_object_id IN (SELECT id FROM direct))) AS record_matches
+                ) hit
+                LEFT JOIN LATERAL (
+                    SELECT json_agg(candidate)::text AS items
+                    FROM (VALUES (r.payload::json#>'{metadata,review_candidates}'),
+                                 (r.payload::json#>'{metadata,discovery_candidates}')) AS source(items)
+                    CROSS JOIN LATERAL json_array_elements(
+                        CASE WHEN json_typeof(source.items)='array' THEN source.items
+                             ELSE '[]'::json END) AS item(candidate)
+                    WHERE candidate->>'status'='pending'
+                      AND (candidate->>'target_type'=ANY(targets.names)
+                           OR candidate->>'proposed_type'=ANY(targets.names)
+                           OR candidate->>'predicate'=ANY(targets.names))
+                ) pending ON TRUE
+                WHERE r.project_id=? AND r.superseded_at IS NULL
+                  AND (hit.record_matches OR pending.items IS NOT NULL)
+                ORDER BY r.id
+            ''', (target_iris, candidate_names, project_id, project_id)).fetchall()
+        records = []
+        for row in rows:
+            record = dict(row)
+            if keys := record.pop('property_keys'):
+                record['properties'] = json.loads(keys)
+            # JSON preserves the numeric values used to fingerprint anonymous
+            # candidates. Only the matched candidates are needed in this view.
+            if items := record.pop('items'):
+                record['metadata'] = {'review_candidates': json.loads(items)}
+            records.append(record)
+        return records
+
     def timeline_events(self, project_id, limit=100):
         """返回真实的系统时间变更点，而不是人为划分的时间桶。"""
         self.get_project(project_id)
@@ -2008,7 +2071,7 @@ class Repository:
                 'stale_source', 'obsolete source effects; select candidates through current intake')
         attached = context.get('intake_bindings') or []
         if draft['source_kind'] not in {'discovery', 'candidate'} and not attached:
-            return
+            return []
         sources = {} if sources is None else sources
         runs, missing_run = [], None
         for binding in attached:
@@ -2102,6 +2165,7 @@ class Repository:
                         raise OntologyPublicationConflict(
                             'stale_source', 'ontology source candidate changed',
                             details={'candidate_id': candidate_id})
+        return runs
 
     def _recheck_governed_publish(self, prepared):
         project_id, draft_id = prepared['project_id'], prepared['draft_id']
@@ -2147,7 +2211,7 @@ class Repository:
                 _json(prepared.get('validation_report'))):
             raise OntologyPublicationConflict(
                 'validation_changed', 'ontology validation report changed')
-        self._recheck_ontology_publish_source(project_id, draft)
+        runs = self._recheck_ontology_publish_source(project_id, draft)
 
         operations = [row for row in self._ontology_drafts.effective_operations(
             project_id, draft_id, with_evidence=False)
@@ -2173,7 +2237,7 @@ class Repository:
         if supplied_decisions != expected_decisions:
             raise OntologyPublicationConflict(
                 'validation_changed', 'ontology review decision set changed')
-        return draft
+        return draft, {run['id']: run for run in runs}
 
     @staticmethod
     def _provenance_edge(activity_id, source_ref, relation, target_ref, ordinal,
@@ -2264,7 +2328,8 @@ class Repository:
         return ontology_id if value == '__PUBLISHED_ONTOLOGY_ID__' else value
 
 
-    def _apply_ontology_source_effects(self, prepared, draft, ontology, *, verified_records):
+    def _apply_ontology_source_effects(self, prepared, draft, ontology, *,
+                                       verified_records, source_runs):
         plan = prepared.get('source_effect_plan')
         context = draft.get('source_context') or {}
         direct_effect = context.get('publication_effects')
@@ -2291,8 +2356,8 @@ class Repository:
             for entry in entries:
                 child = entry['plan']
                 if child.get('kind') == 'discovery' and child.get('mode') == 'run':
-                    run = self.get_discovery_run(prepared['project_id'], child['run_id'])
-                    if (not run.get('intake_request_hash')
+                    run = source_runs.get(child['run_id'])
+                    if (run is None or not run.get('intake_request_hash')
                             or self._publish_fingerprint(run) != child['expected_run_fingerprint']
                             or current_versions != [tuple(x) for x in child['expected_record_versions']]):
                         raise OntologyPublicationConflict('stale_source', '复合来源依赖已变化')
@@ -2308,12 +2373,12 @@ class Repository:
                 view = {**draft, 'source_kind': entry['source_kind'], 'source_context': context}
                 record_ids.extend(self._apply_single_ontology_source_effects(
                     {**prepared, 'source_effect_plan': entry['plan']}, view, ontology,
-                    discovery_dependencies_verified=True))
+                    verified_run=source_runs.get(entry['effects'].get('discovery_run_id'))))
             return list(dict.fromkeys(record_ids))
         return self._apply_single_ontology_source_effects(prepared, draft, ontology)
 
     def _apply_single_ontology_source_effects(self, prepared, draft, ontology,
-                                             *, discovery_dependencies_verified=False):
+                                             *, verified_run=None):
         """Apply a frozen service plan after transaction-local source rechecks."""
         effects = (draft.get('source_context') or {}).get('publication_effects')
         plan = prepared.get('source_effect_plan')
@@ -2332,11 +2397,12 @@ class Repository:
 
         project_id = prepared['project_id']
         if effect_kind == 'discovery':
-            if not discovery_dependencies_verified or plan.get('mode') != 'run':
+            if verified_run is None or plan.get('mode') != 'run':
                 raise OntologyPublicationConflict('stale_source', 'current intake requires a verified composite plan')
-            self.transition_discovery_run(
+            self._discovery_runs.transition(
                 project_id, plan['run_id'], 'draft_created', 'published',
-                candidate_outcomes=json.loads(_json(plan.get('candidate_outcomes') or [])))
+                candidate_outcomes=plan.get('candidate_outcomes') or [],
+                verified_current=verified_run)
             return []
 
         if effect_kind == 'candidate':
@@ -2474,7 +2540,7 @@ class Repository:
                 return self.get_ontology(
                     prepared['project_id'], existing['result_ontology_id'])
 
-            draft = self._recheck_governed_publish(prepared)
+            draft, source_runs = self._recheck_governed_publish(prepared)
             request = self._ontology_drafts._insert_publish_request(
                 prepared['project_id'], prepared['draft_id'],
                 prepared['idempotency_key'], prepared['request_hash'])
@@ -2510,7 +2576,8 @@ class Repository:
                 metadata, created_at=completed_at,
                 reuse_version=prepared['reuse_version'])
             effect_record_ids = self._apply_ontology_source_effects(
-                prepared, draft, ontology, verified_records=verified_records)
+                prepared, draft, ontology, verified_records=verified_records,
+                source_runs=source_runs)
             self._record_ontology_publish_provenance(
                 prepared, draft, ontology, request, completed_at)
             cursor = self._db.execute(

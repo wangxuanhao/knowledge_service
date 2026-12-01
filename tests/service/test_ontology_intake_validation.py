@@ -229,7 +229,7 @@ class IntakeAggregateValidationTests(unittest.TestCase):
                     for candidate in discovery._materialized_candidate_ids(records)]}
                  for index, records in enumerate(child_records)}
         drafts = SimpleNamespace(repository=Repository(existing),
-            _single_publication_effect_plan=lambda p, draft, turtle, approved:
+            _single_publication_effect_plan=lambda p, draft, turtle, approved, **_:
                 deepcopy(plans[draft['source_context']['publication_effects']['discovery_run_id']]))
         draft = {'id': 'draft', 'source_kind': 'manual', 'source_context': {
             'intake_bindings': [{'discovery_run_id': run_id} for run_id in plans]}}

@@ -476,7 +476,11 @@ class DraftCommandMixin:
         # Validate the starting graph once and use local checks for safe atoms.
         # The caller's graph remains independent if any command fails.
         replay = _TurtleOperationReplay(ontology.graph.serialize(format='turtle'))
-        record_impacts = _TurtleRecordImpacts(self.repository.current_records(project_id))
+        targets = sorted({command['target_iri'] for command in commands})
+        candidate_names = sorted({name for target in targets
+                                  for name in (target, local_name(target)) if '\x00' not in name})
+        records = self.repository.ontology_impact_records(project_id, targets, candidate_names) if targets else []
+        record_impacts = _TurtleRecordImpacts(records)
         compiled = []
         for command in commands:
             working = replay.ontology

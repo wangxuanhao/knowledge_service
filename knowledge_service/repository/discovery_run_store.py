@@ -760,7 +760,7 @@ class DiscoveryRunStore:
                      if allowed is None or run['status'] in allowed), None)
 
     def transition(self, project_id, run_id, expected_status, new_status, *,
-                   unified_draft_id=None, candidate_outcomes=None):
+                   unified_draft_id=None, candidate_outcomes=None, verified_current=None):
         if expected_status not in RUN_STATUSES or new_status not in RUN_STATUSES:
             raise ValueError('unsupported discovery run status')
         if new_status not in ALLOWED_TRANSITIONS.get(expected_status, frozenset()):
@@ -770,8 +770,13 @@ class DiscoveryRunStore:
         if candidate_outcomes is not None and not isinstance(
                 candidate_outcomes, list):
             raise ValueError('discovery run outcomes must be a list')
+        if verified_current is not None and (
+                not self._db.in_transaction or verified_current['id'] != run_id
+                or verified_current['project_id'] != project_id):
+            raise ValueError('verified discovery run must belong to the publishing transaction')
         with self.repo._transaction():
-            current = self.get(project_id, run_id)
+            # Publication already read and verified this row inside its serializable transaction.
+            current = self.get(project_id, run_id) if verified_current is None else verified_current
             if current['status'] != expected_status:
                 raise DiscoveryRunConflict(
                     'discovery run status changed', run_id=run_id,
@@ -820,13 +825,14 @@ class DiscoveryRunStore:
                 eligible_bindings=eligible_bindings,
                 destination_status=new_status)
             updated['updated_at'] = utc_now()
+            payload = _canonical_json(updated)
             cursor = self._db.execute(
                 "UPDATE artifacts SET payload=? WHERE id=? AND kind=? "
                 "AND project_id=? AND (payload::jsonb->>'status')=?",
-                (_canonical_json(updated), run_id, KIND, project_id,
+                (payload, run_id, KIND, project_id,
                  expected_status))
             if cursor.rowcount != 1:
                 raise DiscoveryRunConflict(
                     'discovery run status changed', run_id=run_id,
                     expected_status=expected_status)
-        return self.get(project_id, run_id)
+        return json.loads(payload)

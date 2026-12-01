@@ -13,12 +13,14 @@ test('review explains linked knowledge rules from the scoped draft without calli
   assert.equal(review.knowledgeRules({associated_knowledge:{selected:0}},node),null);
 });
 function fixture(extra={}){
-  let context={projectId:'p',draftId:'d',revision:2,preview:false},writes=[];
+  let context={projectId:'p',draftId:'d',revision:2,preview:false},writes=[],reads=[];
   let draft={id:'d',revision:2,status:'pending',submitted_at:'now',base_ontology_id:'base',validation_fingerprint:'fp',
-    ontology:{classes:[{id:'urn:A',label_zh:'甲'}],relations:[{id:'urn:B',label:'乙'}]},operations:[]};
+    ontology:{classes:[{id:'urn:A',label_zh:'甲'}],relations:[{id:'urn:B',label:'乙'}]},
+    operations:extra.operations||[]};
   let plan={revision:2,validation_fingerprint:'fp',warnings:[],items:[item('a','urn:A'),item('b','urn:A'),item('c','urn:B')]};
   const controller=review.createController({getContext:()=>context,onSaved:fresh=>{draft=fresh;context={...context,revision:fresh.revision};},
     request:async(route,body,method)=>{
+      if(method==='GET')reads.push(route);
       if(extra.request){const value=await extra.request(route,body,method);if(value!==undefined)return value;}
       if(method==='POST'){
         writes.push({route,body});draft={...draft,revision:draft.revision+1};
@@ -27,7 +29,7 @@ function fixture(extra={}){
       }
       return route.endsWith('/review-plan')?plan:route.includes('/stage-availability')?{stages:{review:{allowed:true}}}:draft;
     }});
-  return {controller,writes,setContext:c=>context=c,setPlan:p=>plan=p,getPlan:()=>plan};
+  return {controller,writes,reads,setContext:c=>context=c,setPlan:p=>plan=p,getPlan:()=>plan};
 }
 test('188 operations group into 60 exact definitions with readable identity',()=>{
   const items=Array.from({length:188},(_,i)=>item('op'+i,'urn:type:'+i%60));
@@ -75,6 +77,30 @@ test('bulk command delegates eligibility to server without operation lists',asyn
   const f=fixture();await f.controller.load();await f.controller.bulkApprove();
   assert.ok(f.writes[0].route.endsWith('/decisions/batch-approve'));
   assert.equal(f.writes[0].body.decisions,undefined);assert.equal(f.writes[0].body.target_iri,undefined);
+});
+
+test('batch approval applies saved decisions to the current review without reloading drafts or evidence',async()=>{
+  const operation={id:'a',target_iri:'urn:A',fingerprint:'fp-a',evidence:['candidate:source']};
+  const decision={id:'saved-a',operation_id:'a',operation_fingerprint:'fp-a',action:'approve',
+    actor:'reviewer',reason:null,created_at:'now'};
+  const f=fixture({operations:[operation],request:async(_route,_body,method)=>method==='POST'?{
+    approval:{draft_id:'d',revision:3,updated_at:'now',decisions:[decision]},batch:{approved:1,skipped:2},
+  }:undefined});
+  const plan=f.getPlan();
+  f.setPlan({...plan,items:plan.items.map(row=>row.operation_id==='a'?{...row,operation_fingerprint:'fp-a'}:
+    {...row,auto_approvable:false})});
+  await f.controller.load();
+  f.reads.length=0;
+  await f.controller.bulkApprove();
+  assert.deepEqual(f.reads,[]);
+  const state=f.controller.state;
+  assert.equal(state.draft.revision,3);
+  assert.equal(state.draft.operations[0],operation);
+  assert.deepEqual(state.draft.decisions,[decision]);
+  assert.equal(state.plan.revision,3);
+  assert.equal(state.plan.items[0].decision.action,'approve');
+  assert.equal(state.plan.items[1].decision,undefined);
+  assert.equal(state.groups[0].pending.length,1);
 });
 
 test('a completed write after a revision change never updates the current draft',async()=>{

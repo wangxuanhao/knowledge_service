@@ -1587,6 +1587,7 @@
     const stillCurrent=()=>activeProject()===project&&M.S.draft?.id===id&&M.S.draft.revision===revision&&!M.S.preview;
     const assertCurrent=()=>{if(!stillCurrent())throw new Error('项目、草案或修订已变化，已停止后续审核步骤，请重新核对。');};
     const base = `/ontology-drafts/${encodeURIComponent(id)}`;
+    let appliedApproval = false;
     try {
       if(needsSubmit){
         // Submit validates and freezes its own report and fingerprint.
@@ -1603,7 +1604,8 @@
         acknowledged_warning_codes: [],
       }, 'POST');
       assertCurrent();
-      const updated = (result && result.draft) || draft;
+      const updated = result?.approval ? window.OntologyDraftData.applyBatchApproval(draft,result) : result?.draft || draft;
+      appliedApproval = !!result?.approval;
       const batch = (result && result.batch) || {};
       if (M.S) M.S.draft = updated;
       if (batch.approved) {
@@ -1614,7 +1616,12 @@
     } catch (error) {
       if(actionVisible(task))status(error && error.message ? error.message : '校验并审核失败', true);
     } finally {
-      try{if(actionVisible(task)&&typeof M.refresh==='function')await M.refresh();}
+      try{
+        if(actionVisible(task)){
+          if(appliedApproval&&typeof M.refreshDraftState==='function')await M.refreshDraftState();
+          else if(typeof M.refresh==='function')await M.refresh();
+        }
+      }
       catch(error){if(actionVisible(task))status('审核结果刷新失败，请重新读取草案核对：'+error.message,true);}
       finally{finishAction(task);}
     }

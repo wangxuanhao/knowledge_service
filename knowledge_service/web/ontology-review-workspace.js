@@ -1,9 +1,8 @@
 /* A review unit is one exact definition IRI. The server owns operation membership. */
 (function(root,factory){
-  const exported=factory();
-  if(typeof module==='object'&&module.exports)module.exports=exported;
-  else root.OntologyReview=exported;
-})(typeof window==='undefined'?globalThis:window,function(){
+  if(typeof module==='object'&&module.exports)module.exports=factory(require('./ontology-draft-data.js'));
+  else root.OntologyReview=factory(root.OntologyDraftData);
+})(typeof window==='undefined'?globalThis:window,function(draftData){
   'use strict';
   const actions={create_term:'新增定义',add_parent:'添加父类',remove_parent:'移除父类',add_domain:'添加所属类型',
     remove_domain:'移除所属类型',add_range:'添加目标类型',remove_range:'移除目标类型',set_datatype:'修改数据类型',
@@ -123,20 +122,33 @@
         const result=await request(route,{expected_revision:state.draft.revision,expected_ontology_id:state.draft.base_ontology_id,
           validation_fingerprint:state.plan.validation_fingerprint,acknowledged_warning_codes:[],...body},'POST');
         if(!valid(context,token))return;
-        if(!result?.draft||result.draft.id!==context.draftId)throw Error('审核结果不完整，请重新读取确认。');
-        if(result.draft.status==='pending'&&!sameOperations(state.draft,result.draft))
+        const approval=result?.approval;
+        const draft=approval?draftData.applyBatchApproval(state.draft,result):result?.draft;
+        if(!draft||draft.id!==context.draftId)throw Error('审核结果不完整，请重新读取确认。');
+        if(!approval&&draft.status==='pending'&&!sameOperations(state.draft,draft))
           throw Error('草案定义已在其他位置更新，请关闭审核并刷新草案后再处理。');
-        onSaved(result.draft);saved=true;
-        stamp=copyContext();state.draft=result.draft;
-        if(result.draft.status!=='pending'){
-          terminal(result.draft);return;
+        onSaved(draft);saved=true;
+        stamp=copyContext();state.draft=draft;
+        if(draft.status!=='pending'){
+          terminal(draft);return;
         }
-        if(!result.draft.submitted_at){
+        if(!draft.submitted_at){
           // 退回继续编辑：本轮校验与提交已作废，工作区转为只读提示，等待关闭。
           state.sentBack=true;state.plan=null;state.groups=[];state.stage=null;
           state.busy=false;notify();return;
         }
-        state.busy=false;await load();
+        if(approval){
+          const decisions=new Map(approval.decisions.map(row=>[row.operation_id,row]));
+          const items=state.plan.items.map(item=>{
+            const row=decisions.get(item.operation_id);
+            return row?{...item,decision:{action:row.action,reason:row.reason,actor:row.actor,created_at:row.created_at}}:item;
+          });
+          state.plan={...state.plan,revision:draft.revision,fingerprint:null,items};
+          state.groups=groupDefinitions(draft,state.plan);
+          if(!visible().some(group=>group.iri===state.activeIri))state.activeIri=visible()[0]?.iri||null;
+        }else{
+          state.busy=false;await load();
+        }
         if(closed||!same(stamp,getContext())||state.uncertain)return;
         if(next){
           const remaining=visible();

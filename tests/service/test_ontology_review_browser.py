@@ -46,9 +46,10 @@ def review_browser_check(width, output=None):
             {id:'op-'+i+'-description',action:'add_annotation',target_iri:term.id,after:{predicate:'http://www.w3.org/2000/01/rdf-schema#comment',value:'核对业务定义的含义与适用范围。'}}
           ]);
           for(let i=0;i<8;i++)operations.push({id:'parent-'+i,action:'add_parent',target_iri:classes[i].id,after:{parent:classes[(i+1)%34].id}});
+          for(const operation of operations)operation.fingerprint='fp-'+operation.id;
           operations[0].evidence=[{quote:'资料中的定义原文'},'document-version:1'];
           window.fixtureDraft={id:'working',status:'pending',revision:5,submitted_at:'now',validation_fingerprint:'fp',base_ontology_id:'release',ontology:fixtureSummary,operations};
-          window.fixturePlan={revision:5,validation_fingerprint:'fp',warnings:[],items:operations.map(op=>({operation_id:op.id,target_iri:op.target_iri,action:op.action,approvable:true,auto_approvable:true}))};
+          window.fixturePlan={revision:5,validation_fingerprint:'fp',warnings:[],items:operations.map(op=>({operation_id:op.id,operation_fingerprint:op.fingerprint,target_iri:op.target_iri,action:op.action,approvable:true,auto_approvable:true}))};
           fixturePlan.items[0].reason_codes=['medium_risk'];fixturePlan.items[0].impact={affected_records:6};
           window.fixtureCalls=[];window.delayReadiness=true;window.delayWrite=false;window.failWrite=false;window.fixtureGate={allowed:true};
           window.compactDraft=draft=>{
@@ -58,7 +59,9 @@ def review_browser_check(width, output=None):
             return {...copy,evidence_sets:sets};
           };
           window.api=async(url,body,method='GET')=>{
-            fixtureCalls.push({url,body,method});const reviewView=url.includes('view=review');url=url.replace('?view=review','').replace('&view=review','');
+            fixtureCalls.push({url,body,method});
+            const reviewView=url.includes('view=review'),receiptView=url.includes('view=receipt');
+            url=url.replace(/[?&]view=(review|receipt)/g,'');
             if(url.endsWith('/ontologies'))return {versions:[]};
             if(url.includes('/stage-availability'))return {stages:{review:fixtureGate}};
             if(url.endsWith('/review-plan'))return structuredClone(fixturePlan);
@@ -70,9 +73,16 @@ def review_browser_check(width, output=None):
               if(failWrite)throw Error('模拟连接中断');
               if(delayWrite)await new Promise(resolve=>window.finishWrite=resolve);
               fixtureDraft={...fixtureDraft,revision:fixtureDraft.revision+1};
-              fixturePlan={...fixturePlan,revision:fixtureDraft.revision,items:fixturePlan.items.map(item=>
-                !item.decision&&(body.target_iri===item.target_iri||url.endsWith('/batch-approve')&&item.auto_approvable)
-                  ?{...item,decision:{action:body.action||'approve',reason:body.reason}}:item)};
+              const decisions=[];
+              fixturePlan={...fixturePlan,revision:fixtureDraft.revision,items:fixturePlan.items.map(item=>{
+                if(item.decision||!(body.target_iri===item.target_iri||url.endsWith('/batch-approve')&&item.auto_approvable))return item;
+                const decision={action:body.action||'approve',reason:body.reason,actor:'tester',created_at:'now'};
+                decisions.push({...decision,id:'decision-'+item.operation_id,operation_id:item.operation_id,operation_fingerprint:item.operation_fingerprint});
+                return {...item,decision};
+              })};
+              fixtureDraft.decisions=[...(fixtureDraft.decisions||[]),...decisions];
+              if(receiptView)return {approval:{draft_id:fixtureDraft.id,revision:fixtureDraft.revision,updated_at:'now',decisions},
+                batch:{approved:decisions.length,skipped:fixturePlan.items.filter(item=>!item.decision).length}};
               return {draft:reviewView?compactDraft(fixtureDraft):structuredClone(fixtureDraft),batch:{approved:188,skipped:0}};
             }
             if(url.endsWith('/ontology-drafts/working'))return reviewView?compactDraft(fixtureDraft):structuredClone(fixtureDraft);
@@ -161,6 +171,15 @@ def review_browser_check(width, output=None):
         dialog.get_by_text('仍有依赖未解决', exact=True).first.wait_for()
         assert dialog.get_by_role('button', name='批准此定义', exact=True).is_disabled()
         assert dialog.get_by_role('button', name='不批准此定义', exact=True).is_enabled()
+        reads_before_approval = page.evaluate(
+            r"fixtureCalls.filter(c=>c.method==='GET'&&/\/ontology-drafts\/working(?:\?|$)/.test(c.url)).length")
+        dialog.get_by_role('button', name=re.compile(r'^批量批准（\d+ 项变更）$')).click()
+        page.wait_for_function("""() => document.querySelectorAll('.odr-row').length===1 &&
+            fixtureCalls.some(c=>c.method==='POST'&&c.url.endsWith('/batch-approve?view=receipt'))""")
+        assert page.evaluate(
+            r"fixtureCalls.filter(c=>c.method==='GET'&&/\/ontology-drafts\/working(?:\?|$)/.test(c.url)).length"
+        ) == reads_before_approval
+        assert dialog.locator('.odr-row').first.get_by_text('实体类型 3', exact=True).is_visible()
         page.evaluate("fixtureGate={allowed:false,reason:'草案基线已过期，请重新基线后再审核。'}")
         dialog.get_by_role('button', name='重新读取', exact=True).click()
         dialog.get_by_text('草案基线已过期，请重新基线后再审核。', exact=True).wait_for()

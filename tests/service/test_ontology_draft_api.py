@@ -729,6 +729,40 @@ def test_large_one_click_review_rolls_back_all_decisions_on_failure(workbench, m
     assert after['revision'] == submitted['revision']
 
 
+def test_batch_approval_receipt_skips_draft_projection_and_returns_saved_decisions(workbench, monkeypatch):
+    client, project_id, ontology = workbench
+    submitted = large_review_draft(workbench, 8)
+    path = f"/api/projects/{project_id}/ontology-drafts/{submitted['id']}"
+    draft_service = client.app.state.ontology_drafts
+    request = {
+        'expected_revision': submitted['revision'],
+        'expected_ontology_id': ontology['id'],
+        'validation_fingerprint': submitted['validation_fingerprint'],
+    }
+
+    def no_preview(*args, **kwargs):
+        pytest.fail('approval receipt should not build a draft preview')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(draft_service, '_preview', no_preview)
+        result = client.post(path + '/decisions/batch-approve?view=receipt', json=request)
+        assert result.status_code == 200, result.text
+        receipt = result.json()['approval']
+        assert receipt['draft_id'] == submitted['id']
+        assert receipt['revision'] == submitted['revision'] + 1
+        assert len(receipt['decisions']) == result.json()['batch']['approved'] == 8
+        stale = client.post(path + '/decisions/batch-approve?view=receipt', json=request)
+        assert stale.status_code == 409, stale.text
+        no_op = client.post(path + '/decisions/batch-approve?view=receipt', json={
+            **request, 'expected_revision': receipt['revision'],
+        })
+        assert no_op.status_code == 200, no_op.text
+        assert no_op.json()['approval'] == {**receipt, 'decisions': []}
+    persisted = client.get(path).json()
+    assert 'draft' not in result.json()
+    assert receipt['decisions'] == persisted['decisions']
+
+
 def test_one_click_review_approves_only_auto_approvable_and_reports_the_rest(
         workbench):
     """一键审核：中风险但"可批准且无需理由"的变更整批通过，高风险项被如实挡下。"""

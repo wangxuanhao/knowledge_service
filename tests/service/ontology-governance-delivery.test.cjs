@@ -181,6 +181,27 @@ test('submitted review resumes server eligible bulk approval without validation 
   assert.equal(call.body.expected_revision,2);assert.equal(call.body.validation_fingerprint,'frozen');
 });
 
+test('the canvas updates its revision and refreshes gates from an approval receipt without a project reload',async()=>{
+  const operation={id:'create',fingerprint:'fp',action:'create_term',target_iri:'urn:Customer',after:{kind:'class'}};
+  const decision={id:'saved',operation_id:'create',operation_fingerprint:'fp',action:'approve'};
+  const f=actionFixture({draft:{submitted_at:'now',validation_fingerprint:'frozen',operations:[operation]},
+    state:{reviewPlan:{revision:2,items:[{auto_approvable:true}]}},
+    request:async()=>({approval:{draft_id:'draft',revision:3,updated_at:'now',decisions:[decision]},
+      batch:{approved:1,skipped:0}})});
+  f.context.window.OntologyDraftData={
+    request:f.context.api,applyBatchApproval:require('../../knowledge_service/web/ontology-draft-data.js').applyBatchApproval,
+  };
+  let reloads=0,gateReads=0;
+  f.context.window.OntologyModel.refresh=async()=>{reloads++;};
+  f.context.window.OntologyModel.refreshDraftState=async()=>{gateReads++;};
+  await f.find('批量批准（1 项变更）').listeners.click();
+  assert.equal(f.state.draft.revision,3);
+  assert.equal(f.state.draft.operations[0],operation);
+  assert.equal(f.state.draft.decisions[0],decision);
+  assert.equal(gateReads,1);
+  assert.equal(reloads,0);
+});
+
 test('draft footer distinguishes definitions and facts and exposes every server blocker with the real next step',()=>{
   const f=actionFixture({readiness:{ready:false,approval_counts:{approved:0},items:[
     {code:'not_submitted',severity:'error',message:'这份请求还没有提交过审核'},

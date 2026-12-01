@@ -8,7 +8,7 @@ from rdflib.compare import isomorphic
 from knowledge_service.services import ontology_drafts_commands as draft_commands
 from knowledge_service.services import ontology_operations as rdf_ops
 from knowledge_service.services.ontology import Ontology
-from knowledge_service.services.ontology_drafts_core import RevisionConflict
+from knowledge_service.services.ontology_drafts_core import RevisionConflict, _fingerprint
 from knowledge_service.services.ontology_intake import OntologyIntake, source_context
 from knowledge_service.services.ontology_operations import apply_operations, build_operation
 from test_ontology_intake import _scoped_source, _setup
@@ -166,21 +166,46 @@ def test_intake_compiler_error_does_not_mutate_callers_graph(tmp_path):
 
 
 def test_intake_compiler_reuses_records_without_changing_nonempty_impacts(tmp_path, monkeypatch):
-    intake, _, project, _ = _selection(tmp_path, 1)
+    intake, repo, project, _ = _selection(tmp_path, 1)
+    anonymous = {'status': 'pending', 'predicate': 'urn:test:Class', 'score': 1e100}
     rows = [
-        {'id': 'entity', 'kind': 'entity', 'type': 'urn:test:Class', 'text': 'a record'},
+        {'id': 'entity', 'kind': 'entity', 'type': 'urn:test:Class', 'text': '  一条记录  '},
         {'id': 'linked', 'kind': 'relation', 'type': 'urn:test:Link',
-         'subject_id': 'entity', 'object_id': 'entity'},
-        {'id': 'pending', 'kind': 'document', 'metadata': {'discovery_candidates': [
-            {'id': 'candidate', 'status': 'pending', 'proposed_type': 'Class'}]}},
+         'subject_id': 'entity', 'object_id': 'entity', 'text': 'linked relation'},
+        {'id': 'property-match', 'kind': 'entity', 'type': 'urn:test:Other',
+         'text': 'a property match', 'properties': {'urn:test:Class': 'listed'}},
+        {'id': 'linked-property', 'kind': 'relation', 'type': 'urn:test:Link',
+         'object_id': 'property-match', 'text': 'linked through object'},
+        {'id': 'legacy-properties', 'kind': 'entity', 'text': 'legacy property list'},
+        {'id': 'pending', 'kind': 'document', 'text': 'source document', 'metadata': {
+            'discovery_candidates': [
+                {'id': 'candidate', 'status': 'pending', 'proposed_type': 'Class'},
+                {'id': 'closed', 'status': 'accepted', 'target_type': 'Class'},
+                {**anonymous, 'id': _fingerprint(anonymous)},
+            ],
+            'review_candidates': [
+                anonymous,
+                {'id': 'elsewhere', 'status': 'pending', 'target_type': 'Other'},
+            ],
+        }},
+        {'id': 'other', 'kind': 'chunk', 'text': 'other content'},
     ]
+    repo.put_batch(project, rows)
+    repository = intake.drafts.repository
+    for record_id, properties in [('entity', 'null'), ('legacy-properties', '["urn:test:Class"]')]:
+        repository._db.execute('''UPDATE record_versions SET payload=jsonb_set(payload::jsonb,
+            '{properties}', ?::jsonb)::text WHERE project_id=? AND id=?''', (properties, project, record_id))
+    repo.put_record(project, {**rows[0], 'id': 'superseded'})
+    repo.put_record(project, {**rows[0], 'id': 'superseded', 'type': 'urn:test:Other'},
+                    expected_version=1)
     reads = []
+    original = repository.current_records
 
-    def records(*_args, **_kwargs):
+    def records(*args, **kwargs):
         reads.append(True)
-        return deepcopy(rows)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(intake.drafts.repository, 'current_records', records)
+    monkeypatch.setattr(repository, 'current_records', records)
     ontology = Ontology('''@prefix owl: <http://www.w3.org/2002/07/owl#> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
         <urn:test:Class> a owl:Class .
@@ -208,9 +233,10 @@ def test_intake_compiler_reuses_records_without_changing_nonempty_impacts(tmp_pa
     reads.clear()
     actual = intake.drafts._compile_intake_commands(project, draft, commands, ontology)
     assert actual == expected
-    assert len(reads) == 1
-    assert actual[-1]['impact']['formal_records'] == 2
-    assert actual[-1]['impact']['pending'] == 1
+    assert not reads
+    assert actual[-1]['impact']['record_ids'] == [
+        'entity', 'legacy-properties', 'property-match', 'linked', 'linked-property']
+    assert actual[-1]['impact']['pending'] == 2
     assert actual[-1]['impact']['descendants'] == 1
     assert actual[-1]['impact']['constraints'] == 5
 
@@ -228,13 +254,13 @@ def test_intake_preserves_legacy_shacl_blank_node_impact_and_one_records_snapsho
     draft = {'source_kind': 'discovery'}
     expected = intake.drafts._compile_command(project, draft, command, ontology)
     reads = []
-    original = intake.drafts.repository.current_records
+    original = intake.drafts.repository.ontology_impact_records
 
     def records(*args, **kwargs):
         reads.append(True)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(intake.drafts.repository, 'current_records', records)
+    monkeypatch.setattr(intake.drafts.repository, 'ontology_impact_records', records)
     actual = intake.drafts._compile_intake_commands(project, draft, [command], ontology)
     assert len(reads) == 1
     # A Turtle round trip creates new opaque BNode IDs even in the legacy API.

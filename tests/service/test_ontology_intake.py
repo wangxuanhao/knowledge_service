@@ -828,6 +828,54 @@ def test_appending_same_draft_dependencies_publishes_each_entity_once(tmp_path, 
                    for candidate in request['candidate_ids'])
 
 
+def test_multibatch_publication_shares_current_facts_and_source_runs_in_preflight(tmp_path, monkeypatch):
+    app, repo, project, path = _setup(tmp_path)
+    drafts = app.state.ontology_drafts
+    repo = drafts.repository
+    original_plan = drafts._publication_effect_plan
+    current_reads = []
+    run_reads = []
+    commit_run_reads = []
+
+    def observe_plan(*args, **kwargs):
+        current_records = repo.current_records
+        get_run = repo.get_discovery_run
+
+        def read_records(project_id, kinds=None):
+            current_reads.append(project_id)
+            return current_records(project_id, kinds)
+
+        def read_run(project_id, run_id):
+            run_reads.append(run_id)
+            return get_run(project_id, run_id)
+
+        with monkeypatch.context() as probe:
+            probe.setattr(repo, 'current_records', read_records)
+            probe.setattr(repo, 'get_discovery_run', read_run)
+            return original_plan(*args, **kwargs)
+
+    read_run = repo._discovery_runs.get
+
+    def observe_commit_read(project_id, run_id):
+        if repo._db.in_transaction:
+            commit_run_reads.append(run_id)
+        return read_run(project_id, run_id)
+
+    with TestClient(app) as client:
+        first, _ = _add(client, path, _request(), 'first-batch')
+        second, _ = _add(client, path, _request('candidate-2', create_new_draft=False,
+            target_draft_id=first['draft']['id'], expected_revision=first['draft']['revision']),
+            'second-batch')
+        monkeypatch.setattr(drafts, '_publication_effect_plan', observe_plan)
+        monkeypatch.setattr(repo._discovery_runs, 'get', observe_commit_read)
+        published = _publish(drafts, repo, project, second['draft'])
+    assert current_reads == [project]
+    expected_runs = [first['receipt']['run_id'], second['receipt']['run_id']]
+    assert run_reads == expected_runs
+    assert commit_run_reads == expected_runs
+    assert published['metadata']['publication']['receipt']['facts']['added'] == 2
+
+
 def test_inventory_preserves_confirmed_mapping_for_same_draft_dependency_reuse(tmp_path):
     app, repo, p, path = _setup(tmp_path)
     published = seed_ontology(repo, p, '''@prefix owl: <http://www.w3.org/2002/07/owl#> .

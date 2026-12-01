@@ -238,16 +238,19 @@ def install(app, service):
 
     @router.post('/{draft_id}/decisions/batch-approve')
     def batch_approve(p: str, draft_id: str, request: BatchApproveRequest, http_request: Request,
-                      view: DraftResponseView = Query('full')):
+                      view: Literal['full', 'review', 'receipt'] = Query('full')):
         """一键审核：服务端挑出「可批准且无需理由」的变更并整批批准。
 
         集合由服务端 review_plan 决定；阻断项、高风险项、需要写理由的变更
         永远不在其中，前端只表达意图、不参与挑选。
         """
+        options = {'receipt': True} if view == 'receipt' else {}
         result = drafts.batch_approve(
             p, draft_id, request.expected_revision,
             request.expected_ontology_id, request.validation_fingerprint,
-            request.acknowledged_warning_codes, audit_actor(http_request))
+            request.acknowledged_warning_codes, audit_actor(http_request), **options)
+        if view == 'receipt':
+            return result
         return drafts.project_response(result, view=view, envelope=True)
 
     @router.get('/{draft_id}/publish-requests/{idempotency_key:path}')

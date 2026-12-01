@@ -70,23 +70,31 @@ def _preview_equivalences(fingerprint, key):
         raise ValidationChanged('类型归并预览已变化，请重新预览') from exc
 
 
-def materialized_records(repository, project_id):
+def materialized_records(repository, project_id, *, snapshot=None):
     """Attach current candidate identities from canonical assertion decisions."""
-    records = [x for x in repository.current_records(project_id,
-               kinds=['entity', 'relation', 'attribute']) if not x.get('metadata', {}).get('_deleted')]
+    kinds = ['entity', 'relation', 'attribute']
+    if snapshot is None:
+        records = repository.current_records(project_id, kinds=kinds)
+        assertions = repository.list_assertions(project_id, status='accepted')
+    else:
+        records = (row for row in snapshot['records'] if row['kind'] in kinds)
+        assertions = (row for row in snapshot['assertions'] if row['status'] == 'accepted')
     by_record = {}
-    for assertion in repository.list_assertions(project_id, status='accepted'):
+    for assertion in assertions:
         if assertion.get('canonical_record_id'):
             by_record.setdefault(assertion['canonical_record_id'], []).append(assertion['id'])
     return [{**record, 'metadata': {**{k: v for k, v in record.get('metadata', {}).items()
                 if k not in {'discovery_candidate_id', 'discovery_candidate_ids'}},
-            'discovery_candidate_ids': by_record.get(record['id'], [])}} for record in records]
+            'discovery_candidate_ids': by_record.get(record['id'], [])}}
+            for record in records if not record.get('metadata', {}).get('_deleted')]
 
 
-def prepare_intake_facts(repository, project_id, records, candidates, *, publication_ontology=None):
+def prepare_intake_facts(repository, project_id, records, candidates, *, publication_ontology=None,
+                         snapshot=None):
     """Prepare canonical facts and original source assertion acceptances once."""
     from .formal_writes import FormalFactWriter
-    snapshot = repository.formal_write_snapshot(project_id)
+    if snapshot is None:
+        snapshot = repository.formal_write_snapshot(project_id)
     existing = {x['id']: x for x in snapshot['records']}
     assertions = {x['id']: x for x in snapshot['assertions']}
     candidates = {x['id']: x for x in candidates}

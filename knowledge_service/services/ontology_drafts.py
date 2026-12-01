@@ -1180,7 +1180,7 @@ class OntologyDrafts(
     def _decide(self, project_id, draft_id, expected_revision,
                 expected_ontology_id, validation_fingerprint, decisions,
                 acknowledged_warning_codes, actor, *, assisted_batch=False,
-                definition=None, review_history=None):
+                definition=None, review_history=None, receipt=False):
         actor = _text(actor, 'actor')
         quality_engine = self._prepare_quality_engine()
         with self.repository.unit_of_work():
@@ -1224,6 +1224,7 @@ class OntologyDrafts(
                     raise BatchNotAllowed('a decision request must contain 1..100 decisions')
 
             updated = draft
+            appended_decisions = []
             if proposed:
                 blocked_ids = {
                     operation_id
@@ -1301,7 +1302,7 @@ class OntologyDrafts(
                         '点「退回继续编辑」，改完重新提交并校验。',
                         details={'status': draft['status'], 'pending_phase': 'settled',
                                  'draft_id': draft_id})
-                decision_rows = [*decision_rows, *self.store.append_decisions(project_id, draft_id, saved)]
+                appended_decisions = self.store.append_decisions(project_id, draft_id, saved)
                 # 决定不再把状态在 editing/submitted/reviewed 之间推来推去，只有
                 # **一种决定会改状态**：退回继续编辑（下面是 request_changes）。
                 # 审核不通过（全部不批准）不再自动进入终态：审核人应当能把这轮
@@ -1314,8 +1315,10 @@ class OntologyDrafts(
                     **({'validation_report': None, 'validation_fingerprint': None,
                         'submitted_at': None} if request_changes else {}),
                 })
+        if receipt:
+            return self._batch_approval_receipt(updated, appended_decisions)
         preview = self._preview(project_id, updated, overlay_turtle=turtle,
-                                history_rows=(history, decision_rows))
+                                history_rows=(history, [*decision_rows, *appended_decisions]))
         if definition is None:
             return preview
         return {'draft': preview, 'definition': {

@@ -14,7 +14,30 @@
       const item={...operation,evidence};delete item.evidence_set_id;delete item.evidence_count;return item;
     });return result;
   }
-  function route(path){return /[?&]view=/.test(path)?path:path+(path.includes('?')?'&':'?')+'view=review';}
+  function route(path){
+    if(/[?&]view=/.test(path))return path;
+    const view=path.split('?')[0].endsWith('/decisions/batch-approve')?'receipt':'review';
+    return path+(path.includes('?')?'&':'?')+'view='+view;
+  }
+  function applyBatchApproval(draft,result){
+    const receipt=result.approval;
+    const decisions=receipt.decisions;
+    const mismatch='批量审核结果与当前草案不一致，请重新读取。';
+    if(receipt.draft_id!==draft.id||!Array.isArray(decisions)||decisions.length!==result.batch?.approved||
+      receipt.revision!==draft.revision+(decisions.length?1:0))throw Error(mismatch);
+
+    const operations=new Map((draft.operations||[]).map(op=>[op.id,op.fingerprint]));
+    const seen=new Set();
+    for(const row of decisions){
+      const id=row.operation_id;
+      if(!operations.has(id)||operations.get(id)!==row.operation_fingerprint||seen.has(id)||row.action!=='approve')
+        throw Error(mismatch);
+      seen.add(id);
+    }
+    const updated={revision:receipt.revision,updated_at:receipt.updated_at};
+    return {...draft,...updated,...(draft.draft?{draft:{...draft.draft,...updated}}:{}),
+      decisions:[...(draft.decisions||[]).filter(row=>!seen.has(row.operation_id)),...decisions]};
+  }
   async function request(path,body,method){return decode(await api(route(path),body,method));}
-  return {decode,request,route};
+  return {applyBatchApproval,decode,request,route};
 });

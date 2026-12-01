@@ -3,7 +3,9 @@ from copy import deepcopy
 
 from .ontology import Ontology
 from .ontology_drafts_core import StaleSource, ValidationFailed, _fingerprint
-from .ontology_intake import intake_run_ids, materialization_context, prepare_intake_facts
+from .ontology_intake import (
+    intake_run_ids, materialization_context, materialized_records, prepare_intake_facts,
+)
 
 
 def required_operation_ids(binding, history, effective, approved, turtle):
@@ -55,13 +57,23 @@ def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=
         view = {**draft, 'source_context': {**context, 'intake_bindings': []}}
         plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved)
         entries.append({'effects': direct_effect, 'source_kind': draft['source_kind'], 'plan': plan})
-    options = {'dependencies': dependencies} if dependencies is not None else {}
+    repository = drafts.repository
+    snapshot = repository.formal_write_snapshot(project_id)
+    materialized = materialized_records(repository, project_id, snapshot=snapshot)
+    candidates = []
     for run_id in intake_run_ids(context):
+        try:
+            run = repository.get_discovery_run(project_id, run_id)
+        except KeyError as exc:
+            raise StaleSource('discovery publication run does not exist') from exc
         effects = {'kind': 'discovery', 'discovery_run_id': run_id}
         view = {**draft, 'source_kind': 'discovery',
                 'source_context': {**context, 'publication_effects': effects, 'intake_bindings': []}}
-        plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved, **options)
+        plan = drafts._single_publication_effect_plan(
+            project_id, view, turtle, approved, dependencies=dependencies,
+            discovery_run=run, existing_records=materialized)
         entries.append({'effects': effects, 'source_kind': 'discovery', 'plan': plan})
+        candidates.extend(run['candidate_snapshot'])
     seen = {}
     batches = []
     for entry in entries:
@@ -88,18 +100,16 @@ def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=
     records = [record for entry in entries for record in (
         entry['plan'].get('accepted_records') or entry['plan'].get('records') or [])
         if record.get('kind') in {'entity', 'relation', 'attribute'}]
-    existing = drafts.repository.current_records(
-        project_id, kinds=['entity', 'relation', 'attribute'])
+    existing = [row for row in snapshot['records']
+                if row['kind'] in {'entity', 'relation', 'attribute'}]
     approved_ontology = dependencies.ontology if dependencies is not None else Ontology(turtle)
     report = approved_ontology.validate_timeline(materialization_context(records, existing))
     if not report['conforms']:
         raise ValidationFailed(
             '关联事实与现有知识合并后未通过最终获批本体校验，请核对批次和冲突事实',
             details={'report': report})
-    candidates = [candidate for run_id in intake_run_ids(context)
-                  for candidate in drafts.repository.get_discovery_run(project_id, run_id)['candidate_snapshot']]
-    formal = prepare_intake_facts(drafts.repository, project_id, records, candidates,
-                                  publication_ontology=approved_ontology)
+    formal = prepare_intake_facts(repository, project_id, records, candidates,
+                                  publication_ontology=approved_ontology, snapshot=snapshot)
     created = {action['record']['id'] for action in formal['actions'] if action['kind'] == 'record_put'}
     counted = set()
     for batch in batches:

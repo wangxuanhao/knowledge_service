@@ -96,7 +96,8 @@ def selection(measurements, url, rows, previous=None, *, labels=False):
     return receipt
 
 
-def trial(measurements, repo, scoped_source, hierarchy, index, count, publish, intake_only):
+def trial(measurements, repo, scoped_source, hierarchy, index, count, publish, intake_only,
+          approval_view):
     project = repo.create_project('性能验收')['id']
     base = f'/api/projects/{project}'
     drafts = base + '/ontology-drafts'
@@ -147,8 +148,10 @@ def trial(measurements, repo, scoped_source, hierarchy, index, count, publish, i
     single = measurements.request('review_definition', 'POST', path + '/decisions/by-definition?view=review',
                                   {**body, 'target_iri': plan['items'][0]['target_iri'], 'action': 'approve'})
     body['expected_revision'] = single['draft']['revision']
-    approved = measurements.request('batch_approve', 'POST', path + '/decisions/batch-approve?view=review', body)
-    body['expected_revision'] = approved['draft']['revision']
+    approved = measurements.request('batch_approve', 'POST',
+                                    path + f'/decisions/batch-approve?view={approval_view}', body)
+    approval = approved['approval'] if approval_view == 'receipt' else approved['draft']
+    body['expected_revision'] = approval['revision']
     readiness = measurements.request('publish_readiness', 'GET', path + '/publish-readiness')
     assert readiness['ready'], [item['code'] for item in readiness['items']]
     if publish:
@@ -206,6 +209,8 @@ def main():
     parser.add_argument('--intake-only', action='store_true')
     parser.add_argument('--profile-publish', action='store_true')
     parser.add_argument('--actual-quality', action='store_true')
+    parser.add_argument('--approval-view', choices=('review', 'receipt'), default='review',
+                        help='Use the legacy review response or the browser approval receipt')
     parser.add_argument('--diagnostics', action='store_true', help='Count client SQL statements and attach phase timings')
     args = parser.parse_args()
     if not 10 <= args.count <= 2000 or args.rounds < 1:
@@ -216,11 +221,12 @@ def main():
         with benchmark_app(Path(folder), args.workspace.resolve(), args.actual_quality,
                            args.profile_publish) as inputs:
             for index in range(args.rounds):
-                trial(*inputs, index, args.count, args.publish, args.intake_only)
+                trial(*inputs, index, args.count, args.publish, args.intake_only, args.approval_view)
             if args.diagnostics:
                 inputs[0].attach_diagnostics(Path(folder) / 'logs' / 'service.log')
             print(json.dumps({'candidates': args.count, 'rounds': args.rounds,
                               'quality': 'actual' if args.actual_quality else 'fixture',
+                              'approval_view': args.approval_view,
                               'routes': inputs[0].summary()}, ensure_ascii=False), flush=True)
 
 

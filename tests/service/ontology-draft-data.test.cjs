@@ -27,13 +27,25 @@ test('enveloped decisions decode the draft while retaining the exact server rece
   const legacy={id:'d',draft:{id:'d'},operations:[{evidence:['old']}]};assert.equal(data.decode(legacy),legacy);
 });
 
-test('browser adapter requests the compact view and leaves optimistic guards unchanged',async()=>{
+test('browser adapter requests an approval receipt and leaves optimistic guards unchanged',async()=>{
   const calls=[],context={window:{},api:async(...args)=>{calls.push(args);return {draft:{id:'d',evidence_sets:{},operations:[]},batch:{approved:188}};}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../../knowledge_service/web/ontology-draft-data.js'),'utf8'),context);
   const body={expected_revision:4,validation_fingerprint:'fp',acknowledged_warning_codes:[]};
   const result=await context.window.OntologyDraftData.request('/p/ontology-drafts/d/decisions/batch-approve',body,'POST');
-  assert.equal(calls[0][0],'/p/ontology-drafts/d/decisions/batch-approve?view=review');
+  assert.equal(calls[0][0],'/p/ontology-drafts/d/decisions/batch-approve?view=receipt');
   assert.equal(calls[0][1],body);assert.equal(calls[0][2],'POST');assert.equal(result.batch.approved,188);
   await context.window.OntologyDraftData.request('/p/ontology-drafts/d?view=canvas',undefined,'GET');
   assert.equal(calls[1][0],'/p/ontology-drafts/d?view=canvas');
+  assert.equal(data.route('/p/ontology-drafts/d/decisions/batch-approve?view=review'),
+    '/p/ontology-drafts/d/decisions/batch-approve?view=review');
+});
+
+test('an approval receipt with a different operation fingerprint cannot advance the draft',()=>{
+  const draft={id:'d',revision:4,operations:[{id:'one',fingerprint:'current'}],decisions:[]};
+  const approval={draft_id:'d',revision:5,decisions:[{
+    operation_id:'one',operation_fingerprint:'old',action:'approve',
+  }]};
+  assert.throws(()=>data.applyBatchApproval(draft,{approval,batch:{approved:1}}),/不一致/);
+  assert.equal(draft.revision,4);
+  assert.deepEqual(draft.decisions,[]);
 });

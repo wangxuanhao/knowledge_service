@@ -96,7 +96,8 @@ class DraftReviewPublishMixin:
         return self._single_publication_effect_plan(project_id, draft, turtle, approved)
 
     def _single_publication_effect_plan(self, project_id, draft, turtle, approved, *,
-                                        dependencies=None):
+                                        dependencies=None, discovery_run=None,
+                                        existing_records=None):
         """Freeze service-owned source effects for the repository transaction.
 
         The repository rechecks the supplied source snapshots before applying this
@@ -121,10 +122,12 @@ class DraftReviewPublishMixin:
             if not run_id:
                 raise StaleSource('current intake publication requires a run id')
 
-            try:
-                run = self.repository.get_discovery_run(project_id, run_id)
-            except KeyError as exc:
-                raise StaleSource('discovery publication run does not exist') from exc
+            run = discovery_run
+            if run is None:
+                try:
+                    run = self.repository.get_discovery_run(project_id, run_id)
+                except KeyError as exc:
+                    raise StaleSource('discovery publication run does not exist') from exc
             if (not run.get('intake_request_hash')
                     or run.get('status') != 'draft_created'
                     or run.get('unified_draft_id') != draft['id']):
@@ -175,8 +178,9 @@ class DraftReviewPublishMixin:
                 if outcome['candidate_id'] in inactive_candidates:
                     outcome['reason'] = '最终获批本体中的映射术语已停用或不存在，关联事实不写入'
             previous_ids = set(run.get('materialized_candidate_ids') or [])
-            from .ontology_intake import materialized_records
-            existing_records = materialized_records(self.repository, project_id)
+            if existing_records is None:
+                from .ontology_intake import materialized_records
+                existing_records = materialized_records(self.repository, project_id)
             processed_ids = _materialized_candidate_ids(existing_records)
             if (not previous_ids <= processed_ids
                     or (set(run.get('accepted_candidate_ids') or [])
@@ -715,7 +719,7 @@ class DraftReviewPublishMixin:
 
     def batch_approve(self, project_id, draft_id, expected_revision,
                       expected_ontology_id, validation_fingerprint,
-                      acknowledged_warning_codes, actor):
+                      acknowledged_warning_codes, actor, *, receipt=False):
         """一键审核：把「可批准且不需要写理由」的变更一次事务全部批准。
 
         这是给审核人减负的通道，不是绕过审核：
@@ -733,6 +737,8 @@ class DraftReviewPublishMixin:
         """
         plan, draft, history_rows = self._review_plan_snapshot(
             project_id, draft_id, with_evidence=True)
+        if receipt:
+            self._assert_revision(draft, expected_revision)
         target, skipped = [], []
         for item in plan['items']:
             if item.get('decision') is None:
@@ -750,6 +756,16 @@ class DraftReviewPublishMixin:
             'plan_fingerprint': plan['fingerprint'],
         }
         if not target:
+            if receipt:
+                _require_submitted(draft, '做审核决定')
+                self._check_current(project_id, draft, expected_revision,
+                                    expected_ontology_id=expected_ontology_id)
+                current = draft.get('validation_fingerprint')
+                if not current or current != validation_fingerprint:
+                    raise ValidationChanged(
+                        'validation snapshot changed; validate again',
+                        details={'validation_fingerprint': current})
+                return {'approval': self._batch_approval_receipt(draft, []), 'batch': summary}
             # 没有可批量批准的项不是错误：把"为什么没有"如实回给 UI。
             return {'draft': self._preview(project_id, draft, history_rows=history_rows),
                     'batch': summary}
@@ -759,12 +775,17 @@ class DraftReviewPublishMixin:
             'action': 'approve',
             'reason': None,
         } for item in target]
-        draft = self._decide(
+        result = self._decide(
             project_id, draft_id, expected_revision, expected_ontology_id,
             validation_fingerprint, decisions, acknowledged_warning_codes,
-            actor, assisted_batch=True, review_history=(draft['revision'], history_rows))
-        return {'draft': draft, 'batch': summary}
+            actor, assisted_batch=True, review_history=(draft['revision'], history_rows),
+            receipt=receipt)
+        return {'approval' if receipt else 'draft': result, 'batch': summary}
 
+    @staticmethod
+    def _batch_approval_receipt(draft, decisions):
+        return {'draft_id': draft['id'], 'revision': draft['revision'],
+                'updated_at': draft['updated_at'], 'decisions': decisions}
 
     def is_annotation_only(self, operations) -> bool:
         """这批操作是否只动标注 —— 发布时据此决定要不要复用当前版本号（E1）。
