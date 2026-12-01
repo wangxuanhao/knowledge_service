@@ -838,14 +838,18 @@ def test_duplicate_lookup_in_the_drawer_shows_selectable_cards(page):
     assert keep and drop and keep != drop, (keep, drop)
 
 
-def test_duplicate_scan_controls_align_in_the_drawer(page, tmp_path):
+def test_duplicate_scan_controls_fit_and_continue_in_the_drawer(page, tmp_path):
     page.add_style_tag(path=str(WEB / 'theme.css'))
     page.add_style_tag(path=str(WEB / 'entity-governance.css'))
     page.add_script_tag(path=str(WEB / 'entity-governance.js'))
     page.evaluate('''() => {
       const api = window.api;
+      window.scanRequests = [];
       window.api = (path, ...args) => {
-        if (path.endsWith('/duplicates/scan')) return Promise.resolve({groups: [], next_cursor: 'next'});
+        if (path.endsWith('/duplicates/scan')) {
+          window.scanRequests.push(args[0]);
+          return Promise.resolve({groups: [], next_cursor: args[0].cursor ? null : 'next'});
+        }
         if (path.endsWith('/resolution-reviews')) return Promise.resolve({reviews: []});
         return api(path, ...args);
       };
@@ -859,24 +863,26 @@ def test_duplicate_scan_controls_align_in_the_drawer(page, tmp_path):
     scan.click()
     more.wait_for()
     assert scan.bounding_box()['width'] == pytest.approx(width_before, abs=1)
+    more.click()
+    more.wait_for(state='hidden')
+    assert page.evaluate('window.scanRequests.map(request => request.cursor)') == [None, 'next']
 
     for width in (1560, 360):
         page.set_viewport_size({'width': width, 'height': 900})
+        scan.click()
+        more.wait_for()
         modes = [drawer.locator(f'#{key}').bounding_box() for key in ('ledger-open-resolution', 'ledger-manual-merge')]
-        actions = [control.bounding_box() for control in (scan, more)]
+        left, right = [control.bounding_box() for control in (scan, more)]
         scope = scanner.locator('#duplicate-scan-scope').bounding_box()
-        for left, right in (modes, actions):
-            assert left['width'] == pytest.approx(right['width'], abs=1)
-            assert left['y'] == pytest.approx(right['y'], abs=1)
-        assert all(box['height'] == pytest.approx(scope['height'], abs=1) for box in [*modes, *actions])
-        assert scope['x'] + scope['width'] == pytest.approx(actions[1]['x'] + actions[1]['width'], abs=1)
-        assert actions[1]['x'] + actions[1]['width'] <= width
+        assert modes[0]['width'] == pytest.approx(modes[1]['width'], abs=1)
+        assert modes[0]['y'] == pytest.approx(modes[1]['y'], abs=1)
+        assert all(box['height'] == pytest.approx(scope['height'], abs=1) for box in [*modes, left, right])
+        assert left['x'] + left['width'] <= right['x'] or left['y'] + left['height'] <= right['y']
+        assert all(0 <= box['x'] and box['x'] + box['width'] <= width for box in [scope, left, right])
         scanner.locator('#duplicate-scan-scope').select_option('related')
         assert scan.is_disabled()
         assert scanner.get_by_role('searchbox', name='文档关键词').is_visible()
         scanner.locator('#duplicate-scan-scope').select_option('all')
-        scan.click()
-        more.wait_for()
     drawer.screenshot(path=str(tmp_path / 'duplicate-scan-controls.png'))
 
 

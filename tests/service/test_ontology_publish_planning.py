@@ -60,6 +60,9 @@ class PublishPlanner(DraftReviewPublishMixin):
     def _check_current(self, *_args, **_kwargs):
         return None
 
+    def _check_source_current(self, *_args):
+        return None
+
     def _revert_base(self, *_args):
         return None
 

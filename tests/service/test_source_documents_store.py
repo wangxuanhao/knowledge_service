@@ -44,6 +44,43 @@ def test_package_source_download_is_fixed_markdown(tmp_path):
     repo.close()
 
 
+def test_source_reads_load_only_the_data_each_view_uses(tmp_path, monkeypatch):
+    repo = Repository(target(tmp_path / 'source-view-queries'))
+    project = repo.create_project('Independent source reads')['id']
+    service = SourceDocumentService(repo, SourceObjectStore(tmp_path / 'objects'))
+    source = service.persist(project, 'doc', b'# Title\n\nRule', 'rule.md')
+    chunk = repo.put_record(project, {'id': 'chunk', 'kind': 'chunk', 'text': 'Rule'})
+    service.store.add_spans(project, source['id'], chunk['version_id'], [dict(
+        block_id=source['blocks'][1]['block_id'], chunk_start_char=0, chunk_end_char=4,
+        block_start_char=0, block_end_char=4)])
+    calls = []
+    execute = repo._db.execute
+
+    def observe(statement, params=()):
+        calls.append(statement)
+        return execute(statement, params)
+
+    monkeypatch.setattr(repo._db, 'execute', observe)
+    assert 'Rule' in service.rendered(project, source['id'])['html']
+    assert all('chunk_source_spans' not in statement for statement in calls)
+
+    calls.clear()
+    assert service.source(project, source['id'])['data'] == b'# Title\n\nRule'
+    assert len(calls) == 1
+
+    calls.clear()
+    assert service.get(project, source['id'])['chunks'][0]['version_id'] == chunk['version_id']
+    assert any('chunk_source_spans' in statement for statement in calls)
+
+    calls.clear()
+    assert service.locate(project, source['id'], chunk['version_id'])['status'] == 'available'
+    assert sum('chunk_source_spans' in statement for statement in calls) == 1
+
+    calls.clear()
+    assert service.pdf_attachments(project, source['id'])['attachments'] == []
+    assert len(calls) == 1
+
+
 def test_ocr_receipt_reuse_failure_and_ignore(tmp_path):
     from knowledge_service.integrations.image_ocr import OCRError
     class Adapter:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 from collections.abc import Mapping
 from threading import RLock
 from time import monotonic, sleep
@@ -12,9 +13,12 @@ from pymilvus import (CollectionSchema, DataType, FieldSchema,
                       Function, FunctionType, MilvusClient)
 from pymilvus.milvus_client.index import IndexParams
 
+from ..core.logging import project_operation
 from ..domain.search_filter_catalog import FilterCatalog, INT64_MAX
 from ..domain.search_projection import _validate_columns, projection_fingerprint
 from .milvus_filters import compile_scope
+
+LOG = logging.getLogger(__name__)
 
 
 def row_bytes(row):
@@ -595,6 +599,7 @@ class MilvusStore:
             raise ValueError('查询编码器向量维度或数值无效')
         return vector
 
+    @project_operation(LOG, '执行 Milvus 检索')
     def search(self, project_id, query, *, retrieval_mode, query_vector=None,
                kinds=None, k=10, scope=None, index_version, catalog, platform_match=None,
                eligible_version_ids=None, lexical_outputs=None):

@@ -26,5 +26,5 @@ test('manual ontology review leaves the audit actor to the server',async()=>{
 
 test('ontology panel cache version includes the canonical actor contract',()=>{
   const html=fs.readFileSync(path.join(web,'index.html'),'utf8');
-  assert.ok(html.includes('/assets/ontology-model-panel.js?v=canvas-links-20261125-1'));
+  assert.ok(html.includes('/assets/ontology-model-panel.js?v=draft-write-interlock-20261130-1'));
 });

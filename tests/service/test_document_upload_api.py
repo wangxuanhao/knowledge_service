@@ -47,21 +47,22 @@ def test_multipart_preview_parses_without_writing(client):
 
 def markdown_package(selected=0):
     buffer = io.BytesIO()
+    choices = [
+        ({'path': 'first.md', 'title': '首份规则', 'metadata': {'rule_id': 'first'}},
+         '# 首份规则\n\n发布日期：2026年9月1日\n\n生效日期：2026年9月2日\n\n'
+         '<table><tr><td>示例</td><td><img src="assets/example.png"></td></tr></table>\n\n'
+         '![同图](assets/example.png)'),
+        ({'path': 'second.md', 'title': '第二份规则'},
+         '# 第二份规则\n\n第二份独立正文\n\n![缺图](assets/missing.png)\n\n'
+         '![外链](https://example.invalid/image.png)\n\n'
+         '<script>alert(1)</script><p onclick="alert(2)">安全正文</p>'),
+    ]
+    document, markdown = choices[selected]
     with zipfile.ZipFile(buffer, 'w') as archive:
-        archive.writestr('platform/first.md',
-                         '# 首份规则\n\n发布日期：2026年9月1日\n\n生效日期：2026年9月2日\n\n'
-                         '<table><tr><td>示例</td><td><img src="assets/example.png"></td></tr></table>\n\n'
-                         '![同图](assets/example.png)')
-        archive.writestr('platform/second.md',
-                         '# 第二份规则\n\n第二份独立正文\n\n![缺图](assets/missing.png)\n\n'
-                         '![外链](https://example.invalid/image.png)\n\n'
-                         '<script>alert(1)</script><p onclick="alert(2)">安全正文</p>')
-        archive.writestr('platform/assets/example.png', png())
-        choices = [
-            {'path': 'platform/first.md', 'title': '首份规则', 'metadata': {'rule_id': 'first'}},
-            {'path': 'platform/second.md', 'title': '第二份规则'},
-        ]
-        archive.writestr('manifest.json', json.dumps({'documents': [choices[selected]]}, ensure_ascii=False))
+        archive.writestr('platform/' + document['path'], markdown)
+        if selected == 0:
+            archive.writestr('platform/assets/example.png', png())
+        archive.writestr('platform/manifest.json', json.dumps({'documents': [document]}, ensure_ascii=False))
     return buffer.getvalue()
 
 
@@ -78,8 +79,8 @@ def test_zip_preview_reads_one_document_and_its_images_without_writing(client, m
 
     assert first.status_code == 200, first.text
     body = first.json()
-    assert body['package']['selected_path'] == 'platform/first.md'
-    assert [row['path'] for row in body['package']['documents']] == ['platform/first.md']
+    assert body['package']['selected_path'] == 'first.md'
+    assert [row['path'] for row in body['package']['documents']] == ['first.md']
     assert body['package']['document_count'] == 1
     assert body['package']['image_count'] == 2
     assert body['title'] == '首份规则'
@@ -97,11 +98,11 @@ def test_zip_preview_reads_one_document_and_its_images_without_writing(client, m
     assert '第二份独立正文' not in ''.join(row['text'] for row in body['chunks'])
 
     second = client.post(url, files={'file': ('second-rule.zip', markdown_package(1))},
-                         data={'options': options, 'package_path': 'platform/second.md'})
+                         data={'options': options, 'package_path': 'second.md'})
 
     assert second.status_code == 200, second.text
     body = second.json()
-    assert body['package']['selected_path'] == 'platform/second.md'
+    assert body['package']['selected_path'] == 'second.md'
     assert '第二份独立正文' in ''.join(row['text'] for row in body['chunks'])
     assert [image['status'] for image in body['source_preview']['images']] == ['missing', 'external']
     assert body['source_preview']['assets'] == {}

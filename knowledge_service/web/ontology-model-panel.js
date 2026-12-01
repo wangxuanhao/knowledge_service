@@ -121,11 +121,14 @@
   const actionKey = (project,draftId) => JSON.stringify([project,draftId]);
   const currentAction = st => actionTasks.get(actionKey(activeProject(),st.draft?.id));
   const actionVisible = task => activeProject()===task.project&&S().draft?.id===task.draftId;
-  function beginAction(kind,draft,message) {
+  function beginAction(kind,draft,message,allowUnconfirmed=false) {
     const key=actionKey(activeProject(),draft.id);if(actionTasks.has(key))return null;
+    const M=model(),blocked=M?.draftWriteBlock?.(allowUnconfirmed);
+    if(blocked){status(blocked);return null;}
     const task={key,kind,project:activeProject(),draftId:draft.id,message,slow:false};actionTasks.set(key,task);
+    task.write=M?.beginDraftWrite?.(kind,allowUnconfirmed);
     if(typeof setTimeout==='function')task.timer=setTimeout(()=>{if(actionTasks.get(key)!==task)return;task.slow=true;if(actionVisible(task))renderActions();},8000);
-    renderActions();return task;
+    if(!task.write)renderActions();return task;
   }
   function actionPhase(task,message) {
     task.message=message;if(actionVisible(task)){status(message);renderActions();}
@@ -133,7 +136,8 @@
   function finishAction(task) {
     if(typeof clearTimeout==='function')clearTimeout(task.timer);
     if(actionTasks.get(task.key)===task)actionTasks.delete(task.key);
-    if(actionVisible(task))renderActions();
+    if(task.write)model()?.finishDraftWrite?.(task.write);
+    else if(actionVisible(task))renderActions();
   }
   const workflowBlockers = new Set(['not_submitted','decision_pending','no_approval']);
   function readinessNextStep(item,draft) {
@@ -1234,7 +1238,9 @@
   function renderActions(state) {
     if (!actionsHost) return;
     const st = state || S();
-    const localTask=currentAction(st),busy=!!localTask;
+    const M=model(),localTask=currentAction(st);
+    const activeWrite=M?.draftWriteBlock?.(true),blocked=activeWrite||M?.draftWriteBlock?.();
+    const busy=!!(localTask||activeWrite);
     actionsHost.setAttribute('aria-busy',String(busy));
     const summary = st.summary || null;
     // 没本体（开放发现引导态）走简化底栏，避免一堆 disabled 控件 + 按钮换行。
@@ -1304,7 +1310,9 @@
       bar.append(rules);
     }
     renderReadinessItems(st,bar);
-    if(localTask){const progress=el('p','om-ab-progress',localTask.message+(localTask.slow?' 仍在处理，请勿重复点击；收到结果后会自动更新。':''));progress.setAttribute('role','status');progress.setAttribute('aria-live','polite');bar.append(progress);}
+    if(localTask||activeWrite){const progress=el('p','om-ab-progress',
+      localTask?localTask.message+(localTask.slow?' 仍在处理，请勿重复点击；收到结果后会自动更新。':''):activeWrite);
+      progress.setAttribute('role','status');progress.setAttribute('aria-live','polite');bar.append(progress);}
 
     const actions = el('div', 'om-ab-actions');
     // 历史版本是只读预览：底栏的动作也要锁住，否则用户会在"看 v1"的状态下点发布，
@@ -1321,9 +1329,9 @@
     btnReview.type = 'button';
     btnReview.setAttribute('aria-describedby','om-review-action-help');
     btnReview.setAttribute('aria-busy',String(localTask?.kind==='review'));
-    btnReview.disabled = !!(previewing || busy || !reviewGate.enabled || (submitted&&(bulkCount===null||bulkCount===0||st.reviewPlanLoading)));
+    btnReview.disabled = !!(previewing || busy || blocked || !reviewGate.enabled || (submitted&&(bulkCount===null||bulkCount===0||st.reviewPlanLoading)));
     btnReview.title = previewing ? previewLock
-      : (reviewGate.enabled
+      : blocked || (reviewGate.enabled
         ? '由服务端选择符合条件的变更批量批准；高风险、警告或阻断项在「按定义审核」中核对。'
         : reviewGate.reason);
     btnReview.addEventListener('click', validateAndReview);
@@ -1379,9 +1387,9 @@
       const warnOk = !warnItems.length
         || warnItems.every(item => ackWarnings.codes.has(item.code));
       noteInput.disabled = previewing || busy;
-      btnPub.disabled = previewing || busy || !!pendingPublication() || !(pubGate.enabled && hasNote && warnOk);
+      btnPub.disabled = previewing || busy || !!blocked || !!pendingPublication() || !(pubGate.enabled && hasNote && warnOk);
       btnPub.title = previewing ? previewLock
-        : !pubGate.enabled ? pubGate.reason
+        : blocked ? blocked : !pubGate.enabled ? pubGate.reason
           : !hasNote
             ? '先写发布说明（必填）：版本记录要能回答"这一版为什么发、谁发的"'
             : (!warnOk
@@ -1708,12 +1716,17 @@
       note:version.note??meta.publication?.note??attempt.body.note,actor:version.actor??meta.publication?.actor};
     if(versions.key===attempt.project){const index=versions.list.findIndex(item=>item.id===version.id);if(index<0)versions.list.push(listed);else versions.list[index]=listed;}
     const matches=M.S.draft?.id===attempt.draftId&&M.S.draft?.revision===attempt.revision&&!M.S.preview;
-    const broadcast=()=>document.dispatchEvent(new CustomEvent('ontology-model:published',{detail:{versionId:version.id,projectId:attempt.project,draftId:attempt.draftId}}));
+    const broadcast=(publishedRequest=null)=>document.dispatchEvent(new CustomEvent('ontology-model:published',{detail:{versionId:version.id,projectId:attempt.project,draftId:attempt.draftId,publishedRequest}}));
     if(!matches){if(recovered)status(publicationSummary(version));broadcast();return;}
     publishNote='';
+    let publishedRequest=null;
     if(typeof M.acceptPublication==='function'){
       const receipt=M.acceptPublication(version,{projectId:attempt.project,draftId:attempt.draftId,revision:attempt.revision});
-      if(receipt)void M.refreshPublished(receipt);
+      if(receipt){
+        // Both refreshes reconcile against the same post-publication snapshot.
+        publishedRequest=api(endpoint('/ontology'),undefined,'GET');
+        void M.refreshPublished(receipt,publishedRequest);
+      }
     }else{
       M.S.draft={...M.S.draft,status:'accepted',published_ontology_id:version.id};
       if(typeof M.refresh==='function')void M.refresh().catch(error=>{
@@ -1721,7 +1734,7 @@
       });
     }
     status(publicationSummary(version));
-    broadcast();
+    broadcast(publishedRequest);
   }
   async function sendPublication(attempt,M,task){
     const retry=attempt.phase==='retryable';
@@ -1768,12 +1781,12 @@
         status('原请求没有发布回执，草案状态或修订已变化。请在「版本管理」核对正式版本，再重新打开草案。',true);
       }
     }catch(error){attempt.phase='uncertain';if(publicationScope(attempt)&&!S().preview)status('无法核对发布结果，请稍后重试读取。'+error.message,true);}
-    finally{if(publicationScope(attempt))renderActions();}
+    finally{if(publicationScope(attempt)){M.syncDraftWriteState?.();renderActions();}}
   }
   async function retryPublication(attempt){
     const M=model();if(!M||attempt.phase!=='retryable'||!activePublicationAttempt(attempt)||S().draft?.id!==attempt.draftId
       ||S().draft?.revision!==attempt.revision||S().preview||window.Auth?.isAdmin?.()===false)return;
-    const task=beginAction('publish',S().draft,'正在重试原发布请求…');if(!task)return;
+    const task=beginAction('publish',S().draft,'正在重试原发布请求…',true);if(!task)return;
     try{await sendPublication(attempt,M,task);}finally{finishAction(task);}
   }
   async function publishDraft() {
@@ -1785,7 +1798,13 @@
     const project=activeProject(),actor=publicationActor(),id=draft.id,revision=draft.revision,base=publicationBase(project,id);
     const stillCurrent=()=>activeProject()===project&&publicationActor()===actor&&M.S.draft?.id===id&&M.S.draft.revision===revision&&!M.S.preview;
     try{
-      const readiness=await api(base+'/publish-readiness',undefined,'GET',{timeoutMs:30000,message:'读取发布条件超时。'});
+      const shown=M.S.readiness;
+      // The publish endpoint revalidates against current server data and fences the commit.
+      const matchesDraft=shown?.ready===true&&shown.draft_id===id&&shown.revision===revision
+        &&shown.validation_checked===true&&shown.validation_fingerprint
+        &&shown.validation_fingerprint===draft.validation_fingerprint;
+      const readiness=matchesDraft?shown:
+        await api(base+'/publish-readiness',undefined,'GET',{timeoutMs:30000,message:'读取发布条件超时。'});
       if(!stillCurrent())throw Error('项目、草案或修订已变化，请重新核对发布。');
       if(readiness.ready!==true){M.S.readiness=readiness;const blocker=(readiness.items||[]).find(item=>item.severity==='error');throw Error('还不能发布：'+(blocker?.message||blocker?.code||'服务端判定未就绪'));}
       if(readiness.revision!=null&&readiness.revision!==revision)throw Error('草案修订已变化，请重新核对审核与发布。');
@@ -2297,6 +2316,7 @@
         unsubscribers.push(ctx.on('draft:changed', rerender));
         // Background publication checks only change the action bar; keep in-progress edits intact.
         unsubscribers.push(ctx.on('stage:changed', () => renderActions()));
+        unsubscribers.push(ctx.on('draft-write:changed', () => renderActions()));
         // 进/出历史版本预览会改变"能不能编辑"与列表上的「正在查看」徽标：
         // 底栏要重画（按钮锁/解锁），抽屉开着时也要重画。
         unsubscribers.push(ctx.on('preview:changed', () => {
@@ -2308,6 +2328,7 @@
       renderPanel();
     },
     render(state) { renderPanel(state); },
+    hasUnconfirmedPublication() { return projectPublicationAttempts().size > 0; },
     // 画布「＋ 新建类」调它：清空选中后把焦点送进「新建术语」的名称输入框。
     focusCreate() { focusCreate(); },
     openCreate(preset={}) {

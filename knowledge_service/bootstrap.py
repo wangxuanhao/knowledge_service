@@ -12,6 +12,7 @@ from .integrations.embeddings import (
 )
 from .integrations.milvus_store import MilvusSchemaMismatch, MilvusStore, VectorDimensionMismatch
 from .integrations.neo4j_store import Neo4jProjectionAdapter, install as install_neo4j
+from .integrations.pdf_preview import render_pdf_page
 from .repository import (
     OntologyNotPublished,
     OntologyPublicationConflict,
@@ -32,5 +33,5 @@ __all__ = [
     'configured_encoder', 'encoder_dimension', 'MilvusStore', 'MilvusSchemaMismatch',
     'VectorDimensionMismatch', 'Neo4jProjectionAdapter', 'install_neo4j', 'OntologyNotPublished',
     'OntologyPublicationConflict', 'Repository', 'resolve_dsn', 'UserStore',
-    'cached_document_encoder',
+    'cached_document_encoder', 'render_pdf_page',
 ]

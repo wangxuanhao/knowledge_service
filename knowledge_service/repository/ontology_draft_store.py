@@ -262,52 +262,68 @@ class OntologyDraftStore:
         with self._lock:
             return [self._draft(row) for row in self._db.execute(sql, values).fetchall()]
 
+    def stage_inputs(self, project_id, draft_id):
+        """Count draft states and read only the selected draft's gate inputs."""
+        self.repo.get_project(project_id)
+        with self._lock:
+            row = dict(self._db.execute(
+                '''SELECT counts.*, selected.id, selected.status, selected.revision,
+                          selected.submitted_at, selected.base_ontology_id,
+                          selected.source_kind, selected.source_context
+                   FROM (
+                       SELECT count(*) AS draft_count,
+                              count(*) FILTER (WHERE status='pending') AS open_draft_count
+                       FROM ontology_drafts WHERE project_id=?
+                   ) AS counts
+                   LEFT JOIN ontology_drafts AS selected
+                       ON selected.project_id=? AND selected.id=?''',
+                (project_id, project_id, draft_id)).fetchone())
+        draft_count = row.pop('draft_count')
+        open_draft_count = row.pop('open_draft_count')
+        selected = None
+        if row['id'] is not None:
+            row['source_context'] = json.loads(row['source_context'])
+            selected = row
+        return draft_count, open_draft_count, selected
+
     def append_operations(self, project_id, draft_id, operations):
         if not isinstance(operations, (list, tuple)):
             raise ValueError('本体操作必须是列表')
         saved = []
         with self.repo._transaction():
             self.get(project_id, draft_id)
+            prepared = []
             for proposed in operations:
                 if not isinstance(proposed, dict):
                     raise ValueError('本体操作必须是对象')
-                operation = {
-                    'id': proposed.get('id') or str(uuid4()),
-                    'project_id': project_id,
-                    'draft_id': draft_id,
-                    'action': _required_text(proposed, 'action'),
-                    'target_iri': _required_text(proposed, 'target_iri'),
-                    'before': proposed.get('before'),
-                    'after': proposed.get('after'),
-                    'evidence': proposed.get('evidence', proposed.get('evidence_refs', [])),
-                    'impact': proposed.get('impact', {}),
-                    'validation': proposed.get('validation', {}),
-                    'risk': _required_text(proposed, 'risk'),
-                    'fingerprint': _required_text(proposed, 'fingerprint'),
-                    'reason': proposed.get('reason'),
-                    'supersedes_operation_id': proposed.get('supersedes_operation_id'),
-                    'created_at': proposed.get('created_at') or utc_now(),
-                }
-                _required_text(operation, 'id')
-                if operation['supersedes_operation_id'] == operation['id']:
+                operation_id = proposed.get('id') or str(uuid4())
+                supersedes = proposed.get('supersedes_operation_id')
+                _required_text({'id': operation_id}, 'id')
+                if supersedes == operation_id:
                     raise ValueError('本体操作不能替代自身')
-                self._db.execute(
-                    '''INSERT INTO ontology_operations
+                prepared.append((
+                    operation_id, project_id, draft_id,
+                    _required_text(proposed, 'action'), _required_text(proposed, 'target_iri'),
+                    _canonical_json(proposed.get('before')), _canonical_json(proposed.get('after')),
+                    _canonical_json(proposed.get('evidence', proposed.get('evidence_refs', []))),
+                    _canonical_json(proposed.get('impact', {})),
+                    _canonical_json(proposed.get('validation', {})),
+                    _required_text(proposed, 'risk'), _required_text(proposed, 'fingerprint'),
+                    proposed.get('reason'), supersedes, proposed.get('created_at') or utc_now(),
+                ))
+            batch_size = 500
+            for offset in range(0, len(prepared), batch_size):
+                batch = prepared[offset:offset + batch_size]
+                placeholders = ','.join('(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)' for _ in batch)
+                rows = self._db.execute(
+                    f'''INSERT INTO ontology_operations
                        (id,project_id,draft_id,action,target_iri,before_json,after_json,
                         evidence_json,impact_json,validation_json,risk,fingerprint,reason,
                         supersedes_operation_id,created_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                    (operation['id'], project_id, draft_id, operation['action'],
-                     operation['target_iri'], _canonical_json(operation['before']),
-                     _canonical_json(operation['after']),
-                     _canonical_json(operation['evidence']),
-                     _canonical_json(operation['impact']),
-                     _canonical_json(operation['validation']), operation['risk'],
-                     operation['fingerprint'], operation['reason'],
-                     operation['supersedes_operation_id'], operation['created_at']))
-                saved.append(self._operation(self._db.execute(
-                    'SELECT * FROM ontology_operations WHERE id=?',
-                    (operation['id'],)).fetchone()))
+                       VALUES {placeholders} RETURNING *''',
+                    [value for operation in batch for value in operation]).fetchall()
+                by_id = {row['id']: self._operation(row) for row in rows}
+                saved.extend(by_id[operation_id] for operation_id, *_ in batch)
         return saved
 
     def compare_and_set(self, project_id, draft_id, expected_revision, changes):
@@ -460,13 +476,18 @@ class OntologyDraftStore:
         can carry tens of MB of per-operation evidence; only a display path that
         also skips fingerprint verification may request this light form.
         """
-        self.get(project_id, draft_id)
+        self.repo.get_project(project_id)
         columns = ('*' if with_evidence else
                    'id, project_id, draft_id, action, target_iri, '
                    'before_json, after_json, impact_json, validation_json, '
                    'risk, fingerprint, reason, supersedes_operation_id, '
                    'created_at, seq')
         with self._lock:
+            exists = self._db.execute(
+                'SELECT 1 FROM ontology_drafts WHERE project_id=? AND id=?',
+                (project_id, draft_id)).fetchone()
+            if exists is None:
+                raise KeyError(draft_id)
             operations = self._db.execute(
                 f'''SELECT {columns} FROM ontology_operations
                     WHERE project_id=? AND draft_id=? ORDER BY seq''',
@@ -477,6 +498,15 @@ class OntologyDraftStore:
                 (project_id, draft_id)).fetchall()
         return ([self._operation(row, with_evidence) for row in operations],
                 [self._decision(row) for row in decisions])
+
+    def operation_evidence(self, project_id, draft_id, operation_ids):
+        """Load evidence for selected operations in an already-read draft."""
+        with self._lock:
+            rows = self._db.execute(
+                '''SELECT id, evidence_json FROM ontology_operations
+                   WHERE project_id=? AND draft_id=? AND id=ANY(?::text[])''',
+                (project_id, draft_id, list(operation_ids))).fetchall()
+        return {row['id']: json.loads(row['evidence_json']) for row in rows}
 
     def export(self, project_id):
         self.repo.get_project(project_id)

@@ -1,6 +1,7 @@
 """Standalone readiness contracts without application startup, PostgreSQL or encoders."""
 import ast
 from collections import Counter
+from contextlib import nullcontext
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +63,7 @@ class EditingReadinessTests(unittest.TestCase):
         self.service._revert_base = lambda *args: self.revert
         self.service._version_number = lambda *args: 1
 
-        self.service._history = lambda *args: (self.operations, self.decisions)
+        self.service._history = lambda *args, with_evidence=True: (self.operations, self.decisions)
         self.service._warning_codes = lambda report: {
             item['code'] for item in report.get('warnings', [])}
         self.service._base_turtle = lambda *args: 'base turtle'
@@ -191,7 +192,8 @@ class EditingReadinessTests(unittest.TestCase):
         self.assertFalse(result['ready'])
         self.assertTrue({'stale_source', 'validation_unavailable'}.issubset(
             {item['code'] for item in result['items']}))
-        self.assertEqual(self.calls['full_validation'], 1)
+        self.assertEqual(self.calls['source_snapshot'], 1)
+        self.assertEqual(self.calls['full_validation'], 0)
 
 
 class ReadinessRouteTests(unittest.TestCase):
@@ -209,8 +211,9 @@ class ReadinessRouteTests(unittest.TestCase):
         handler = next(item for item in install.body
                        if isinstance(item, ast.FunctionDef) and item.name == 'publish_readiness')
         router = APIRouter()
+        reader = SimpleNamespace(publish_readiness=readiness)
         namespace = {'router': router, 'Query': Query,
-                     'drafts': SimpleNamespace(publish_readiness=readiness)}
+                     'drafts': SimpleNamespace(read_view=lambda: nullcontext(reader))}
         module = ast.Module(body=[handler], type_ignores=[])
         exec(compile(ast.fix_missing_locations(module), str(path), 'exec'), namespace)
         app = FastAPI()

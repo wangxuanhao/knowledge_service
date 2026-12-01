@@ -205,7 +205,8 @@ def test_app_starts_preloading_before_accepting_interactive_requests(tmp_path):
 def test_warming_queries_fail_promptly_through_json_and_sse_while_keyword_stays_available(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from knowledge_service.api import create_app
-    from test_rule_document_oag import _ready_keyword_index
+    from keyword_index_fixture import install_keyword_store
+    from test_retrieval import activate_index
 
     class WarmingEncoder(embeddings.HashingEncoder):
         semantic = True
@@ -216,10 +217,13 @@ def test_warming_queries_fail_promptly_through_json_and_sse_while_keyword_stays_
         def encode(self, texts):
             raise AssertionError('interactive queries must not wait for model inference')
 
-    app = create_app(tmp_path / 'warming-requests', encoder=WarmingEncoder())
-    _ready_keyword_index(app.state.service, monkeypatch)
+    encoder = WarmingEncoder()
+    app = create_app(tmp_path / 'warming-requests', encoder=encoder)
+    service = app.state.service
+    install_keyword_store(service, monkeypatch)
     with TestClient(app) as client:
         project = client.post('/api/projects', json={'name': 'warming'}).json()['id']
+        activate_index(service.repository, project, encoder)
         base = f'/api/projects/{project}'
         for mode in ['semantic', 'hybrid']:
             response = client.post(base + '/search', json={'query': '未成年', 'retrieval_mode': mode})

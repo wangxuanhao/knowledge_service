@@ -437,7 +437,7 @@ def test_explicit_collection_creation_reuses_compatible_project_generations_with
     assert client.create_collection.call_args.args == (COLLECTION,)
     schema = client.create_collection.call_args.kwargs['schema']
     fields = {field.name: field for field in schema.fields}
-    assert len(fields) == len(catalog.column_defs()) == 21
+    assert len(schema.fields) == len(catalog.column_defs())
     assert set(fields) == {column.name for column in catalog.column_defs()}
     assert fields['embedding'].params['dim'] == 256
     assert fields['vector_id'].is_primary and not fields['vector_id'].auto_id
@@ -518,7 +518,7 @@ def test_rebuild_endpoint_uses_generation_without_dropping_shared_collection(
     app.state.service.milvus_store = store              # 测试里直接注入替身
     rebuild_calls = []
     class Sync:
-        def rebuild(self, project_id, target):
+        def rebuild(self, project_id, target, *, progress=None):
             rebuild_calls.append((project_id, target))
             return {'destination': 'generation-v2', 'indexed': 0, 'index_version': 2}
     app.state.service.projection_sync = Sync()
@@ -560,7 +560,7 @@ def test_rebuild_endpoint_uses_generation_when_dimension_matches(
     app.state.service.milvus_store = store
     rebuild_calls = []
     class Sync:
-        def rebuild(self, project_id, target):
+        def rebuild(self, project_id, target, *, progress=None):
             rebuild_calls.append((project_id, target))
             return {'destination': 'generation-v2', 'indexed': 0, 'index_version': 2}
     app.state.service.projection_sync = Sync()

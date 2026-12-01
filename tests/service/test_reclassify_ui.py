@@ -135,6 +135,8 @@ MOCKS = r"""() => {
       return reply({total:filtered.length,records:pageRows,
         next_cursor:offset+limit<filtered.length?String(offset+limit):null});
     }
+    if(parsed.pathname.endsWith('/records/counts'))
+      return reply({counts:Object.fromEntries(body.kinds.map(kind=>[kind,records.filter(row=>row.kind===kind).length]))});
     const recordId=parsed.pathname.match(/\/records\/([^/]+)$/)?.[1];
     if(recordId)return reply(records.find(row=>row.id===decodeURIComponent(recordId))||{});
     if(parsed.pathname.endsWith('/ontologies')) return reply({versions:[
@@ -184,14 +186,12 @@ def browser():
             browser.close()
 
 
-def _open(browser, tmp_path, before=None, ready=None):
+def _open(browser, before=None, ready=None):
     page = browser.new_page()
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.on('dialog', lambda dialog: dialog.accept())
-    shell = tmp_path / 'reclassify-ui.html'
-    shell.write_text(SHELL, encoding='utf-8')
-    page.goto(shell.as_uri())
+    page.set_content(SHELL)
     page.evaluate(MOCKS)
     if before:
         page.evaluate(before)
@@ -203,7 +203,7 @@ def _open(browser, tmp_path, before=None, ready=None):
     page.add_script_tag(content='\n'.join(helpers))
     for stylesheet in ('style.css', 'workspace.css', 'library-workspace.css', 'records-view.css'):
         page.add_style_tag(path=str(WEB / stylesheet))
-    for script in ('workspace-context.js', 'workspace-drawers.js', 'record-version-context.js',
+    for script in ('display-time.js', 'workspace-context.js', 'workspace-drawers.js', 'record-version-context.js',
                    'record-attribute-editor.js', 'record-create.js', 'records-view.js'):
         page.add_script_tag(path=str(WEB / script))
     page.evaluate("() => window.WorkspaceContext.enter('records')")
@@ -237,9 +237,9 @@ def _open(browser, tmp_path, before=None, ready=None):
     return page
 
 
-def test_ledger_has_no_migration_panel_and_points_at_the_workbench(browser, tmp_path):
+def test_ledger_has_no_migration_panel_and_points_at_the_workbench(browser):
     """台账没有迁移面板了；旧版本知识只留一行真话，并说清去哪儿处理。"""
-    page = _open(browser, tmp_path,
+    page = _open(browser,
                  ready="() => { const n=document.getElementById('ledger-stale-notice');"
                        " return n && !n.hidden && n.textContent.includes('4'); }")
     # ① 面板与它的三档处置、勾选框、迁移按钮都不在了
@@ -263,9 +263,9 @@ def test_ledger_has_no_migration_panel_and_points_at_the_workbench(browser, tmp_
     page.close()
 
 
-def test_stale_line_stays_hidden_when_nothing_is_stale(browser, tmp_path):
+def test_stale_line_stays_hidden_when_nothing_is_stale(browser):
     """真的 0 条不显示这行（所有知识都在当前版本上是最正常的情况，不该有提示）。"""
-    page = _open(browser, tmp_path, before='() => { window.mockNoStale = true; }')
+    page = _open(browser, before='() => { window.mockNoStale = true; }')
     notice = page.locator('#ledger-stale-notice')
     assert notice.count() == 1, '提示节点应在（只是隐藏），方便用同一处口径渲染'
     assert notice.is_hidden()
@@ -276,9 +276,9 @@ def test_stale_line_stays_hidden_when_nothing_is_stale(browser, tmp_path):
     page.close()
 
 
-def test_stale_line_stays_hidden_when_the_plan_is_unreadable(browser, tmp_path):
+def test_stale_line_stays_hidden_when_the_plan_is_unreadable(browser):
     """读不到就什么都别说：不编数字、不给入口 —— 与 C1 同一条规矩。"""
-    page = _open(browser, tmp_path, before='() => { window.mockPlanFail = true; }')
+    page = _open(browser, before='() => { window.mockPlanFail = true; }')
     notice = page.locator('#ledger-stale-notice')
     assert notice.is_hidden()
     assert not notice.is_visible(), '读不到时这行也不许占版面'
@@ -287,13 +287,13 @@ def test_stale_line_stays_hidden_when_the_plan_is_unreadable(browser, tmp_path):
     page.close()
 
 
-def test_ledger_has_an_attribute_view_with_subject_and_value(browser, tmp_path):
+def test_ledger_has_an_attribute_view_with_subject_and_value(browser):
     """台账的第四个视角：属性（属性名 = 值 + 所属实体）。
 
     属性以前被查询滤掉了（kinds 只有 entity/relation/chunk），界面上根本看不到 ——
     用户点名台账要维护「实体、关系、属性」。
     """
-    page = _open(browser, tmp_path)
+    page = _open(browser)
     page.keyboard.press('Escape')
     tabs = page.locator('.ledger-tab-label')
     labels = [tabs.nth(index).inner_text().strip() for index in range(tabs.count())]
@@ -313,14 +313,14 @@ def test_ledger_has_an_attribute_view_with_subject_and_value(browser, tmp_path):
     page.close()
 
 
-def test_ledger_only_reads_the_reclassify_plan(browser, tmp_path):
+def test_ledger_only_reads_the_reclassify_plan(browser):
     """台账只读那份重分类计划（渲染那一行提示），不干跑、不写入。
 
     迁移/重分类的 UI 入口原在旧审核台（ontology-workbench.js），该文件已随旧三页删除；
     当前入口在「本体建模层」发布流程。台账这一侧的口径保持不变：
     只读服务端计划、不自己判断替代映射、撤销列表仍认得出这次迁移。
     """
-    page = _open(browser, tmp_path)
+    page = _open(browser)
     # Inspect the real request made by the visible action. The generic reader
     # composes this URL, so a literal or an actor label cannot prove read-only use.
     assert page.evaluate('window.__reclassifyRequests') == [{

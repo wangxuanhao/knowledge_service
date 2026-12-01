@@ -28,6 +28,7 @@ function fixture(options = {}) {
     if (options.waitForFinalization && url.endsWith('/finalize')) await options.waitForFinalization;
     if (options.waitForReadiness && url.includes('/publish-readiness')) await options.waitForReadiness;
     if (options.waitForCommands && url.endsWith('/commands')) {await options.waitForCommands;return {id:'new',status:'pending',revision:3};}
+    if (options.commandReceipt && url.endsWith('/commands') && method === 'POST') return options.commandReceipt;
     if (url.includes('/publish-readiness')) return url.includes('view=editing')
       ? options.editingReadiness || {ready:false,validation_checked:false,requires_full_validation:false}
       : options.fullReadiness || {ready:true,validation_checked:true};
@@ -144,6 +145,24 @@ test('confirmed publication adopts its official snapshot without waiting or blan
   assert.equal(f.model.S.publication.createdAt,version.created_at);assert.equal(f.calls.length,0);
   const syncing=f.model.refreshPublished(receipt);assert.equal(f.model.S.loading,false);assert.equal(f.model.S.summary.classes[0].id,'saved');
   release();await syncing;assert.equal(f.model.S.publication.refreshState,'complete');
+});
+
+test('a saved command draws the returned revision without rereading the whole workspace', async () => {
+  const ontology = {classes:[{id:'parent'},{id:'child',parents:['parent']}],relations:[],attributes:[]};
+  const commandReceipt = {id:'new',status:'pending',revision:3,base_ontology_id:'published',ontology};
+  const f = fixture({commandReceipt});
+  Object.assign(f.model.S, {
+    ontologyId:'published', draft:{id:'new',status:'pending',revision:2}, showingDraft:true,
+  });
+  await f.model.sendCommand({action:'add_parent',target_iri:'child',value:'parent'});
+  assert.equal(f.model.S.draft.revision, 3);
+  assert.equal(f.model.S.summary, ontology);
+  assert.equal(f.model.S.graph.edges.length, 1);
+  assert.deepEqual(f.calls.map(call => call.url), [
+    '/p/ontology-drafts/new/commands',
+    '/p/ontology-drafts/stage-availability?draft_id=new',
+    '/p/ontology-drafts/new/publish-readiness?view=editing',
+  ]);
 });
 
 test('failed post-publication reads preserve success and retry only reads',async()=>{
@@ -392,6 +411,25 @@ test('parent discovery ignores double clicks while one model request is running'
   try { assert.equal(f.calls.filter(c => c.url.endsWith('/discover-parents')).length, 1); }
   finally { release(); await Promise.all([first, second]); }
   assert.equal(f.model.S.discoveringParents, false);
+});
+
+test('parent discovery leaves candidate browsing available and does not reload the project on a no-op', async () => {
+  let release;
+  const waitForParents = new Promise(resolve => { release = resolve; });
+  const f = fixture({ withRoot: true, withSidebar: true, twoClasses: true, waitForParents, discovery: {
+    published: true, candidate_status_counts: { pending: 10, included_in_draft: 100 },
+  } });
+  await f.model.refresh();
+  const ontologyReads = () => f.calls.filter(call => call.url === '/p/ontology').length;
+  const before = ontologyReads();
+  const run = f.model.discoverParents();
+  try {
+    assert.doesNotMatch(f.tasks.innerHTML, /id="om-generate-draft-inline"[^>]*disabled/);
+  } finally {
+    release();
+    await run;
+  }
+  assert.equal(ontologyReads(), before);
 });
 
 

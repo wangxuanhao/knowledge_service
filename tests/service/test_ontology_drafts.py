@@ -3,7 +3,7 @@ from threading import Barrier, Thread
 import json
 
 import pytest
-from rdflib import RDFS, URIRef
+from rdflib import Graph, RDFS, URIRef
 
 from knowledge_service.repository import OntologyPublicationConflict, Repository
 from knowledge_service.services.ontology import Ontology
@@ -80,6 +80,63 @@ def test_draft_version_checks_do_not_load_turtle_history(tmp_path, monkeypatch):
     assert service._revert_base(project_id, {
         'source_kind': 'revert', 'base_ontology_id': 'missing',
     }) is None
+
+
+def test_stage_state_reads_selected_draft_without_loading_all_drafts_or_evidence(
+        tmp_path, monkeypatch):
+    _, service, project_id, base = setup_service(tmp_path)
+    draft = service.create(project_id, base['id'], 'manual', 'editing', 'author')
+    draft = add_label(service, project_id, draft)
+    read_history = service._history
+
+    def stage_history(*args, **kwargs):
+        assert kwargs.get('with_evidence') is False
+        return read_history(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_history', stage_history)
+    monkeypatch.setattr(service.store, 'list', lambda *_: pytest.fail('loaded all drafts'))
+    stage = service.stage_state(project_id, draft['id'])
+    assert stage['draft_count'] == stage['open_draft_count'] == 1
+    assert stage['pending_phase'] == 'editing'
+    assert '1 条变更' in stage['next_action']['title']
+
+
+def test_append_command_replays_existing_prefix_without_round_tripping_every_atom(
+        tmp_path, monkeypatch):
+    _, service, project_id, base = setup_service(tmp_path)
+    draft = service.create(project_id, base['id'], 'manual', 'editing', 'author')
+    for index in range(12):
+        draft = add_label(service, project_id, draft, f'label {index}')
+    serialized = []
+    original = Graph.serialize
+
+    def track_serialize(graph, *args, **kwargs):
+        serialized.append(1)
+        return original(graph, *args, **kwargs)
+
+    monkeypatch.setattr(Graph, 'serialize', track_serialize)
+    updated = add_label(service, project_id, draft, 'new label')
+    assert len(serialized) < 12
+    assert len(updated['operations']) == 13
+    assert set(Ontology(updated['turtle']).graph) == set(
+        Ontology(service.get(project_id, draft['id'])['turtle']).graph)
+
+
+def test_draft_reads_decode_draft_fields_once(tmp_path, monkeypatch):
+    _, service, project_id, base = setup_service(tmp_path)
+    draft = service.create(project_id, base['id'], 'manual', 'editing', 'author')
+    draft = add_label(service, project_id, draft)
+    decoded = []
+    decode = service.store._draft
+
+    def count_decode(row):
+        decoded.append(row['id'])
+        return decode(row)
+
+    monkeypatch.setattr(service.store, '_draft', count_decode)
+    current = service.get(project_id, draft['id'])
+    assert current['operations'] == draft['operations']
+    assert decoded == [draft['id']]
 
 
 def test_create_with_command_invalid_diff_rolls_back_draft_and_operations(tmp_path):
@@ -921,6 +978,26 @@ def test_atomic_publish_rechecks_source_inside_repository_transaction(tmp_path):
     assert repo._ontology_drafts.export(project_id)['publish_requests'] == []
     # 发布被拦下之后草案还是「待处理」：修好来源可以重新试（旧断言是 reviewed）。
     assert repo._ontology_drafts.get(project_id, draft['id'])['status'] == 'pending'
+
+
+def test_publish_preflight_reuses_the_checked_source_snapshot(tmp_path, monkeypatch):
+    repo, service, project_id, base = setup_service(tmp_path)
+    _, draft, reviewed = _review_candidate_draft(
+        repo, service, project_id, base, 'publication-source')
+    source_checks = []
+    read_source = service._source_snapshot
+
+    def checked_source(*args, **kwargs):
+        source_checks.append(1)
+        return read_source(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_source_snapshot', checked_source)
+    prepared = service.publish_preflight(
+        project_id, draft['id'], reviewed['revision'], base['id'],
+        reviewed['validation_fingerprint'], [], 'preflight', 'publisher',
+        '用例：发布预检使用同一份来源快照')
+    assert prepared['validation_fingerprint'] == reviewed['validation_fingerprint']
+    assert source_checks == [1]
 
 
 def test_publish_rejects_tampered_summary_before_writing(tmp_path):

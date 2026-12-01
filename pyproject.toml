@@ -44,7 +44,8 @@ include = ["knowledge_service*"]
 [tool.setuptools.package-data]
 # 迁移 SQL 必须随包分发：源码目录之外安装 wheel 后也要能执行迁移（规划 §5.1）
 knowledge_service = [
-  "web/*.html", "web/*.css", "web/*.js", "web/vendor/*.js", "resources/*.ttl",
+  "web/*.html", "web/*.css", "web/*.js", "web/*.mjs", "web/vendor/*.js",
+  "web/vendor/pdfjs/**/*", "resources/*.ttl",
   "repository/migrations/*.sql", "repository/migrations/legacy/*.sql", "resources/ocr/*.json",
 ]
 

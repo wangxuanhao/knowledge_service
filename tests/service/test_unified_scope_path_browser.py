@@ -17,8 +17,7 @@ SCREENSHOT_ROOT = Path(__file__).resolve().parents[2] / '.benchmarks' / 'unified
 
 def _open_scope(page):
     if not page.locator('#cb-details').evaluate('(element) => element.open'):
-        with page.expect_response(lambda response: response.url.endswith('/metadata/facets')):
-            page.click('#scope-toggle')
+        page.click('#scope-toggle')
     page.wait_for_function("document.getElementById('metadata-facet-summary').textContent.includes('系统字段')")
 
 
@@ -51,6 +50,36 @@ def test_scope_contains_all_business_and_graph_constraints(workbench):
     for control in ('query-platforms', 'query-businesses', 'query-audiences'):
         assert page.locator('#' + control).is_visible()
     _capture(page, 'unified-scope-1280.png')
+    assert not workbench.errors
+
+
+def test_unfilled_option_can_be_combined_and_restored_in_shared_scope(workbench):
+    page = workbench.page
+    workbench.service.repository.put_batch(workbench.project, [{
+        'id': 'scope-jd', 'kind': 'document', 'text': '京东范围测试',
+        'metadata': {'applicability': {'platforms': {'mode': 'specific', 'values': ['京东']}}},
+    }])
+    with page.expect_response(lambda response: response.url.endswith('/applicability-values')) as values:
+        _open_scope(page)
+    assert '京东' in values.value.json()['platforms']
+    for dimension in ('platforms', 'businesses', 'audiences'):
+        picker = page.locator('#query-' + dimension)
+        picker.locator('summary').click()
+        picker.get_by_role('checkbox', name='未填写', exact=True).check()
+        if dimension == 'platforms':
+            picker.get_by_role('checkbox', name='京东', exact=True).check()
+    page.click('#apply-scope')
+    expected = {
+        'platforms': {'mode': 'specific_or_unknown', 'values': ['京东']},
+        'businesses': {'mode': 'unknown_only', 'values': []},
+        'audiences': {'mode': 'unknown_only', 'values': []},
+    }
+    assert page.evaluate('scope().applicability') == expected
+    assert page.evaluate("WorkspaceContext.read(current, 'qa').applicability") == expected
+    assert '业务：未填写' in page.locator('#applied-scope-chips').inner_text()
+    page.click('#scope-toggle')
+    for dimension in expected:
+        assert page.locator(f'#query-{dimension} input[value=""]').is_checked()
     assert not workbench.errors
 
 
@@ -139,6 +168,53 @@ def test_metadata_picker_hides_system_fields_and_keeps_business_fields(workbench
     assert not workbench.errors
 
 
+def test_filter_rows_support_record_choices_manual_ids_and_local_time(workbench):
+    page = workbench.page
+    _open_scope(page)
+    page.click('#cb-add')
+    expiry = page.locator('#cb-rows .cb-row').nth(0)
+    expiry.locator('.cb-field').select_option('valid_until')
+    expiry.locator('.cb-op').select_option('lte')
+    date = expiry.locator('input[type="datetime-local"]')
+    assert date.count() == 1
+    now = page.evaluate('Date.now()')
+    expiry.get_by_role('button', name='现在', exact=True).click()
+    selected_time = page.evaluate("Date.parse(JSON.parse(document.getElementById('filters').value).and[0].value)")
+    assert now <= selected_time <= page.evaluate('Date.now()')
+    date.fill('2026-10-25T14:30')
+    cutoff = page.evaluate("new Date('2026-10-25T14:30').toISOString()")
+
+    page.click('#cb-add')
+    kind = page.locator('#cb-rows .cb-row').nth(1)
+    kind.locator('.cb-field').select_option('kind')
+    kind.get_by_role('combobox', name='记录种类的值').select_option('entity')
+
+    page.click('#cb-add')
+    record = page.locator('#cb-rows .cb-row').nth(2)
+    record.locator('.cb-field').select_option('id')
+    record.get_by_role('combobox', name='选择已有记录 ID').select_option(label='退款商户 · a')
+    manual = record.get_by_role('textbox', name='记录 ID的值')
+    assert manual.input_value() == 'a'
+    manual.fill('my-record-id')
+
+    page.click('#cb-add')
+    source = page.locator('#cb-rows .cb-row').nth(3)
+    source.locator('.cb-field').select_option('source_id')
+    source.get_by_role('combobox', name='选择已有原文片段所属文档 ID').select_option(label='退款规则 · d')
+    page.click('#apply-scope')
+
+    assert page.evaluate('scope().filters') == {'and': [
+        {'field': 'valid_until', 'op': 'lte', 'value': cutoff},
+        {'field': 'kind', 'op': 'eq', 'value': 'entity'},
+        {'field': 'id', 'op': 'eq', 'value': 'my-record-id'},
+        {'field': 'source_id', 'op': 'eq', 'value': 'd'},
+    ]}
+    page.click('#scope-toggle')
+    assert date.input_value() == '2026-10-25T14:30'
+    assert manual.input_value() == 'my-record-id'
+    assert not workbench.errors
+
+
 def test_graph_path_tool_opens_in_inspector_and_inspects_actual_relation(workbench):
     page = workbench.page
     assert page.locator('.graph-toolbar #graph-path-toggle').count() == 1
@@ -167,7 +243,7 @@ def test_advanced_json_scope_summary_and_reset_remain_consistent(workbench):
     assert page.evaluate('scope().filters') is None
     page.click('#apply-scope')
     assert page.evaluate('scope().filters') == filters
-    assert '更多字段' in page.locator('#applied-scope-chips').inner_text()
+    assert '文档标题 等于 退款规则' in page.locator('#applied-scope-chips').inner_text()
     _open_scope(page)
     page.click('#reset-scope')
     assert page.locator('#filters').input_value() == ''

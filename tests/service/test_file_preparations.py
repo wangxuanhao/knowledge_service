@@ -1,6 +1,8 @@
 """Durable preparation boundaries, verified against isolated PostgreSQL."""
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+from threading import Event
 import time
 from fastapi.testclient import TestClient
 import pytest
@@ -38,7 +40,7 @@ def test_preparation_status_skips_full_parse_and_per_session_reads(prep, monkeyp
     client.app.state.preparation_runner.close()
     listing = root.rsplit('/', 1)[0]
     assert client.post(listing, json={}).status_code == 201
-    store = client.app.state.preparations.store
+    store = type(client.app.state.preparations.store)
 
     def unexpected_task(*args):
         raise AssertionError('status polling loaded the full parse result')
@@ -64,10 +66,128 @@ def test_preparation_status_skips_full_parse_and_per_session_reads(prep, monkeyp
     assert result['chunks'] and 'Hello' in result['text']
 
 
+def test_preparation_status_reads_committed_snapshot_during_write(prep):
+    client, root = prep
+    item = upload(client, root)
+    committed = client.get(root).json()
+    store = client.app.state.preparations.store
+    entered = Event()
+    release = Event()
+
+    def hold_write():
+        with store.guard(committed['project_id']):
+            session = store.get(committed['project_id'], committed['id'], 'system:auth-disabled')
+            session['items'][0]['metadata_version'] += 1
+            store.save(session)
+            entered.set()
+            assert release.wait(8)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(hold_write)
+        try:
+            assert entered.wait(3) or writer.result(timeout=0)
+            request = pool.submit(client.get, root)
+            response = request.result(timeout=3)
+            assert response.status_code == 200, response.text
+            assert response.json() == committed
+        finally:
+            release.set()
+        writer.result(timeout=3)
+
+    assert client.get(root).json()['items'][0]['metadata_version'] == item['metadata_version'] + 1
+
+
+def test_selected_parse_and_publish_preserve_unselected_and_new_uploads(prep, monkeypatch):
+    from knowledge_service.integrations.document_parser import DocumentParser
+
+    client, root = prep
+    first = upload(client, root, 'first.md', b'# First', key='first')
+    second = upload(client, root, 'second.md', b'# Second', key='second')
+    entered, release = Event(), Event()
+    parse_original = DocumentParser.parse
+    calls = []
+
+    def delayed_parse(*args, **kwargs):
+        calls.append(1)
+        entered.set()
+        assert release.wait(15), 'test did not release the parser'
+        return parse_original(*args, **kwargs)
+
+    monkeypatch.setattr(DocumentParser, 'parse', delayed_parse)
+
+    def items():
+        return {item['id']: item for item in client.get(root).json()['items']}
+
+    def parse_body(*selected, key):
+        return {'item_ids': [item['id'] for item in selected],
+                'versions': {item['id']: item['metadata_version'] for item in selected},
+                'idempotency_key': key}
+
+    def publish_body(*selected, key):
+        return {**parse_body(*selected, key=key),
+                'result_versions': {item['id']: item['chunk_version'] for item in selected},
+                'settings': {'extraction_mode': 'documents'}}
+
+    parse = parse_body(first, key='parse-first')
+    try:
+        started = client.post(root + '/parse', json=parse)
+        assert started.status_code == 202, started.text
+        assert entered.wait(10), 'selected parse did not reach the parser'
+        third = upload(client, root, 'third.md', b'# Third', key='third')
+        assert client.post(root + '/parse', json=parse).status_code == 202
+        conflict = client.post(root + '/parse', json={**parse_body(second, key='stale'),
+                                                     'versions': {second['id']: 0}})
+        assert conflict.status_code == 409, conflict.text
+        early = client.post(root + '/publish', json=publish_body(first, second, key='early'))
+        assert early.status_code == 409, early.text
+        current = items()
+        assert current[first['id']]['status'] == 'running'
+        task_id = current[first['id']]['parse_task_id']
+        assert all(current[x['id']]['status'] == 'staged' and current[x['id']]['parse_task_id'] is None
+                   for x in (second, third))
+        assert all(not item.get('batch_id') for item in current.values())
+    finally:
+        release.set()
+
+    for _ in range(150):
+        current = items()
+        if current[first['id']]['result_ready']:
+            break
+        time.sleep(.03)
+    parsed = current[first['id']]
+    assert parsed['result_ready'] and parsed['parse_task_id'] == task_id
+    assert len(calls) == 1
+    mixed = client.post(root + '/publish', json=publish_body(parsed, second, key='mixed'))
+    assert mixed.status_code == 409, mixed.text
+    assert all(not item.get('batch_id') for item in items().values())
+
+    publication = publish_body(parsed, key='publish-first')
+    receipt = client.post(root + '/publish', json=publication)
+    assert receipt.status_code == 202, receipt.text
+    batch = receipt.json()['batch_id']
+    replay = client.post(root + '/publish', json=publication)
+    assert replay.status_code == 202 and replay.json()['batch_id'] == batch
+    assert [item['id'] for item in receipt.json()['items']] == [first['id']]
+    current = items()
+    assert current[first['id']]['batch_id'] == batch
+    assert all(current[x['id']]['status'] == 'staged' for x in (second, third))
+
+    started = client.post(root + '/parse', json=parse_body(third, key='parse-third'))
+    assert started.status_code == 202, started.text
+    for _ in range(150):
+        current = items()
+        if current[third['id']]['result_ready']:
+            break
+        time.sleep(.03)
+    assert current[third['id']]['result_ready'] and len(calls) == 2
+    assert current[second['id']]['status'] == 'staged'
+    assert current[first['id']]['batch_id'] == batch
+
+
 def test_preparation_result_shows_current_title_and_time_before_publication(prep):
     client, root = prep
     body = (
-        '# 售后规则\n\n发布时间：2026年2月1日\n生效时间：2026年3月1日\n'
+        '# 售后规则\n\n发布时间：2026年2月1日（2026年2月15日修订，2026年3月1日施行）\n'
         '失效时间：2026年4月1日\n\n> 失效时间：2026年5月1日\n\n退款条件。'
     )
     item = upload(client, root, 'rules.md', body.encode())
@@ -91,7 +211,9 @@ def test_preparation_result_shows_current_title_and_time_before_publication(prep
     assert dates['published_at'].startswith('2026-01-31T16:00:00')
     assert dates['valid_from'].startswith('2026-02-28T16:00:00')
     assert dates['valid_until'].startswith('2026-03-31T16:00:00')
-    end = dates['document_temporal']['fields']['valid_until']
+    fields = dates['document_temporal']['fields']
+    assert fields['revised_at']['value'].startswith('2026-02-14T16:00:00')
+    end = fields['valid_until']
     assert end['status'] == 'extracted'
     assert [candidate['raw'] for candidate in end['candidates']] == ['2026年4月1日']
 
@@ -121,6 +243,8 @@ def test_preparation_result_shows_current_title_and_time_before_publication(prep
     stored = operations.batches.store.list_items(
         item['project_id'], published.json()['batch_id'])['items'][0]['result']['document']
     assert stored['metadata']['title'] == revised['title']
+    assert stored['metadata']['published_at'] == dates['published_at']
+    assert stored['metadata']['revised_at'] == fields['revised_at']['value']
     assert stored['valid_from'] == revised['document_time']['valid_from']
     assert stored['valid_until'] == revised['document_time']['valid_until']
 
@@ -480,6 +604,92 @@ def test_resource_zip_previews_html_markdown_video_without_parser(prep,monkeypat
         assert 'data:video/mp4;base64,' in value['html']
         assert value['warnings']==[]
 
+def test_zip_pdf_attachments_preview_and_download_from_staged_file(prep):
+    import zipfile
+    from test_pdf_page_preview import pdf_bytes
+
+    client, root = prep
+    pdf = pdf_bytes()
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, 'w') as archive:
+        archive.writestr('outer/main.md', '# 规则\n\n[附件](assets/%E9%99%84%E4%BB%B6.pdf)\n\n'
+                         '[缺失](assets/missing.pdf)\n\n[官网](https://example.com/rules.pdf?version=1)\n\n'
+                         '[普通网页](https://example.com/news)\n\n[站点文件](/public/document.pdf)')
+        archive.writestr('outer/assets/附件.pdf', pdf)
+        archive.writestr('outer/assets/unreferenced.pdf', pdf)
+    item = upload(client, root, 'rules.zip', bundle.getvalue())
+    path = f"{root}/items/{item['id']}"
+    response = client.get(path + '/preview')
+    assert response.status_code == 200, response.text
+    view = response.json()
+    local, missing, external, unlinked = view['attachments']
+    assert (local['name'], local['status']) == ('附件.pdf', 'available')
+    assert missing['status'] == 'missing'
+    assert external['url'] == 'https://example.com/rules.pdf?version=1'
+    assert local['package_path'] == 'assets/附件.pdf'
+    assert unlinked['package_path'] == 'assets/unreferenced.pdf'
+    assert unlinked['status'] == 'available'
+    assert 'href="https://example.com/news"' in view['html']
+    assert 'href="/public/document.pdf"' in view['html']
+    assert 'href="#pdf-attachment-1" data-pdf-attachment-id="1"' in view['html']
+    assert 'href="assets/' not in view['html'] and 'href="https://example.com/rules.pdf' not in view['html']
+    attachment = path + '/attachments/' + str(local['id'])
+    download = client.get(attachment)
+    assert download.content == pdf
+    assert download.headers['content-disposition'].startswith('attachment;')
+    page = client.get(attachment + '/pdf-preview?page=2')
+    assert page.status_code == 200, page.text
+    assert page.json()['page_number'] == 2
+    assert client.get(path + '/attachments/' + str(missing['id'])).status_code == 404
+    assert client.get(path + '/attachments/' + str(external['id'])).status_code == 404
+    assert client.get(path + '/attachments/' + str(unlinked['id'])).content == pdf
+    assert client.get(path + '/attachments/99').status_code == 404
+
+
+def test_repeated_staged_pdf_preview_reuses_the_package_index_and_render(prep, monkeypatch):
+    import zipfile
+    from uuid import uuid4
+
+    from knowledge_service.integrations import pdf_preview
+    from knowledge_service.services import preparations
+    from test_pdf_page_preview import pdf_bytes
+
+    client, root = prep
+    raw = pdf_bytes() + ('\n% ' + uuid4().hex).encode()
+    blob = io.BytesIO()
+    with zipfile.ZipFile(blob, 'w') as archive:
+        archive.writestr('main.md', '# Rules\n\n[Document](assets/rules.pdf)')
+        archive.writestr('assets/rules.pdf', raw)
+    item = upload(client, root, 'rules.zip', blob.getvalue())
+    path = f"{root}/items/{item['id']}/attachments/1/pdf-preview"
+    parses = []
+    renders = []
+    parse = preparations.parse_markdown
+    run = pdf_preview.subprocess.run
+
+    def count_parse(text, *args, **kwargs):
+        parses.append(text)
+        return parse(text, *args, **kwargs)
+
+    def count_render(*args, **kwargs):
+        renders.append(kwargs['input'])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(preparations, 'parse_markdown', count_parse)
+    monkeypatch.setattr(pdf_preview.subprocess, 'run', count_render)
+    first_page = client.get(path)
+    assert first_page.status_code == 200
+    assert client.get(path).json() == first_page.json()
+    assert client.get(path + '?page=2').json()['page_number'] == 2
+    assert len(parses) == 1
+    assert renders == [raw, raw]
+
+    operations = client.app.state.preparations
+    with operations.store.guard(item['project_id']):
+        operations.store.db.execute('DELETE FROM preparation_files WHERE id=?', (item['id'],))
+    assert client.get(path).status_code == 404
+
+
 def test_shared_queued_task_survives_first_session_expiry(prep):
     client,root=prep
     client.app.state.preparation_runner.close()
@@ -639,6 +849,36 @@ def test_cancel_between_result_and_publish_prevents_any_formal_write(prep,monkey
     response=client.post(root+'/publish',json={'item_ids':[item['id']],'versions':{item['id']:1},'result_versions':{item['id']:item['chunk_version']},'idempotency_key':'cancel-race'})
     assert response.status_code==409,response.text
     assert operations.batches.store.list_batches(item['project_id'])['total']==0
+
+
+def test_publish_reads_parse_result_once_and_batches_frozen_blocks(prep, monkeypatch):
+    client, root = prep
+    markdown = ('# Rules\n\n' + '\n\n'.join(f'Rule number {i}.' for i in range(30))).encode()
+    item = ready(client, root, upload(client, root, data=markdown))
+    client.app.state.preparation_runner.close()
+    client.app.state.ingest_batch_runner.close()
+    operations = client.app.state.preparations
+    db = operations.store.db
+    statements = []
+    execute = db.execute
+
+    def record(sql, *args, **kwargs):
+        statements.append(sql)
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(db, 'execute', record)
+    item_id = item['id']
+    response = client.post(root + '/publish', json={
+        'item_ids': [item_id], 'versions': {item_id: 1},
+        'result_versions': {item_id: item['chunk_version']}, 'idempotency_key': 'one-read-publish',
+    })
+    assert response.status_code == 202, response.text
+    assert sum(sql.startswith('SELECT * FROM preparation_tasks WHERE id=') for sql in statements) == 1
+    assert sum(sql.startswith('INSERT INTO parsed_blocks ') for sql in statements) <= 1
+    batch = operations.batches.store.list_items(item['project_id'], response.json()['batch_id'])['items'][0]
+    source = operations.sources.get(item['project_id'], batch['source_version_id'])
+    assert len(source['blocks']) == 31
+    assert all(block['block_id'] in source['rendered_html'] for block in source['blocks'])
 
 
 def test_system_default_ocr_disabled_is_applied_to_resource_assets(prep,monkeypatch):

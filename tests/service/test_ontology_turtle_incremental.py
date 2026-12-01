@@ -108,13 +108,15 @@ def test_command_keeps_blocked_prefix_separate_and_rejects_invalid_diff(monkeypa
     base = PREFIX + 'ex:A a owl:Class . ex:B a owl:Class ; rdfs:subClassOf ex:A .'
     edited = PREFIX + 'ex:A a owl:Class . ex:B a owl:Class .'
     service = compiler()
-    service.store = SimpleNamespace(get=Mock(return_value=DRAFT), append_operations=Mock())
+    service.store = SimpleNamespace(get=Mock(return_value=DRAFT), append_operations=Mock(return_value=[]))
     service._assert_revision = Mock()
     service._check_current = Mock()
     service._base_turtle = Mock(return_value=base)
-    service._ontology_for_draft = Mock(return_value=(base, []))
+    service._history = Mock(return_value=([], []))
+    service._active_from_history = Mock(return_value=[])
+    service._apply_active_overlay = Mock(return_value=base)
     service._cas = Mock(return_value={**DRAFT, 'revision': 2})
-    service._preview = Mock(side_effect=lambda _p, draft: draft)
+    service._preview = Mock(side_effect=lambda _p, draft, **kwargs: draft)
     with pytest.raises(ValueError):
         service.command('p', 'd', 1, {'action': 'diff_turtle', 'edited_turtle': edited + 'invalid['})
     service.store.append_operations.assert_not_called()

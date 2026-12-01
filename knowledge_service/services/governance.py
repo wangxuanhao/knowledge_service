@@ -1,15 +1,19 @@
 """版本化实体治理：Semantica 建议、事务化服务写入。"""
 import json
 import hashlib
+import logging
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
+from ..core.logging import project_operation
 from ..models import RecordWrite
 from ..domain.applicability import scope_identity
 from ..domain.entity_identity import (compatible_identity, require_projection_ready, source_boundary)
 from ..repository.attribute_conflicts import ConflictReads
 from .service import public
 from ..core.time import utc_now
+
+LOG = logging.getLogger(__name__)
 
 
 def writable(row):
@@ -231,6 +235,7 @@ class Governance:
                     'affected_records':{'relations':len(relations),'attributes':len(attributes)},
                     'attributes':[public(row) for row in attributes]}
 
+    @project_operation(LOG, '合并实体')
     def merge(self,p,keep_id,drop_id,expected_versions,resolution_decision=None,
               attribute_winners=None, actor='merge-governance',preview_fingerprint=None,
               confirmed_identity=False,defer_milvus_sync=False):
@@ -428,6 +433,7 @@ class Governance:
         return [{'name':members[0]['text'],'type':key[1],'members':members}
                 for key,members in sorted(groups.items()) if len(members)>1]
 
+    @project_operation(LOG, '扫描重复实体')
     def scan_duplicates(self,p,*,limit=20,cursor=None,document_id=None,document_version_id=None,document_mode=None,
                         reviewer=None):
         from ..repository.duplicate_entities import DuplicateReads
@@ -490,6 +496,7 @@ class Governance:
             scoped.repo = reader
             return DuplicatePartitions(scoped).plan(p, key, assignments, expected_versions).preview()
 
+    @project_operation(LOG, '确认重复实体分区')
     def confirm_duplicate_partition(self, p, key, assignments, expected_versions, preview_fingerprint, *, actor):
         from .duplicate_partitions import DuplicatePartitions
         with self.service.lock:

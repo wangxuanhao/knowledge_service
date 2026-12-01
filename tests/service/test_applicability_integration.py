@@ -50,6 +50,40 @@ def test_scoped_and_search_keep_platforms_separate(system, monkeypatch):
     assert [row['id'] for row in result['hits']] == ['meituan']
 
 
+@pytest.mark.parametrize(('dimension', 'value'), [
+    ('platforms', '京东'), ('businesses', '直播'), ('audiences', '商户'),
+])
+def test_missing_scope_is_a_distinct_query_option_across_reads(system, monkeypatch, dimension, value):
+    from knowledge_service.models import Search
+    from knowledge_service.services.answer_validity import reference_candidates
+
+    repo, service, project = system
+    repo.put_batch(project, [
+        {'id': key, 'kind': 'chunk', 'text': '直播管理规范', 'metadata': metadata}
+        for key, metadata in [
+            ('legacy', {}),
+            ('explicit-missing', {'applicability': {dimension: {'mode': 'unknown', 'values': []}}}),
+            ('concrete', {'applicability': {dimension: {'mode': 'specific', 'values': [value]}}}),
+            ('other', {'applicability': {dimension: {'mode': 'specific', 'values': ['另一个值']}}}),
+            ('all', {'applicability': {dimension: {'mode': 'all', 'values': []}}}),
+        ]
+    ])
+    ready_keyword_index(service, project, monkeypatch)
+    for mode, values, expected in [
+        ('unknown_only', [], {'legacy', 'explicit-missing'}),
+        ('specific_or_unknown', [value], {'legacy', 'explicit-missing', 'concrete', 'all'}),
+    ]:
+        request = Search(query='直播管理', retrieval_mode='keyword', kinds=['chunk'],
+                         applicability={dimension: {'mode': mode, 'values': values}}).model_dump()
+        assert {row['id'] for row in service.scoped(project, request)} == expected
+        assert {row['id'] for row in service.search(project, request)['hits']} == expected
+        references, _ = reference_candidates(service, project, request)
+        assert {row['id'] for row in references} == expected
+        context = question_context(service, project, {**request, 'hops': 0})
+        assert context['applicability'] == request['applicability']
+        assert {row['id'] for row in context['hits']} == expected
+
+
 def test_multi_platform_search_ranks_each_platform_and_keeps_empty_groups(system, monkeypatch):
     _, service, project_id = system
     service.write(project_id, [

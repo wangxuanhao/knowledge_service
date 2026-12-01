@@ -18,11 +18,11 @@
 #tab-ontology-model.ontology-model .om-canvas-stage canvas{display:block}
 
 /* 层带覆盖层：叠在画布之上、不吃事件（交互仍落到 Cytoscape）。
-   浅青底色块 + 青描边；is-shade（关系层带）用淡靛蓝。 */
+   已定义继承的层使用浅色边框，独立类使用无边框网格。 */
 #tab-ontology-model.ontology-model .om-canvas-bands{position:absolute;left:0;top:0;width:100%;height:100%;z-index:2;pointer-events:none;overflow:visible}
-#tab-ontology-model.ontology-model .om-canvas-band{fill:rgba(14,124,123,.06);stroke:rgba(14,124,123,.16);stroke-width:1}
-#tab-ontology-model.ontology-model .om-canvas-band.is-shade{fill:rgba(70,109,133,.045);stroke:rgba(70,109,133,.17)}
-#tab-ontology-model.ontology-model .om-canvas-band-label{fill:#5f7d7c;font-size:11px;font-family:Inter,"Microsoft YaHei",sans-serif;letter-spacing:.06em;font-weight:600}
+#tab-ontology-model.ontology-model .om-canvas-band{fill:rgba(14,124,123,.028);stroke:rgba(14,124,123,.19);stroke-width:1}
+#tab-ontology-model.ontology-model .om-canvas-band.is-independent{fill:none;stroke:none}
+#tab-ontology-model.ontology-model .om-canvas-band-label{fill:#39635b;font-size:11px;font-family:Inter,"Microsoft YaHei",sans-serif;font-weight:600}
 
 /* 图例：右上角。默认【收起】——只显示一个小「图例」按钮（pointer-events 恢复可点）；
    .is-open 时展开为白纸浮卡。这样不占整块顶部，图谱能真正居中。 */
@@ -56,13 +56,20 @@
 #tab-ontology-model.ontology-model .om-canvas-hint:empty{display:none}
 #tab-ontology-model.ontology-model .om-canvas-stats{color:#86978a;font-size:10px;line-height:1.6;flex:1 0 100%}
 #tab-ontology-model.ontology-model .om-canvas-hint{color:#2a776b;font-size:11.5px;flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center}
-/* 工具条按钮：白底青灰描边的 ghost 工具钮，hover 浅青。 */
-#tab-ontology-model.ontology-model .om-canvas-bar button{border:1px solid #dce6dc;background:#ffffff;color:#58705e;border-radius:5px;padding:5px 7px;font-size:11px;font-weight:400;cursor:pointer;white-space:nowrap;flex:0 0 auto;transition:border-color .15s,background .15s,color .15s}
+/* 工具条按钮共用尺寸，连线模式通过选中态标记。 */
+#tab-ontology-model.ontology-model .om-canvas-bar button{
+  display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;
+  min-height:34px;margin:0;padding:5px 11px;border:1px solid #bdd5ce;border-radius:5px;
+  background:#f4faf7;color:#205d55;font-size:13px;font-weight:600;line-height:1.4;
+  cursor:pointer;white-space:nowrap;transition:border-color .15s,background .15s,color .15s;
+}
 #tab-ontology-model.ontology-model .om-canvas-bar button:hover:not(:disabled){border-color:#2a776b;background:#e7f2f1;color:#2a776b}
 #tab-ontology-model.ontology-model .om-canvas-bar button:focus-visible{outline:2px solid #2a776b;outline-offset:1px}
 #tab-ontology-model.ontology-model .om-canvas-bar button:disabled{opacity:.4;cursor:not-allowed}
-#tab-ontology-model.ontology-model .om-canvas-bar button.om-canvas-link-action{min-height:34px;padding-inline:11px;border-color:#bdd5ce;background:#f4faf7;color:#205d55;font-size:13px;font-weight:600;line-height:1.4;letter-spacing:.02em}
 #tab-ontology-model.ontology-model .om-canvas-bar button.om-canvas-link-action[aria-pressed="true"]{border-color:#2a776b;background:#e0f0eb;color:#124e46}
+@media(max-width:650px){
+  #tab-ontology-model.ontology-model .om-canvas-bar button{padding-inline:8px;font-size:12px}
+}
 
 /* 确认条：两步连线的第二步，浮在工具条上方。白纸卡 + teal 描边。 */
 #tab-ontology-model.ontology-model .om-canvas-confirm{position:absolute;left:12px;right:12px;bottom:62px;z-index:7;display:grid;max-width:560px;margin-inline:auto;gap:10px;padding:12px 14px;border:1px solid rgba(13,148,136,.4);border-radius:11px;background:rgba(255,255,255,.98);box-shadow:0 16px 36px -18px rgba(13,60,58,.45);backdrop-filter:blur(6px)}

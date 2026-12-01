@@ -195,7 +195,8 @@ def test_graph_settings_dock_has_close_escape_backdrop_and_numeric_hops(redesign
     page.click('#graph-settings')
     drawer=page.locator('#graph-settings-drawer')
     assert drawer.evaluate('(e)=>e.open')
-    assert abs(drawer.bounding_box()['x']+drawer.bounding_box()['width']-1440)<2
+    box=drawer.bounding_box()
+    assert 0 <= page.viewport_size['width']-box['x']-box['width'] <= 24
     assert page.locator('#graph-choice-prev').is_visible()
     page.keyboard.press('Escape')
     assert not drawer.evaluate('(e)=>e.open')
@@ -475,16 +476,17 @@ def test_local_relationship_text_keeps_native_scale_and_names_have_no_backplates
             labels.push({scale:Math.hypot(matrix[0],matrix[1]),font:text.style.fontSize,inView:rect.x<chart.getWidth()&&rect.x+rect.width>0&&rect.y<chart.getHeight()&&rect.y+rect.height>0});}
           return {edges:e.count(),nodes:s.getData().count(),labels,background:s.option.label.backgroundColor,padding:s.option.label.padding};}''')
         assert value['nodes']==13 and value['edges']==23
-        assert len(value['labels'])==23, 'all small-graph relationship names must remain attached to their links'
-        assert all(abs(label['scale']-1)<.01 and label['font']==11 for label in value['labels']), value
-        # Zoom can move real links outside the viewport. Their names must retain
-        # native scale, while the overview still shows every relationship name.
+        assert 0 < len(value['labels']) <= value['edges']
+        assert all(abs(label['scale']-1)<.01 and label['font']==12 for label in value['labels']), value
+        # The normal view avoids overlaps and clips labels at the viewport.
+        # Edge records and click targets are retained at every zoom level.
         zoom=page.evaluate('wb.chart.getModel().getSeriesByIndex(0).get("zoom")')
         assert any(label['inView'] for label in value['labels']),value
         if zoom==1:assert all(label['inView'] for label in value['labels']),value
         assert value['background'] in (None,'transparent') and value['padding']==0
     check()
     page.evaluate("()=>{wb.chart.dispatchAction({type:'select',dataType:'edge',dataIndex:0});wb.chart.dispatchAction({type:'highlight',dataType:'edge',dataIndex:0});wb.chart.trigger('click',{dataType:'edge',data:{id:'relation-0'}})}")
+    page.wait_for_function("document.getElementById('graph-detail').textContent.includes('存储于')")
     check()
     for _ in range(2):
         page.evaluate('()=>GraphWorkbench.zoom(wb.chart,1.25)');check()
@@ -727,7 +729,7 @@ def test_full_graph_many_types_keep_the_evidence_and_canvas_panels_level(redesig
     assert errors==[]
 
 
-def test_full_graph_zoom_tools_stay_left_and_keep_progressive_controls(redesign_page):
+def test_full_graph_zoom_tools_stay_inside_canvas_after_loading(redesign_page):
     page,errors=redesign_page
     nodes=[{'id':'a','kind':'entity','text':'商户','type':'urn:Merchant','version':1},
            {'id':'b','kind':'entity','text':'规则','type':'urn:Rule','version':1}]
@@ -741,10 +743,13 @@ def test_full_graph_zoom_tools_stay_left_and_keep_progressive_controls(redesign_
     page.route('**/projects/p/graph-sessions/visual-session/page',graph_page)
     page.click('[data-tab="search"]');page.click('[data-fg-mode="full"]')
     assert page.locator('[data-fg="zoom-in"]').count()==1, 'full mode must retain plus/minus controls'
-    for action in ['load','next','auto','pause','cancel','restart','reset']:
-        assert page.locator(f'[data-fg="{action}"]').is_visible()
     page.click('[data-fg="restart"]')
-    page.wait_for_function('()=>FullGraphView.renderer?.dataset.nodeCount===2')
+    page.wait_for_function("()=>FullGraphView.loader?.state==='complete' && FullGraphView.renderer?.dataset.nodeCount===2")
+    for action in ['load','next','auto','pause','cancel']:
+        button=page.locator(f'[data-fg="{action}"]')
+        assert button.count()==1 and button.is_disabled() and not button.is_visible()
+    for action in ['restart','reset']:
+        assert page.locator(f'[data-fg="{action}"]').is_visible()
     scale=page.evaluate('FullGraphView.renderer.camera.scale')
     page.click('[data-fg="zoom-in"]')
     assert page.evaluate('FullGraphView.renderer.camera.scale')>scale
@@ -755,7 +760,9 @@ def test_full_graph_zoom_tools_stay_left_and_keep_progressive_controls(redesign_
         minus=page.locator('[data-fg="zoom-out"]').bounding_box()
         plus=page.locator('[data-fg="zoom-in"]').bounding_box()
         host=page.locator('.full-graph-host').bounding_box()
-        assert abs(minus['x']-host['x'])<12, 'zoom group must stay at the left canvas edge'
+        for button in (minus,plus):
+            assert host['x']<=button['x'] and button['x']+button['width']<=host['x']+host['width']
+            assert host['y']<=button['y'] and button['y']+button['height']<=host['y']+host['height']
         assert 0<plus['x']-minus['x']<50
     assert page.evaluate('FullGraphView.renderer.dataset.nodeCount')==2
     assert page.evaluate('FullGraphView.renderer.dataset.edgeCount')==1
@@ -857,7 +864,7 @@ def test_graph_toolbar_stays_reachable_while_details_and_paths_are_open(redesign
             button=page.locator('#'+control)
             button.scroll_into_view_if_needed()
             reachable=button.evaluate('''el=>{
-              const r=el.getBoundingClientRect(),bar=el.closest('.graph-toolbar').getBoundingClientRect();
+              const r=el.getBoundingClientRect(),bar=el.closest('.graph-toolbar,.retrieval-camera-tools').getBoundingClientRect();
               const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
               return r.width>0&&r.height>0&&r.left>=bar.left-1&&r.right<=bar.right+1&&!!hit&&(hit===el||el.contains(hit));
             }''')
@@ -881,7 +888,7 @@ def test_graph_toolbar_stays_reachable_while_details_and_paths_are_open(redesign
         page.wait_for_function("!document.getElementById('graph-path-tools').open")
     page.set_viewport_size({'width':1280,'height':950})
     page.locator('[data-fg-mode="full"]').click()
-    assert page.locator('[data-fg="load"]').is_visible()
+    assert page.locator('[data-fg="zoom-in"]').is_visible()
     page.locator('[data-fg-mode="local"]').click()
     assert_tools()
     page.locator('#detail-drawer-close').click()
@@ -1089,7 +1096,8 @@ def test_ontology_canvas_and_directory_resize_with_window(redesign_page):
         assert layout['nextControl'] <= layout['hierarchy'] + 1, layout
         sizes.append(layout)
     assert abs(sizes[1]['stage'] - sizes[0]['stage'] - 309) < 2
-    assert sizes[1]['directory'] > sizes[0]['directory'] + 300
+    assert sizes[2]['directory'] < sizes[0]['directory'] < sizes[1]['directory']
+    assert sizes[1]['directory'] <= 300
     assert not errors
 
 

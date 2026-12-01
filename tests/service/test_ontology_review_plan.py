@@ -106,7 +106,7 @@ def test_review_plan_is_read_only_and_keeps_a_stable_fingerprint(tmp_path, monke
 
     monkeypatch.setattr(service, '_history', watched_history)
     submitted = service.submit(project_id, draft['id'], draft['revision'] + 1)
-    assert history_calls == [True, False]  # validation/write, then response preview
+    assert history_calls == [True]  # the response reuses the validated history
     history_calls.clear()
 
     first = service.review_plan(project_id, draft['id'])
@@ -115,6 +115,57 @@ def test_review_plan_is_read_only_and_keeps_a_stable_fingerprint(tmp_path, monke
 
     assert first['revision'] == second['revision'] == submitted['revision']
     assert first['fingerprint'] == second['fingerprint']
+
+
+def test_contextual_review_plan_fetches_history_once_and_checks_fingerprint(
+        tmp_path, monkeypatch):
+    _, service, project_id, base = setup_service(tmp_path)
+    draft = service.create(project_id, base['id'], 'manual', 'references', 'author')
+    draft = service.command(project_id, draft['id'], draft['revision'], {
+        'action': 'add_annotation', 'target_iri': 'https://example.test/Child',
+        'predicate': 'http://www.w3.org/2000/01/rdf-schema#seeAlso',
+        'value': 'https://example.test/Root', 'value_type': 'iri'})
+    history_calls = []
+    read_history = service._history
+    tampered = False
+
+    def watched_history(*args, **kwargs):
+        history_calls.append(kwargs.get('with_evidence', True))
+        history, decisions = read_history(*args, **kwargs)
+        if tampered:
+            history[0]['fingerprint'] = 'mismatched'
+        return history, decisions
+
+    monkeypatch.setattr(service, '_history', watched_history)
+    plan = service.review_plan(project_id, draft['id'])
+    assert plan['items'][0]['classification'] == 'safe'
+    assert history_calls == [False]
+
+    tampered = True
+    plan = service.review_plan(project_id, draft['id'])
+    assert plan['items'][0]['classification'] == 'manual'
+
+
+def test_batch_approval_reuses_history_at_the_reviewed_revision(tmp_path, monkeypatch):
+    _, service, project_id, base = setup_service(tmp_path)
+    draft = service.create(project_id, base['id'], 'manual', 'batch', 'author')
+    changed = add_label(service, project_id, draft, 'A')
+    changed = add_label(service, project_id, changed, 'B')
+    submitted = service.submit(project_id, draft['id'], changed['revision'])
+    history_calls = []
+    read_history = service._history
+
+    def watched_history(*args, **kwargs):
+        history_calls.append(kwargs.get('with_evidence', True))
+        return read_history(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_history', watched_history)
+    approved = service.batch_approve(
+        project_id, draft['id'], submitted['revision'], base['id'],
+        submitted['validation_fingerprint'], [], 'reviewer')
+    assert approved['batch']['approved'] == 2
+    assert len(approved['draft']['decisions']) == 2
+    assert history_calls == [True]
 
 
 def test_review_plan_classifies_retirement_as_manual_and_never_batchable(tmp_path):

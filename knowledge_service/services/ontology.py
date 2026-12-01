@@ -14,6 +14,7 @@ from ..utils.attributes import primitive_datatype
 from .ontology_iri import valid_application_iri
 from .ontology_vocabulary import (
     RevisionGraph,
+    alternative_labels,
     deprecated_marker_is_true,
     index_governed_vocabulary,
     local_name,
@@ -341,11 +342,12 @@ class Ontology:
                     en = val
                 elif not plain and not lang:
                     plain = val
+            aliases = alternative_labels(self.graph, uri)
             return {"id": str(uri), "name": local_name(uri),
                     "label": plain or en or local_name(uri),
                     "label_zh": zh, "label_en": en,
                     "description": str(self.graph.value(uri, RDFS.comment) or ""),
-                    "active": record.active}
+                    "active": record.active, **({"aliases": aliases} if aliases else {})}
         visible = lambda values: [value for value in values
                                   if not active_only or self._governed_records[value].active]
         return {"classes": [{**item(c), **self.class_identity_details(c),

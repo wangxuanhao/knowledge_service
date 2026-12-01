@@ -24,6 +24,18 @@ test('advanced metadata summaries count nested conditions without treating group
     {or:[{field:'metadata.score',op:'gte',value:80},{not:{field:'metadata.blocked',op:'eq',value:true}}]}]}),3);
 });
 
+test('applied condition labels show readable values and preserve logical grouping',()=>{
+  const time=require('../../knowledge_service/web/display-time.js');
+  const format=filter=>fields.describeFilter(filter,{formatTime:time.format});
+  assert.equal(format({field:'valid_until',op:'lte',value:'2026-11-26T08:30:00Z'}),
+    '失效时间 小于等于 2026年11月26日 16:30:00');
+  assert.equal(format({or:[{field:'kind',op:'eq',value:'entity'},{and:[
+    {field:'metadata.region',op:'in',value:['华东','华北']},{field:'metadata.audit',op:'exists',value:false},
+  ]}]}),'（记录种类 等于 实体 或 （region 属于集合 [华东、华北] 且 audit 不存在））');
+  assert.equal(format({field:'metadata.count',op:'eq',value:0}),'count 等于 0');
+  assert.equal(format({field:'metadata.code',op:'eq',value:''}),'code 等于 空字符串');
+});
+
 test('online retrieval exposes only fixed public fields and preserves supported AST identity',()=>{
   assert.equal(typeof fields.requireRetrievalScope,'function');
   assert.deepEqual(fields.retrievalFields().map(row=>row.v),['id','kind','type','source_id','valid_from','valid_until']);

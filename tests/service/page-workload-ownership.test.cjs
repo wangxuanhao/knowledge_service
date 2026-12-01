@@ -189,6 +189,39 @@ test('a publication refresh starts a new ontology read and rejects the earlier r
   assert.equal(context.ui.ontology.id,'new');assert.equal(vm.runInContext("labelOf('type')",context),'New label');
 });
 
+test('publication reconciles modeling and graph terms with one fresh ontology read',async()=>{
+  const app=web('app.js'),workspace=web('workspace.js'),panel=web('ontology-model-panel.js');
+  const calls=[],listeners={},formal=deferred();
+  let graphSync;
+  const context={document:{getElementById:()=>null,addEventListener(name,handler){listeners[name]=handler;},
+    dispatchEvent(event){if(event.type==='ontology-model:published')graphSync=listeners[event.type](event);}},
+    api:async url=>{calls.push(url);return url==='/ontology'?formal.promise:url==='/ontology-drafts'?{items:[]}:{};},
+    endpoint:suffix=>suffix,window:{clearGraphWorkspace(){}},ui:{request:0,options:[],ontology:null},ontologyLoadGeneration:0,
+    options:async()=>{},discoverMetadata:async()=>{},resetTimeline(){},autoLoadGraph(){},status(){},console,
+    versionLabel:value=>`v${value}`,fmtTime:()=>''};
+  vm.createContext(context);vm.runInContext(app.slice(0,app.indexOf('const recordName=')),context);
+  vm.runInContext("current='p'",context);
+  vm.runInContext(web('ontology-model.js'),context);
+  vm.runInContext(graphReadiness(workspace,context)+workspace.slice(workspace.indexOf("  document.addEventListener('ontology-model:published'"),workspace.indexOf('  // Dashboard loads on entry')),context);
+  vm.runInContext(`const versions={}; const forgetPublication=()=>{}; const publicationScope=()=>true; let publishNote='';\n`+
+    panel.slice(panel.indexOf('  function publicationSummary('),panel.indexOf('  async function sendPublication(')),context);
+  const model=context.window.OntologyModel;
+  model.S.draft={id:'draft',status:'pending',revision:2};
+  const saved={id:'saved',version:3,summary:{classes:[],relations:[],attributes:[]}};
+  context.completePublication({project:'p',draftId:'draft',revision:2,body:{}},saved,model);
+  const syncing=model.S.publication.promise;
+  try{
+    assert.equal(calls.filter(url=>url==='/ontology').length,1);
+  }finally{
+    formal.resolve({...saved,summary:{classes:[{id:'type',name:'type',label:'New label'}],relations:[],attributes:[]}});
+    await Promise.all([syncing,graphSync]);
+  }
+  assert.equal(model.S.publication.refreshState,'complete');
+  assert.equal(model.S.summary.classes[0].id,'type');
+  assert.equal(context.ui.ontology.id,'saved');
+  assert.equal(vm.runInContext("labelOf('type')",context),'New label');
+});
+
 for(const trigger of ['direct','event'])test('reclassification '+trigger+' publication invalidates an older plan request',async()=>{
   const root=element(),project=element(),listeners={},gates=[];
   const context={window:{},current:'p',console,setTimeout(){},document:{readyState:'complete',body:element(),createElement:element,

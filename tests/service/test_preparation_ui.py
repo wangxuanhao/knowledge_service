@@ -40,7 +40,7 @@ def progress_workbench(browser):
     page.add_style_tag(content='.hidden { display: none !important }')
     for asset in ('library-workspace.css', 'ingest-batches.css', 'sources-library.css', 'document-preparation.css'):
         page.add_style_tag(path=str(web / asset))
-    for asset in ('workspace-drawers.js', 'document-preparation.js', 'document-preparation-view.js',
+    for asset in ('display-time.js', 'workspace-drawers.js', 'document-preparation.js', 'document-preparation-view.js',
                   'source-content.js', 'source-reader.js', 'ingest-batches.js', 'sources-view.js', 'library-workspace.js'):
         page.add_script_tag(path=str(web / asset))
     try:
@@ -88,6 +88,44 @@ def test_library_reopens_the_current_file_progress_without_visiting_jobs(progres
     assert detail.get_by_role('button', name='重新处理', exact=True).is_hidden()
 
 
+def test_regulatory_directory_matches_a_selected_article(progress_workbench):
+    page = progress_workbench.page
+    web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
+    page.add_style_tag(path=str(web / 'regulatory-comparison.css'))
+    page.add_script_tag(path=str(web / 'regulatory-comparison.js'))
+    root = f'**/projects/{progress_workbench.project}'
+    regulation = {'id': 'law', 'text': '法规正文', 'metadata': {
+        'title': '监管办法', 'status': 'ready', 'material_category': 'regulatory', 'regulatory_type': 'law',
+    }}
+    article = {'document_id': 'law', 'document_title': '监管办法', 'article_number': '第十八条',
+               'chunk_version_id': 'article-18', 'text': '自动续费前五日提醒用户。'}
+    sent = []
+    page.route(root + '/sources?*', lambda route: route.fulfill(json={
+        'documents': [regulation], 'total': 1,
+    }))
+    page.route(root + '/records/law', lambda route: route.fulfill(json=regulation))
+    page.route(root + '/regulatory-comparison/articles/law', lambda route: route.fulfill(json={'items': [article]}))
+    page.route(root + '/regulatory-comparison/documents/law?*', lambda route: route.fulfill(json={'items': [], 'next_offset': None}))
+
+    def match(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(json={'candidate_count': 2, 'complete': True, 'match_id': 'match-1'})
+
+    page.route(root + '/regulatory-comparison/match', match)
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    assert page.get_by_role('button', name='上传监管依据', exact=True).is_visible()
+    page.locator('.source-item').filter(has_text='监管办法').click()
+    detail = page.locator('#source-detail-drawer')
+    detail.get_by_role('button', name='法规对照', exact=True).click()
+    detail.get_by_text('自动续费前五日提醒用户。', exact=True).wait_for()
+    detail.get_by_label('匹配平台', exact=True).fill('淘宝')
+    detail.get_by_label('要核对的要求（可选）').fill('续费前提醒')
+    detail.get_by_role('button', name='匹配平台规则', exact=True).click()
+    detail.get_by_text('本次找到 2 条候选。', exact=False).wait_for()
+    assert sent == [{'chunk_version_id': 'article-18', 'platform': '淘宝', 'requirement': '续费前提醒'}]
+    assert detail.get_by_text('记录已检索资料中未找到', exact=True).is_visible()
+
+
 def test_library_restores_submission_preview_progress_after_closing_the_drawer(progress_workbench):
     page = progress_workbench.page
     drawer = page.locator('#library-workspace-drawer')
@@ -111,12 +149,10 @@ def test_library_restores_submission_preview_progress_after_closing_the_drawer(p
 
 
 @pytest.mark.parametrize('width', [390, 1280])
-def test_upload_configure_parse_and_publish_are_separate(tmp_path, width):
-    sync = pytest.importorskip('playwright.sync_api')
+def test_upload_configure_parse_and_publish_are_separate(browser, width):
     web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
-    with sync.sync_playwright() as runtime:
-        browser = runtime.chromium.launch(headless=True, executable_path=r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
-        page = browser.new_page(viewport={'width': width, 'height': 844})
+    page = browser.new_page(viewport={'width': width, 'height': 844})
+    try:
         calls = []
         publication_settings = {}
         item = {'id': 'a', 'original_name': 'rules.md', 'status': 'staged', 'options': {}, 'metadata_version': 1, 'chunk_version': 1}
@@ -217,7 +253,8 @@ def test_upload_configure_parse_and_publish_are_separate(tmp_path, width):
         assert sum(path.endswith('/parse') for _, path in calls) == 1
         assert sum(path.endswith('/publish') for _, path in calls) == 1
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        browser.close()
+    finally:
+        page.close()
 
 
 @pytest.mark.parametrize('width', [390, 1280])
@@ -274,6 +311,92 @@ def test_native_file_entry_uses_staged_api_and_documents_mode(native_workbench, 
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
+def test_zip_pdf_preview_actions_stay_outside_the_sandbox(native_workbench):
+    import io
+    import zipfile
+    from PIL import Image
+    from source_test_images import png
+
+    page = native_workbench.page
+    page.set_default_timeout(12000)
+    original = io.BytesIO()
+    Image.new('RGB', (300, 400), 'red').save(original, 'PDF', save_all=True,
+        append_images=[Image.new('RGB', (600, 840), 'blue')] * 26, resolution=72)
+    pdf = original.getvalue()
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, 'w') as archive:
+        archive.writestr('main.md', '# ZIP rule\n\n![Illustration](assets/figure.png)\n\n'
+                         '[Attachment](assets/rules.pdf)\n\n[Website](https://example.com/notice.pdf)')
+        archive.writestr('assets/figure.png', png())
+        archive.writestr('assets/rules.pdf', pdf)
+        archive.writestr('assets/extra/unlinked.pdf', pdf)
+    page.set_input_files('#preparation-files', {
+        'name': 'rules.zip', 'mimeType': 'application/zip', 'buffer': bundle.getvalue()})
+    page.get_by_role('button', name='原件预览', exact=True).click()
+    modal = page.locator('#preparation-preview')
+    assert 'allow-scripts' not in modal.locator('iframe').get_attribute('sandbox').split()
+    frame = modal.frame_locator('iframe')
+    frame.locator('img').wait_for()
+    frame.get_by_role('link', name='Website').click()
+    attachment = page.get_by_role('dialog', name='PDF 附件')
+    link = attachment.get_by_role('link', name='在新标签页打开')
+    assert link.get_attribute('target') == '_blank'
+    assert link.get_attribute('href') == 'https://example.com/notice.pdf'
+    attachment.get_by_role('button', name='关闭附件预览').click()
+    frame.get_by_role('link', name='Attachment').click()
+    assert attachment.evaluate("element => element.matches(':modal')")
+    assert attachment.bounding_box()['width'] >= page.viewport_size['width'] * .92
+    attachment.locator('.pdfViewer .page[data-page-number="1"] canvas').wait_for()
+    page_number = attachment.get_by_role('spinbutton', name='PDF 页码')
+    assert page_number.input_value() == '1'
+    attachment.get_by_role('button', name='缩略图', exact=True).click()
+    thumbnail = attachment.get_by_role('button', name='查看第 2 页缩略图')
+    thumbnail.locator('canvas').wait_for()
+    bounds = thumbnail.evaluate("""button => {
+      const card = button.getBoundingClientRect();
+      const page = button.querySelector('canvas').getBoundingClientRect();
+      return { cardBottom: card.bottom, pageBottom: page.bottom,
+        pageWidth: page.width, pageHeight: page.height,
+        nextTop: button.nextElementSibling.getBoundingClientRect().top };
+    }""")
+    assert bounds['cardBottom'] - bounds['pageBottom'] >= 16, bounds
+    assert abs(bounds['pageWidth'] / bounds['pageHeight'] - 600 / 840) < .02, bounds
+    assert bounds['nextTop'] > bounds['cardBottom'], bounds
+    assert thumbnail.inner_text() == '2'
+    thumbnail.click()
+    attachment.locator('.pdfViewer .page[data-page-number="2"] canvas').wait_for()
+    assert page_number.input_value() == '2'
+    assert thumbnail.get_attribute('aria-current') == 'page'
+    attachment.get_by_role('combobox', name='PDF 缩放').select_option('page-width')
+    wide_page = attachment.locator('.pdfViewer .page[data-page-number="2"]').bounding_box()['width']
+    attachment.get_by_role('button', name='对照正文', exact=True).click()
+    assert not attachment.evaluate("element => element.matches(':modal')")
+    page.wait_for_function(
+        """width => document.querySelector('.pdfViewer .page[data-page-number="2"]').getBoundingClientRect().width < width * .85""",
+        arg=wide_page)
+    assert page_number.input_value() == '2'
+    attachment.get_by_role('button', name='阅读 PDF', exact=True).click()
+    assert attachment.evaluate("element => element.matches(':modal')")
+    with page.expect_download() as received:
+        attachment.get_by_role('button', name='下载', exact=True).click()
+    assert received.value.suggested_filename == 'rules.pdf'
+    assert received.value.path().read_bytes() == pdf
+    attachment.get_by_role('button', name='关闭附件预览').click()
+    assert frame.get_by_role('link', name='Attachment').evaluate('element => element === document.activeElement')
+    modal.get_by_text('包内附件', exact=True).click()
+    files = modal.get_by_role('list')
+    unlinked = files.get_by_role('button', name='查看 unlinked.pdf', exact=True)
+    unlinked.wait_for()
+    assert files.get_by_role('listitem').count() == 2
+    assert unlinked.get_by_text('assets/extra/unlinked.pdf', exact=True).is_visible()
+    assert unlinked.get_by_text('PDF', exact=True).is_visible()
+    unlinked.click()
+    attachment.locator('.pdfViewer .page[data-page-number="1"] canvas').wait_for()
+    attachment.get_by_role('button', name='关闭附件预览').click()
+    assert unlinked.evaluate('element => element === document.activeElement')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
 def test_native_same_name_files_and_mixed_platform_bulk_configuration(native_workbench):
     page = native_workbench.page
     calls = []
@@ -311,6 +434,86 @@ def test_native_same_name_files_and_mixed_platform_bulk_configuration(native_wor
     assert '平台：抖音' in scopes[1] and '业务：到店' in scopes[1]
     assert not any(url.endswith('/parse') for url in calls)
 
+
+
+def test_preview_toolbar_and_media_layout_across_formats(browser):
+    web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
+    clip = (web.parents[1] / 'tests/docs/cases/spoken-video.mp4').read_bytes()
+    items = [
+        dict(id=str(index), original_name='sample.' + suffix, status='staged', options={}, metadata_version=1)
+        for index, suffix in enumerate(('mp4', 'txt', 'zip', 'docx', 'pdf', 'png'))
+    ]
+    from base64 import b64encode
+    from source_test_images import png
+    from test_pdf_page_preview import pdf_bytes
+
+    embedded = '<p>Video attachment</p><video controls src="data:video/mp4;base64,' + b64encode(clip).decode() + '"></video>'
+    originals = [(clip, 'video/mp4'), (b'plain text', 'text/plain'), (b'zip', 'application/zip'),
+                 (b'word', 'application/octet-stream'), (pdf_bytes(), 'application/pdf'), (png(), 'image/png')]
+    page = browser.new_page(viewport={'width': 390, 'height': 640})
+    page.set_default_timeout(5000)
+
+    def route(request):
+        path = request.request.url
+        if path.endswith('/capabilities'):
+            request.fulfill(json={'supported_extensions': ['.mp4', '.txt', '.zip', '.docx', '.pdf', '.png']})
+        elif path.endswith('/original'):
+            data, mime = originals[int(path.split('/')[-2])]
+            request.fulfill(body=data, content_type=mime)
+        elif path.endswith('/preview'):
+            request.fulfill(json={'html': embedded if '/items/2/' in path else '<p>Word content</p>'})
+        elif '/assets/' in path:
+            asset = web / path.rsplit('/', 1)[-1]
+            if asset.is_file():
+                request.fulfill(path=str(asset))
+            else:
+                request.fulfill(status=404)
+        elif '/api/' in path:
+            request.fulfill(json={'id': 's', 'items': items})
+        else:
+            request.fulfill(content_type='text/html',
+                            body='<link rel="stylesheet" href="/assets/document-preparation.css">'
+                                 '<link rel="stylesheet" href="/assets/document-preview.css"><div id="host"></div>')
+
+    page.route('http://test/**', route)
+    page.goto('http://test/')
+    for asset in ('source-content.js', 'document-preparation.js', 'document-preparation-view.js'):
+        page.add_script_tag(path=str(web / asset))
+    page.evaluate("""() => {
+        localStorage.setItem('kg_preparation:local:p', 's');
+        return PreparationView.mount(document.querySelector('#host'), {project: () => 'p'}).open();
+    }""")
+    for index, item in enumerate(items):
+        page.get_by_role('button', name='原件预览', exact=True).nth(index).click()
+        preview = page.get_by_role('dialog', name=item['original_name'])
+        download = preview.locator('header').get_by_role('link', name='下载原件')
+        download.wait_for()
+        if index == 0:
+            video = preview.locator('video')
+            page.wait_for_function("document.querySelector('#preparation-preview video')?.readyState >= 1")
+            assert video.evaluate("(node) => node.controls && node.playsInline && getComputedStyle(node).objectFit === 'contain'")
+            assert video.bounding_box()['height'] < 380
+        elif index == 1:
+            preview.get_by_text('plain text', exact=True).wait_for()
+        elif index == 2:
+            video = preview.frame_locator('iframe').locator('video')
+            assert video.evaluate("(node) => getComputedStyle(node).objectFit === 'contain'")
+            iframe = preview.locator('iframe')
+            assert 'allow-scripts' not in iframe.get_attribute('sandbox')
+            assert iframe.get_attribute('allowfullscreen') is not None
+            with page.expect_download() as received:
+                download.click()
+            assert received.value.suggested_filename == 'sample.zip'
+            assert received.value.path().read_bytes() == b'zip'
+        elif index == 3:
+            preview.frame_locator('iframe').get_by_text('Word content', exact=True).wait_for()
+        elif index == 4:
+            assert preview.locator('iframe').get_attribute('src').startswith('blob:')
+        else:
+            page.wait_for_function("document.querySelector('#preparation-preview img')?.naturalWidth > 0")
+        assert preview.evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        preview.get_by_role('button', name='关闭预览').click()
+    page.close()
 
 
 def test_failed_preparation_cannot_advance_to_publication(browser):
@@ -517,6 +720,90 @@ def test_submitting_good_file_keeps_failed_upload_available_for_retry(browser):
     page.locator('.preparation-file[data-item-id="b"]').wait_for()
     assert attempts==2 and page.locator('.preparation-file[data-item-id="a"]').count()==0
     page.close()
+
+
+def test_partial_parse_and_publication_allow_more_uploads_during_progress(browser):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
+    items, actions, held_reads = {}, [], []
+    hold_read = False
+    base = 'http://preparation.test'
+
+    def route(intercepted):
+        nonlocal hold_read
+        request = intercepted.request
+        path = request.url
+        data = {'id': 's', 'publication_settings': {'extraction_mode': 'documents'},
+                'items': list(items.values())}
+        if path.endswith('/capabilities'):
+            data = {'supported_extensions': ['.md'], 'max_file_bytes': 1000000}
+        elif path.endswith('/files'):
+            name = next(name for name in ('first', 'second', 'third')
+                        if f'{name}.md'.encode() in request.post_data_buffer)
+            items[name] = data = {'id': name, 'original_name': f'{name}.md', 'status': 'staged',
+                                  'options': {}, 'metadata_version': 1, 'chunk_version': name}
+        elif path.endswith(('/parse', '/publish')):
+            action = path.rsplit('/', 1)[1]
+            ids = request.post_data_json['item_ids']
+            actions.append((action, ids))
+            for identifier in ids:
+                items[identifier]['status'] = 'running' if action == 'parse' else 'published'
+            if action == 'publish':
+                data = {'batch_id': 'batch', 'session': data}
+        elif request.method == 'GET' and path.endswith('/preparations/s') and hold_read:
+            hold_read = False
+            held_reads.append((intercepted, json.loads(json.dumps(data))))
+            return
+        intercepted.fulfill(json=data)
+
+    page.route(base + '/api/**', route)
+    page.route(base + '/', lambda r: r.fulfill(content_type='text/html', body='<div id="host"></div>'))
+    try:
+        page.goto(base + '/')
+        page.add_script_tag(path=str(web / 'document-preparation.js'))
+        page.add_script_tag(path=str(web / 'document-preparation-view.js'))
+        page.evaluate("window.view=PreparationView.mount(document.querySelector('#host'),"
+                      "{project:()=> 'p',settings:()=>({extraction_mode:'documents'})});view.open()")
+
+        def upload_names(*names):
+            page.locator('#preparation-files').set_input_files([
+                {'name': f'{name}.md', 'mimeType': 'text/markdown', 'buffer': f'# {name}'.encode()}
+                for name in names])
+            page.locator(f'.preparation-file[data-item-id="{names[-1]}"]').wait_for()
+
+        upload_names('first', 'second')
+        page.get_by_role('button', name='下一步：配置资料', exact=True).click()
+        page.get_by_role('checkbox', name='选择 second.md').uncheck()
+        page.get_by_role('button', name='开始解析（1 份）').click()
+        page.locator('.preparation-file[data-item-id="first"][data-status="running"]').wait_for()
+        page.get_by_role('button', name='1  上传核对').click()
+        hold_read = True
+        with page.expect_request(lambda request: request.method == 'GET' and request.url.endswith('/preparations/s')):
+            page.evaluate('() => { window.poll = view.open({progress:true}); }')
+        upload_names('third')
+        assert len(held_reads) == 1
+        old_read, snapshot = held_reads.pop()
+        assert [item['id'] for item in snapshot['items']] == ['first', 'second']
+        old_read.fulfill(json=snapshot)
+        page.evaluate('() => window.poll')
+        page.locator('.preparation-file[data-item-id="third"][data-status="staged"]').wait_for()
+        page.locator('.preparation-file[data-item-id="second"][data-status="staged"]').wait_for()
+
+        items['first'].update(status='completed', result_ready=True)
+        page.evaluate('() => view.open({progress:true})')
+        page.get_by_role('button', name='下一步：确认处理').click()
+        assert page.get_by_role('checkbox', name='选择 third.md').is_disabled()
+        page.get_by_role('button', name='开始建立检索索引（1 份）').click()
+        page.locator('.preparation-file[data-item-id="third"][data-status="staged"]').wait_for()
+        page.get_by_role('button', name='2  配置资料').click()
+        assert not page.get_by_role('checkbox', name='选择 second.md').is_checked()
+        page.get_by_role('button', name='开始解析（1 份）').click()
+        page.locator('.preparation-file[data-item-id="third"][data-status="running"]').wait_for()
+        assert actions == [('parse', ['first']), ('publish', ['first']), ('parse', ['third'])]
+        assert items['second']['status'] == 'staged'
+    finally:
+        page.close()
 
 
 def test_rechunk_applies_current_chunk_settings_on_completed_file(browser):

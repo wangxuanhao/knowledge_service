@@ -11,8 +11,11 @@ import zipfile
 from uuid import uuid4
 from collections import defaultdict,deque
 from urllib.parse import quote
+from ..core.logging import project_operation
 from ..integrations.markdown_parser import parse_markdown
-from ..integrations.markdown_package import MarkdownPackageReader
+from ..integrations.document_attachments import PdfAttachments
+from ..integrations.document_package import SingleDocumentPackageReader
+from ..integrations.markdown_package import MarkdownPackageReader, safe_path
 from ..integrations.source_object_store import source_object_store_from_environment
 from ..integrations.image_ocr import OCRError as SourceOCRError
 from ..repository.source_store import SourceStore
@@ -27,6 +30,15 @@ class SourceDocumentUnavailable(RuntimeError):
     """Frozen source bytes are missing and cannot be reconstructed exactly."""
 
 
+def _pdf_package_entry(version):
+    package = version.get('parser_metadata', {}).get('provenance', {}).get('package') or {}
+    if entry := package.get('entry_path'):
+        return entry if entry.lower().endswith(('.md', '.html', '.htm')) else None
+    if version.get('format') == 'markdown' and version.get('mime_type') in {'application/zip', 'application/x-zip-compressed'}:
+        return version.get('original_name')
+    return None
+
+
 class SourceDocumentService:
     @classmethod
     def for_service(cls, service):
@@ -39,6 +51,7 @@ class SourceDocumentService:
         self.video_asr=VideoASRService(self.store,object_store,asr_adapter)
         self.remote_image_importer=remote_image_importer
 
+    @project_operation(LOG, '持久化来源文档')
     def persist(self,project_id,document_id,data,original_name,text=None,assets=None,metadata=None,provenance=None):
         prepared=self.prepare(data,original_name,text,assets,metadata,provenance)
         return self.publish(project_id,document_id,prepared)
@@ -173,6 +186,7 @@ class SourceDocumentService:
         return self.prepare(data,original_name,text=entry['text'],assets=entry['assets'],metadata=metadata,
                             provenance=provenance,reading_text=reading)
 
+    @project_operation(LOG, '发布来源文档')
     def publish(self,project_id,document_id,prepared):
         # GC and byte publication share this lock; network/image decoding never do.
         with self.store.publication_guard():
@@ -193,8 +207,9 @@ class SourceDocumentService:
         if chunk_version_id is None:
             return self.store.get_version(project_id,version_id)
         return self.store.get_version(project_id,version_id,chunk_version_id=chunk_version_id)
+
     def rendered(self,project_id,version_id):
-        version=self.get(project_id,version_id)
+        version=self.store.get_version(project_id,version_id,include_chunks=False)
         assets=sorted(version['assets'],key=lambda a:(a.get('provenance',{}).get('source_image_ordinal',1_000_000),a.get('source_start_line') or 0,a['id']))
         # Keep same source order for multiple images on a line via stored parsed image URL.
         ordered=[]
@@ -216,9 +231,15 @@ class SourceDocumentService:
             label='视频' if asset.get('provenance',{}).get('media_type')=='video' else '图片'
             return '<span data-asset-id="'+html.escape(asset['id'],quote=True)+'">'+('外部'+label+'，未固化' if asset['kind']=='external' else label+'缺失')+'</span>'
         rendered=re.sub(r'<span class="source-image" data-image-index="(\d+)">.*?</span>',replace,version['rendered_html'],flags=re.S)
+        rendered=PdfAttachments(rendered,preserve_href=True).html
+        if _pdf_package_entry(version):
+            rendered='<span hidden data-package-pdf-list></span>'+rendered
         return dict(document_version_id=version_id,html=rendered,blocks=version['blocks'],assets=version['assets'])
     def source(self,project_id,version_id):
-        version=self.get(project_id,version_id)
+        return self._read_original(self.store.get_version_header(project_id,version_id))
+
+    def _read_original(self, version):
+        version_id=version['id']
         try:
             original=self.object_store.read(version['storage_key'])
         except FileNotFoundError as exc:
@@ -251,6 +272,28 @@ class SourceDocumentService:
             # Raw reading and source download represent the selected Markdown, not binary ZIP.
             return dict(text=version['source_text'],original_name=version['original_name'],mime_type='text/markdown; charset=utf-8',data=version['source_text'].encode('utf-8'),package_data=original,package_mime_type='application/zip')
         return dict(text=version['source_text'],original_name=version['original_name'],mime_type=version['mime_type'],data=original)
+    def pdf_attachments(self, project_id, version_id, attachment_id=None):
+        version = self.store.get_version_header(project_id, version_id)
+        pdfs = PdfAttachments(version['rendered_html'])
+        if primary := _pdf_package_entry(version):
+            try:
+                source = self._read_original(version)
+                data = source.get('package_data')
+                if data is not None:
+                    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                        members, prefix = SingleDocumentPackageReader()._members(archive)
+                        primary = safe_path(primary).removeprefix(prefix)
+                        if attachment_id is None:
+                            return dict(attachments=pdfs.describe(primary, members))
+                        return pdfs.read(attachment_id, archive, primary, members)
+            except (ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+                if attachment_id is None:
+                    return dict(attachments=pdfs.describe(unavailable=True), package_unavailable=True)
+                raise SourceDocumentUnavailable('资料包附件无法读取，请检查来源存储') from exc
+        if attachment_id is not None:
+            raise KeyError('PDF attachment is unavailable')
+        return dict(attachments=pdfs.describe())
+
     def asset(self,project_id,version_id,asset_id):
         asset=self.store.get_asset(project_id,version_id,asset_id)
         if not asset.get('storage_key'): raise KeyError('Image is not stored locally')

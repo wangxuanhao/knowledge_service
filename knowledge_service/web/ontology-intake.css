@@ -32,7 +32,8 @@
 .ontology-intake .oi-error{border-left-color:#b86958;color:#934c3f;background:#fcf0ed}
 .ontology-intake .om-btn{font:inherit;font-size:12px;color:#285a47;background:#fff;border:1px solid #afc7b7;border-radius:5px;padding:8px 12px;margin:8px 8px 0 0;cursor:pointer}
 .ontology-intake .om-btn.primary{background:#28664f;color:#fff;border-color:#28664f}
-.ontology-intake .om-btn:disabled{opacity:.5;cursor:wait}
+.ontology-intake .om-btn:disabled{opacity:.5;cursor:not-allowed}
+.ontology-intake[aria-busy=true] .om-btn:disabled{cursor:wait}
 .ontology-intake :is(button,select,input,summary):focus-visible{outline:2px solid #2a7357;outline-offset:3px}
 .ontology-intake .subtle{color:var(--oi-muted);font-size:11px;overflow-wrap:anywhere}
 .ontology-intake-drawer .workspace-drawer-heading{padding:18px 24px 14px}
@@ -81,6 +82,22 @@
 .ontology-intake .oi-issue-side small{display:block;color:var(--oi-muted)}
 .ontology-intake .oi-issue-actions{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 .ontology-intake .oi-issue-actions .om-btn{margin:0;padding:4px 8px;font-size:11px;text-align:left}
+.ontology-intake .oi-issue-actions .om-btn[aria-expanded="true"]{background:#e7f0e8;border-color:#6d9e88}
+.ontology-intake .oi-issue-detail{padding:12px;margin:8px 0;border:1px solid var(--oi-line);border-radius:6px;background:#fafcf8}
+.ontology-intake .oi-issue-detail .oi-evidence{margin:10px 0;font-size:12px}
+.ontology-intake .oi-issue-detail .oi-mapping-label{display:block;max-width:440px}
+.ontology-intake .oi-issue-detail .oi-mapping-label select{display:block;width:100%;margin-top:5px}
+.ontology-intake .oi-issue-detail .om-btn{margin:8px 8px 0 0}
+.ontology-intake .oi-term-conflict-sides{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
+.ontology-intake .oi-term-conflict-side{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0;padding:10px 12px;border:1px solid var(--oi-line);border-radius:6px;background:#f7faf7}
+.ontology-intake .oi-term-conflict-origin{color:var(--oi-muted)}
+.ontology-intake .oi-term-conflict-side h5{margin:0;color:#204f40;font-size:14px}
+.ontology-intake .oi-term-conflict-side .oi-term-conflict-fact{margin:0;color:#263b33;line-height:1.45}
+.ontology-intake .oi-term-conflict-state{display:inline-block;padding:2px 6px;border-radius:4px;color:#275944;background:#e6f1e8;font-size:11px}
+.ontology-intake .oi-term-conflict-state.is-deferred{color:#705735;background:#f4eee2}
+.ontology-intake .oi-term-conflict-side .oi-issue-actions{margin:auto 0 0;padding-top:4px}
+.ontology-intake .oi-term-conflict-side .om-btn{min-height:34px;white-space:normal}
+@media(max-width:700px){.ontology-intake .oi-term-conflict-sides{grid-template-columns:minmax(0,1fr)}}
 .ontology-intake .oi-more-issues{margin-top:8px}
 .ontology-intake .oi-work-layout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:stretch;border:1px solid var(--oi-line);border-radius:8px;overflow:hidden;background:#fff}
 .ontology-intake .oi-list-pane{max-height:450px;min-height:210px;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
@@ -139,6 +156,10 @@
 
 /* 候选列表的“加载更多”属于列表自身：贴着滚动区底部，滚到底自然出现，
    不再作为独立按钮悬在左右两栏与「选择处理方式」之间。 */
-.ontology-intake .oi-list-pane>.oi-load-more{display:block;width:calc(100% - 16px);margin:8px;padding:8px 10px;font-size:11px;line-height:1.7;text-align:center;color:#285a47;background:#f6faf7;border:1px dashed #b8cfc1;border-radius:6px}
-.ontology-intake .oi-list-pane>.oi-load-more:hover{background:#eef6f0;border-color:#6d9e88}
+.ontology-intake .oi-pagination{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px}
+.ontology-intake .oi-pagination>.om-btn{flex:1 1 auto;min-height:36px}
+.ontology-intake .oi-pagination>.oi-load-more{color:#285a47;background:#f6faf7;border:1px dashed #b8cfc1}
+.ontology-intake .oi-pagination>.oi-load-more:not(:disabled):hover{background:#eef6f0;border-color:#6d9e88}
+.ontology-intake .oi-page-progress{flex-basis:100%;margin:0;font-size:11px;color:var(--oi-muted)}
+.ontology-intake .oi-page-progress:empty{display:none}
 .ontology-intake .oi-list-complete{margin:0;padding:11px 12px;text-align:center;font-size:10px;color:var(--oi-muted);border-top:1px solid #eef3ee}

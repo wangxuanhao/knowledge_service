@@ -4,8 +4,10 @@ from datetime import datetime, timedelta, timezone
 import logging
 import os
 import threading
+from time import perf_counter
 from uuid import uuid4
 
+from ..core.logging import failure_location, log_context
 from .document_ingest_runner import DocumentIngestRunner
 from .ingest_retry import classify_error, retry_delay, should_pause
 
@@ -14,7 +16,11 @@ LOG = logging.getLogger(__name__)
 
 class IngestBatchRunner:
     def __init__(self, service, store, checkpoints, sources, *, document_limit=4, llm_limit=2,
-                 ocr_limit=1, lease_seconds=120, clock=None, file_limit=25_000_000):
+                 ocr_limit=1, lease_seconds=None, clock=None, file_limit=25_000_000):
+        lease_seconds = (int(os.getenv('KNOWLEDGE_INGEST_LEASE_SECONDS', '120'))
+                         if lease_seconds is None else lease_seconds)
+        if lease_seconds <= 0:
+            raise ValueError('KNOWLEDGE_INGEST_LEASE_SECONDS must be positive')
         self.service, self.store = service, store
         self.document_limit, self.lease_seconds = document_limit, lease_seconds
         self.owner = 'batch-' + uuid4().hex
@@ -51,7 +57,7 @@ class IngestBatchRunner:
             except Exception:
                 if self._stopped():
                     break
-                LOG.exception('Batch dispatcher failed')
+                LOG.exception('批量摄取调度失败，稍后重试')
             self.stop.wait(1)
 
     def run_once(self):
@@ -75,12 +81,22 @@ class IngestBatchRunner:
                     self.active[item['id']]=(future,item)
 
     def _run(self,item,settings):
+        with log_context(project_id=item['project_id'], batch_id=item['batch_id'],
+                         item_id=item['id'], document_id=item.get('document_id')):
+            return self._process_document(item, settings)
+
+    def _process_document(self, item, settings):
+        started = perf_counter()
+        LOG.info('批量摄取开始 · 已自动重试=%s 次', item.get('auto_retry_count', 0))
         try:
             if self._stopped():return
             result=self.document_runner.run(item,settings,self.owner)
             if self._stopped():return
-            self.store.finish(item['id'],self.owner,item['lease_token'],'succeeded',
+            saved = self.store.finish(item['id'],self.owner,item['lease_token'],'succeeded',
                 result=result, stage='completed', progress=100)
+            LOG.info('%s · 耗时=%.1f ms · 复用已有结果=%s',
+                     '批量摄取完成' if saved else '摄取结果未保存，租约已失效',
+                     (perf_counter() - started) * 1000, result.get('replayed', False))
         except Exception as exc:
             if self._stopped():return
             error=classify_error(exc)
@@ -95,15 +111,22 @@ class IngestBatchRunner:
                 stage=error.stage,error_code=error.code,error_message=error.message,public_error=error.message,
                 failed_chunk_ordinal=getattr(exc,'failed_chunk_ordinal',None),
                 auto_retry_count=count+(1 if delay is not None else 0), next_retry_at=next_time)
+            LOG.warning('%s · 阶段=%s 错误码=%s 重试等待=%s 秒 耗时=%.1f ms · %s',
+                        '摄取等待重试' if delay is not None else '摄取失败',
+                        error.stage, error.code, delay if delay is not None else '-',
+                        (perf_counter() - started) * 1000, failure_location(exc))
             if saved:
                 observations=self.store.recent_outcomes(item['batch_id'])
                 if should_pause(observations,
                     minimum=max(5,int(os.getenv('KNOWLEDGE_INGEST_CIRCUIT_MINIMUM','5'))),
                     ratio=float(os.getenv('KNOWLEDGE_INGEST_CIRCUIT_RATIO','.6'))):
                     self.store.pause_for_error(item['project_id'],item['batch_id'],error.code)
+                    LOG.warning('批次因同类错误频繁发生而暂停 · 错误码=%s', error.code)
         finally:
             if not self._stopped():
                 self.store.release_paused(item['id'],self.owner,item['lease_token'])
+            else:
+                LOG.info('摄取执行器正在停止 · 耗时=%.1f ms', (perf_counter() - started) * 1000)
 
     def close(self):
         self.stop.set()

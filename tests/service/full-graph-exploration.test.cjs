@@ -16,7 +16,7 @@ function scene(count=3){
   const api=load(),dataset=new api.GraphDataset(),calls=[];
   dataset.addNodes(Array.from({length:count},(_,i)=>({id:'n'+i,text:'Name '+i,type:'Type'+i%2})),new Float32Array(Array.from({length:count*2},(_,i)=>i%2?0:(i/2)*.4-.4)));
   if(count>1)dataset.addEdges([{id:'r',subject_id:'n0',object_id:'n1'}]);
-  const labelContext={setTransform(){},clearRect(){calls.push({kind:'clear'});},save(){},restore(){},beginPath(){},moveTo(x,y){calls.push({kind:'move',x,y});},quadraticCurveTo(cx,cy,x,y){calls.push({kind:'line',x,y});},arc(x,y,r){calls.push({kind:'arc',x,y,r});},stroke(){calls.push({kind:'stroke',color:this.strokeStyle,width:this.lineWidth});},fill(){calls.push({kind:'fill',color:this.fillStyle});},measureText:text=>({width:text.length*6}),fillText(text,x,y){calls.push({kind:'text',text,x,y});}};
+  const labelContext={setTransform(){},clearRect(){calls.push({kind:'clear'});},save(){},restore(){},beginPath(){this.arrow=false;},moveTo(x,y){calls.push({kind:'move',x,y});},lineTo(){},closePath(){this.arrow=true;},quadraticCurveTo(cx,cy,x,y){calls.push({kind:'line',x,y});},arc(x,y,r){calls.push({kind:'arc',x,y,r});},stroke(){calls.push({kind:'stroke',color:this.strokeStyle,width:this.lineWidth});},fill(){calls.push({kind:this.arrow?'arrow':'fill',color:this.fillStyle});},measureText:text=>({width:text.length*6}),fillText(text,x,y){calls.push({kind:'text',text,x,y});}};
   let requested=0;
   const renderer=Object.assign(Object.create(api.Renderer.prototype),{dataset,camera:new api.Camera(),selected:0,selectedEdge:-1,showEdges:true,showLabels:true,dpr:1,width:800,height:600,canvas:{width:800,height:600,style:{opacity:''}},labelContext,durations:[],requestDraw(){requested++;},sync(){this.typeProjection?.sync();},abort:{abort(){}},observer:{disconnect(){}},host:{},lost:true});
   return {api,dataset,renderer,calls,requested:()=>requested};
@@ -134,6 +134,7 @@ test('focus geometry and the selected ring stay visible with labels disabled and
   assert.equal(typeof renderer.setExplorationFocus,'function');
   renderer.showLabels=false;renderer.setExplorationFocus(dataset.getNeighborIndex().focus('n0'));renderer.drawLabels();
   assert.equal(renderer.canvas.style.opacity,'0.18');assert.equal(calls.filter(c=>c.kind==='line').length,1);
+  assert.equal(calls.filter(c=>c.kind==='arrow').length,1);
   assert.equal(calls.filter(c=>c.kind==='fill').length,2);assert.equal(calls.filter(c=>c.kind==='arc').length,3,'two nodes and the selected ring');
   assert.equal(calls.filter(c=>c.kind==='text').length,0);
   const expected='rgb('+Array.from(api.appearance.rgbFor(dataset.records[0])).join(',')+')';

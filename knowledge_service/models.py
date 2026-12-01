@@ -80,8 +80,23 @@ class Applicability(Request):
         return normalize_applicability(value)
 
 
+class ApplicabilityFilterDimension(ApplicabilityDimension):
+    mode: Literal['specific', 'all', 'unknown', 'unknown_only', 'specific_or_unknown'] = 'unknown'
+
+
+class ApplicabilityFilter(Applicability):
+    platforms: ApplicabilityFilterDimension = Field(default_factory=ApplicabilityFilterDimension)
+    businesses: ApplicabilityFilterDimension = Field(default_factory=ApplicabilityFilterDimension)
+    audiences: ApplicabilityFilterDimension = Field(default_factory=ApplicabilityFilterDimension)
+
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_scope(cls, value):
+        return normalize_applicability(value, query=True)
+
+
 class Scope(Request):
-    applicability: Applicability | None = None
+    applicability: ApplicabilityFilter | None = None
     filters: dict[str, Any] | None = None
     valid_at: str | None = None
     known_at: str | None = None
@@ -165,7 +180,7 @@ class IngestSettings(Request):
     auto_merge:bool=False
     review_threshold:float=Field(default=.72,ge=0,le=1)
     merge_threshold:float=Field(default=.88,ge=0,le=1)
-    chunk_strategy: Literal['fixed', 'paragraph', 'structural'] = 'fixed'
+    chunk_strategy: Literal['fixed', 'paragraph', 'structural', 'regulatory'] = 'fixed'
     chunk_size: int = Field(default=1800, ge=100, le=10000)
     chunk_overlap: int = Field(default=200, ge=0, le=2000)
 

@@ -12,6 +12,7 @@ from uuid import uuid4
 from contextlib import contextmanager, nullcontext
 from copy import copy, deepcopy
 
+from ..core.logging import copy_log_context, log_context, project_operation
 from ..core.net import external_client
 from ..core.llm_config import current_llm
 from .llm_runtime import llm_operation
@@ -276,6 +277,7 @@ class KnowledgeService:
             **({'acknowledge_report':acknowledge} if acknowledge is not None else {}))
         return ontology, relevant, own_unknown, pending_ids, report
 
+    @project_operation(LOG, '校验并写入知识')
     def write(self, project_id, records, expected_version=None, revision=False, completion=None, expected_versions=None,
               relation_constraint_mode='strict', shacl_mode='strict', shacl_review_out=None,
               operation='manual_write', assertions=None, pending_assertions=None,
@@ -540,7 +542,7 @@ class KnowledgeService:
         try:
             return self.projection_drain(project_id)
         except Exception as exc:
-            LOG.warning('外部投影队列即时投递失败，后台任务将重试: %s', exc)
+            LOG.warning('外部投影队列即时投递失败，后台任务将重试 · 异常类型=%s', type(exc).__name__)
 
     def scoped(self, project_id, scope):
         """Read source-qualified records in bounded pages of one authority snapshot."""
@@ -693,12 +695,12 @@ class KnowledgeService:
                     if index.get('labels') else [])
         return expand_entity_query(index, query, entities)
 
+    @project_operation(LOG, '检索知识')
     def search(self, project_id, request):
         scope = dict(request)
         # Query words express relevance. Only explicit metadata controls scope.
-        applicability = normalize_applicability(request.get('applicability'))
-        if any(dimension_mode(applicability, dimension) != 'unknown'
-               for dimension in ('platforms', 'businesses', 'audiences')):
+        applicability = normalize_applicability(request.get('applicability'), query=True)
+        if any(dimension['mode'] != 'unknown' for dimension in applicability.values()):
             scope['applicability'] = applicability
         if scope.get('kinds') is None:
             scope['kinds'] = ['entity', 'relation', 'attribute', 'chunk']
@@ -714,11 +716,9 @@ class KnowledgeService:
             'attribute': request.get('k_attributes', 5),
         }
         engine = RetrievalEngine(self.repository, self.encoder, self.milvus_store)
-        explicit_platform = dimension_mode(applicability, 'platforms') == 'specific'
-        platforms = (dimension_values(applicability, 'platforms')
-                     if explicit_platform
-                     else [])
-        platforms = list(dict.fromkeys(platforms))
+        platform_filter = applicability['platforms']
+        platforms = platform_filter['values']
+        explicit_platform = bool(platforms)
         per_platform_k = max(1, min(20, request.get('k_per_platform', 5)))
         query_vector_cache = {'lock': threading.Lock()}
 
@@ -746,13 +746,16 @@ class KnowledgeService:
                 **applicability,
                 'platforms': {'mode': 'specific', 'values': [platform]},
             }
-            return platform, retrieve(
-                platform_scope, 'specific_only', platform, 'specific',
-                per_platform_k)
+            with log_context(platform=platform):
+                return platform, retrieve(
+                    platform_scope, 'specific_only', platform, 'specific',
+                    per_platform_k)
 
         if platforms:
             with ThreadPoolExecutor(max_workers=min(4, len(platforms))) as pool:
-                platform_results = list(pool.map(platform_result, platforms))
+                pending = [pool.submit(copy_log_context().run, platform_result, platform)
+                           for platform in platforms]
+                platform_results = [future.result() for future in pending]
             group_results.extend((platform, 'specific', result)
                                  for platform, result in platform_results)
         common_scope = dict(scope)
@@ -761,6 +764,10 @@ class KnowledgeService:
         if explicit_platform:
             group_results.append((None, 'all', retrieve(
                 common_scope, 'all_only', None, 'all', per_platform_k)))
+            if platform_filter['mode'] == 'specific_or_unknown':
+                unfilled_limit = max(1, min(20, request.get('k_unknown', 3)))
+                group_results.append((None, 'unknown', retrieve(
+                    common_scope, 'unknown_only', None, 'unknown', unfilled_limit)))
         else:
             # One global ranking: grouping is presentation, not a hidden set of
             # platform searches or per-platform recall limits.
@@ -855,8 +862,8 @@ class KnowledgeService:
             result['incomplete_reason'] = next(iter(reasons)) if len(reasons) == 1 else 'multiple_scope_limits'
         else:
             result.pop('incomplete_reason', None)
-        LOG.debug('检索完成排名：query=%r backend=%s hits=%d',
-                  request.get('query'), result.get('_backend'),
+        LOG.debug('检索排序完成 · 后端=%s 命中数=%d',
+                  result.get('_backend'),
                   len(result.get('hits', ())))
         labels=(self.ontology_labels(project_id)
                 if request.get('ontology_context', True) is not False else {})
@@ -966,6 +973,7 @@ class KnowledgeService:
                 for row in self.repository.list_ingest_runs(project_id,document_id)]
 
     @llm_operation(uses_llm=lambda self, project_id, request: request.get('extraction_mode', 'ontology') != 'documents')
+    @project_operation(LOG, '摄取文档并生成知识')
     def ingest(self, project_id, request):
         """文档收据在抽取失败时依然保留；派生知识原子化提交。"""
         # API 请求通常已经通过 Ingest 校验；重试/内部调用还会附带 checkpoint 等私有字段。
@@ -1028,6 +1036,7 @@ class KnowledgeService:
         run=self.repository.update_ingest_run(project_id,run['id'],run['version'],status='running',active_stage=chunk_stage)
         metadata['run_id']=run['id']
         event(f'原文收据已保存 · 文档 ID {doc_id}',8)
+        keep_parsed_chunks = False
         try:
             derived = []
             chunk_records = []
@@ -1054,13 +1063,6 @@ class KnowledgeService:
                                               'chunk_strategy': request.get('chunk_strategy', 'fixed'),
                                               'chunk_size': request.get('chunk_size', 1800),
                                               'chunk_overlap': request.get('chunk_overlap', 200)}))
-            if extraction_mode == 'ontology':
-                from ..integrations.semantica_adapter import SemanticaExtractor as _ConfiguredExtractor
-                extract_method=_ConfiguredExtractor.extract
-                if (getattr(extract_method,'__module__','').endswith('.semantica_adapter')
-                        and getattr(extract_method,'__name__','')=='extract'):
-                    if not current_llm().configured:
-                        raise RuntimeError('请在模型管理中设置默认 LLM，或配置 KG_LLM_API_KEY、KG_LLM_BASE_URL、KG_LLM_MODEL')
             indexed_at=utc_now()
             for row in chunk_records:
                 row.update(source_id=doc_id,valid_from=request.get('valid_from'),valid_until=request.get('valid_until'))
@@ -1072,9 +1074,16 @@ class KnowledgeService:
                     'status':'ready','indexed_at':indexed_at}
             if checkpoint_context and extraction_mode in ('ontology', 'discovery'):
                 checkpoint_context.update_progress('extracting', 15)
+            keep_parsed_chunks = bool(chunk_records and request.get('_retain_parsed_on_extraction_failure')
+                                      and extraction_mode in ('ontology', 'discovery'))
             if extraction_mode == 'ontology':
                 from ..integrations.semantica_adapter import SemanticaExtractor
                 from .attribute_extraction import extract_attributes
+                extract_method = SemanticaExtractor.extract
+                if (getattr(extract_method, '__module__', '').endswith('.semantica_adapter')
+                        and getattr(extract_method, '__name__', '') == 'extract'
+                        and not current_llm().configured):
+                    raise RuntimeError('请在模型管理中设置默认 LLM，或配置 KG_LLM_API_KEY、KG_LLM_BASE_URL、KG_LLM_MODEL')
                 version = selected_ontology_version or self.repository.get_ontology(project_id)
                 extractor = SemanticaExtractor(
                     attribute_extractor=extract_attributes)
@@ -1260,6 +1269,7 @@ class KnowledgeService:
                             if item.get(key) in id_map:item[key]=id_map[item[key]]
                         discovery_candidates.append(item)
                     event(f"开放发现片段 {index+1}/{len(chunks)} 结果 · 实体 {sum(x['kind']=='entity' for x in candidates)} · 关系 {sum(x['kind']=='relation' for x in candidates)} · 属性 {sum(x['kind']=='attribute' for x in candidates)}")
+            keep_parsed_chunks = False
             extracted_at = utc_now()
             extracted_source_hash = hashlib.sha256(request['text'].encode('utf-8')).hexdigest()
             for row in derived:
@@ -1441,10 +1451,26 @@ class KnowledgeService:
                 # published document and its candidate/evidence pointers.
                 document = {key: value for key,value in last_published.items() if key in RecordWrite.model_fields}
             try:
-                with self.repository._formal_write_transaction() if checkpoint_context else nullcontext():
-                    self.repository._put_record_for_operation(
-                        project_id, document, expected_version=receipt['version'],
-                        operation=operation_context)
+                if keep_parsed_chunks:
+                    # A new upload already has a complete parsed source. Keep
+                    # its independently usable text without publishing facts.
+                    with self.lock, self.repository._formal_write_transaction():
+                        parsed_only = [{**chunk, 'metadata': {
+                            **chunk['metadata'], 'retained_after_extraction_failure': True}}
+                            for chunk in chunk_records]
+                        committed = self.write(
+                            project_id, parsed_only, completion=(document, receipt['version']),
+                            expected_versions={chunk['id']: 0 for chunk in chunk_records},
+                            operation='extract', operation_context=operation_context,
+                            defer_milvus_sync=True)
+                        saved = {row['id']: row for row in committed if row['kind'] == 'chunk'}
+                        request['_source_span_mapper']([saved[row['id']] for row in chunk_records])
+                    self._drain_projections(project_id)
+                else:
+                    with self.repository._formal_write_transaction() if checkpoint_context else nullcontext():
+                        self.repository._put_record_for_operation(
+                            project_id, document, expected_version=receipt['version'],
+                            operation=operation_context)
             except ValueError as conflict:
                 if '版本冲突' not in str(conflict):
                     raise
@@ -1462,6 +1488,7 @@ class KnowledgeService:
             raise error from exc
 
     @llm_operation(uses_llm=lambda self, project_id, request: bool(request.get('generate')))
+    @project_operation(LOG, '基于证据回答问题')
     def answer(self, project_id, request):
         from time import perf_counter
         from .answers import prepare_answer, final_answer, answer_messages, finish_timings, generation_state

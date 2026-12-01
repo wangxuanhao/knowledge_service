@@ -13,7 +13,11 @@ import os
 import re
 import time
 
+from ..core.logging import failure_location
+
 _report = ContextVar('ingest_report', default=None)
+_URL_CREDENTIALS = re.compile(r'(?i)([a-z][a-z0-9+.-]*://[^\s/?#@]*?:)[^\s/?#@]+(@)')
+_PASSWORD_FIELD = re.compile(r"""(?i)(\b(?:password|passwd|pwd)\s*=\s*)(?:'(?:\\.|[^'])*'|"(?:\\.|[^"])*"|[^\s&,;]+)""")
 
 
 def redact(value):
@@ -21,6 +25,8 @@ def redact(value):
     for name, secret in os.environ.items():
         if secret and len(secret)>3 and any(k in name.upper() for k in ('KEY','TOKEN','PASSWORD','SECRET')):
             text = text.replace(secret, '<REDACTED>')
+    text = _URL_CREDENTIALS.sub(r'\1<REDACTED>\2', text)
+    text = _PASSWORD_FIELD.sub(r'\1<REDACTED>', text)
     return re.sub(r'(?i)(bearer\s+|api[_-]?key[=:]\s*)[^\s,;]+', r'\1<REDACTED>', text)
 
 
@@ -41,7 +47,8 @@ def reporting(callback):
 
 @contextmanager
 def stage(name, percent=None):
-    started = time.monotonic()
+    started = time.perf_counter()
+    LOG.debug('%s · 开始', name, stacklevel=3)
     event(name+' · 开始', percent)
     try:
         yield
@@ -51,10 +58,15 @@ def stage(name, percent=None):
         while current is not None and len(chain)<5:
             chain.append(type(current).__name__)
             current=current.__cause__
-        event(f'{name} · 失败 · {time.monotonic()-started:.1f}s · '+ ' ← '.join(chain))
+        elapsed = time.perf_counter() - started
+        LOG.warning('%s · 失败 · 耗时=%.1f ms · %s', name, elapsed * 1000,
+                    failure_location(exc), stacklevel=3)
+        event(f'{name} · 失败 · {elapsed:.1f}s · '+ ' ← '.join(chain))
         raise
     else:
-        event(f'{name} · 完成 · {time.monotonic()-started:.1f}s')
+        elapsed = time.perf_counter() - started
+        LOG.debug('%s · 完成 · 耗时=%.1f ms', name, elapsed * 1000, stacklevel=3)
+        event(f'{name} · 完成 · {elapsed:.1f}s')
 
 
 # ── Read-path stage timing ────────────────────────────────────────────────────
@@ -95,7 +107,12 @@ def timed(label, level=logging.INFO, **fields):
     record = dict(fields)
     try:
         yield record
-    finally:
+    except Exception as exc:
+        LOG.warning('%s · 失败 · 耗时=%.1f ms · %s', label,
+                    (time.perf_counter() - started) * 1000, failure_location(exc),
+                    stacklevel=3)
+        raise
+    else:
         elapsed = (time.perf_counter() - started) * 1000
         try:
             floor = max(0.0, float(os.environ.get('KG_SLOW_MS', '0')))
@@ -103,7 +120,8 @@ def timed(label, level=logging.INFO, **fields):
             floor = 0.0
         if elapsed >= floor:
             detail = ' '.join(f'{_FIELD_ZH.get(key, key)}={value}' for key, value in record.items())
-            LOG.log(level, '%s · %.1f ms%s', label, elapsed, f' · {detail}' if detail else '')
+            LOG.log(level, '%s · 完成 · 耗时=%.1f ms%s',
+                    label, elapsed, f' · {detail}' if detail else '', stacklevel=3)
 
 
 def warn_scan(label, rows, threshold=SCAN_WARNING_ROWS):

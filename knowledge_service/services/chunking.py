@@ -5,6 +5,10 @@ import re
 from ..models import Ingest
 
 LOG = logging.getLogger('knowledge_service.chunking')
+_HEADING_PREFIX = r'(?m)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?'
+_NUMBER = r'[一二三四五六七八九十百千万零〇两\d]+'
+_ARTICLE_HEADING = re.compile(_HEADING_PREFIX + rf'(第{_NUMBER}条(?:之{_NUMBER})?)')
+_REGULATORY_DIVISION = re.compile(_HEADING_PREFIX + rf'第{_NUMBER}[编章节]')
 
 
 def structural_boundaries(text):
@@ -21,13 +25,24 @@ def split_document(text, options):
     config = Ingest.model_validate({**{k:v for k,v in options.items() if k in Ingest.model_fields}, 'text': text, 'title': options.get('title', '预览')})
     size, overlap, strategy = config.chunk_size, config.chunk_overlap, config.chunk_strategy
     LOG.debug('切片：策略=%s 字符数=%d 块大小=%d 重叠=%d', strategy, len(text), size, overlap)
-    if strategy == 'structural':
-        boundaries = structural_boundaries(text)
+    if strategy in {'structural', 'regulatory'}:
+        articles = {}
+        if strategy == 'regulatory':
+            articles = {match.start(): match[1] for match in _ARTICLE_HEADING.finditer(text)}
+        if articles:
+            divisions = (heading.start() for heading in _REGULATORY_DIVISION.finditer(text))
+            boundaries = sorted({0, *articles, *divisions, len(text)})
+        else:
+            boundaries = structural_boundaries(text)
         rows = []
         for start, stop in zip(boundaries, boundaries[1:]):
+            article = articles.get(start)
             while start < stop:
                 end = min(start + size, stop)
-                rows.append({'text': text[start:end], 'start_char': start, 'end_char': end})
+                row = {'text': text[start:end], 'start_char': start, 'end_char': end}
+                if article:
+                    row['metadata'] = {'article_number': article}
+                rows.append(row)
                 if end == stop:
                     break
                 start = end - overlap
@@ -74,7 +89,7 @@ def split_mapped_chunks(chunks, options, return_text=False):
                            'block_end_char': span['block_start_char'] + end - span['chunk_start_char']})
         intersecting = [metadata for start, end, metadata in segments
                         if start < row['end_char'] and end > row['start_char']]
-        current_metadata = dict(intersecting[0]) if intersecting else {}
+        current_metadata = {**(intersecting[0] if intersecting else {}), **row.get('metadata', {})}
         paths = [metadata['heading_path'] for metadata in intersecting if metadata.get('heading_path')]
         if paths:
             current_metadata['heading_paths'] = paths

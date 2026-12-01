@@ -230,6 +230,19 @@ class MilvusBusinessFilterTests(unittest.TestCase):
         self.assertNotIn('array_intersect', result.expr)
         self.assertEqual(result.canonical_filter, {'field': 'metadata.flag', 'op': 'eq', 'value': True})
 
+    def test_scope_distinguishes_unfilled_from_any_dimension(self):
+        result = compile_scope('project', {'applicability': {
+            'platforms': {'mode': 'unknown_only', 'values': []},
+            'businesses': {'mode': 'specific_or_unknown', 'values': ['直播']},
+        }}, self.catalog)
+        self.assertIn('platform_mode ==', result.expr)
+        self.assertNotIn('platform_values', result.expr)
+        self.assertIn('array_contains_any(business_values', result.expr)
+        self.assertNotIn('audience_mode', result.expr)
+        params = list(result.filter_params.values())
+        self.assertEqual(params.count('unknown'), 2)
+        self.assertIn(['直播'], params)
+
     def test_scope_platform_groups_and_microseconds_at_calendar_extremes(self):
         self.assertEqual(datetime_to_us('0001-01-01T00:00:00.000001Z'), -62135596799999999)
         self.assertEqual(datetime_to_us('9999-12-31T23:59:59.999999Z'), 253402300799999999)

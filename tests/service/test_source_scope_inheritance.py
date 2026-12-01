@@ -77,7 +77,7 @@ def test_unknown_source_is_not_guessed_from_candidate_name():
 class RepairSources(Sources):
     def current_records(self, project_id, **kwargs):
         return [{'id':'fact','kind':'entity','version':1,'version_id':'f1','text':'Fact','metadata':{},'valid_from':None}]
-    def list_assertions(self, project_id):
+    def list_assertions(self, project_id, status=None):
         return [{'id':'assertion','canonical_record_id':'fact','status':'accepted','decision_version':1,'document_id':'doc','document_version_id':'frozen'}]
 
 def test_repair_proves_sources_and_keeps_expected_revisions():
@@ -162,7 +162,7 @@ def test_governed_draft_publication_inherits_frozen_source_scope():
                 'mappings':{'entity_types':{'Thing':'urn:Thing'}}, 'accepted_candidate_ids':['a']}
         def current_records(self, project_id, **kwargs):
             return []
-        def list_assertions(self, project_id):return []
+        def list_assertions(self, project_id, *, status=None):return []
     class Drafts(DraftReviewPublishMixin):
         repository = Repo()
         def _active_operations(self, *args):return []

@@ -174,6 +174,43 @@ class PageReads:
                     'discovery_candidates',body#>'{metadata,discovery_candidates}'))::text AS payload
             FROM documents WHERE jsonb_typeof(body#>'{metadata,discovery_candidates}')='array'
             ORDER BY id''', (project,)).fetchall()
+        return self._discovery_candidate_inputs(project, rows)
+
+    @_snapshot_read
+    def discovery_selection_inputs(self, project, candidate_ids):
+        """Project only selected candidates and their referenced endpoints."""
+        rows = self.repo._db.execute('''WITH documents AS MATERIALIZED (
+            SELECT id,project_id,version,version_id,recorded_at,superseded_at,
+                   payload::jsonb AS body
+              FROM record_versions WHERE project_id=? AND superseded_at IS NULL
+                AND read_kind='document' AND read_visible
+        ), items AS MATERIALIZED (
+            SELECT documents.id AS document_id, item, position
+              FROM documents CROSS JOIN LATERAL jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(body#>'{metadata,discovery_candidates}')='array'
+                       THEN body#>'{metadata,discovery_candidates}' ELSE '[]'::jsonb END
+              ) WITH ORDINALITY AS candidate(item,position)
+        ), selected AS (SELECT unnest(?::text[]) AS id),
+        wanted AS (
+            SELECT id FROM selected UNION
+            SELECT endpoint.id FROM items JOIN selected ON selected.id=items.item->>'id'
+            CROSS JOIN LATERAL (VALUES (item->>'subject_id'),(item->>'object_id'),
+                                       (item->>'entity_id')) AS endpoint(id)
+            WHERE endpoint.id IS NOT NULL
+        ), picked AS (
+            SELECT document_id, jsonb_agg(item ORDER BY position) AS candidates
+            FROM items JOIN wanted ON wanted.id=item->>'id' GROUP BY document_id
+        ) SELECT project_id,id,version,version_id,recorded_at,superseded_at,
+            jsonb_build_object('id',id,'kind','document',
+                'valid_from',body->'valid_from','valid_until',body->'valid_until',
+                'metadata',jsonb_build_object('title',COALESCE(body#>>'{metadata,title}',id),
+                    'effective_time_source',body#>'{metadata,effective_time_source}',
+                    'discovery_candidates',picked.candidates))::text AS payload
+          FROM documents JOIN picked ON picked.document_id=documents.id ORDER BY id
+        ''', (project, list(candidate_ids))).fetchall()
+        return self._discovery_candidate_inputs(project, rows)
+
+    def _discovery_candidate_inputs(self, project, rows):
         documents = [self.repo._record(row) for row in rows]
         ids = list(dict.fromkeys(item['id'] for doc in documents
             for item in doc['metadata']['discovery_candidates']
@@ -190,6 +227,44 @@ class PageReads:
         materialized = [{'kind':x['kind'],'metadata':{'discovery_candidate_ids':[x['id']]}}
             for x in assertions if x['status']=='accepted' and x.get('canonical_record_id') in visible]
         return {'documents':documents,'assertions':assertions,'materialized':materialized}
+
+    @_snapshot_read
+    def intake_dependency_signature(self, project, draft_id):
+        """Fingerprint the row versions that can change a reusable intake plan.
+
+        The caller owns a PostgreSQL snapshot. Row transaction IDs cover updates
+        to payloads and decisions without transferring those payloads to Python.
+        Current record versions include both source scope and formal fact context.
+        """
+        row = self.repo._db.execute('''
+            WITH scope AS (SELECT ?::text AS p, ?::text AS d), dependencies AS (
+                SELECT jsonb_build_array('project', id, xmin::text) AS token
+                  FROM projects, scope WHERE id=p
+                UNION ALL
+                SELECT jsonb_build_array('current-record', version_id, xmin::text)
+                  FROM record_versions, scope WHERE project_id=p AND superseded_at IS NULL
+                UNION ALL
+                SELECT jsonb_build_array('assertion', id, xmin::text, decision_version)
+                  FROM assertions, scope WHERE project_id=p
+                UNION ALL
+                SELECT jsonb_build_array('run', id, xmin::text)
+                  FROM artifacts, scope WHERE project_id=p AND kind='ontology_discovery_run'
+                UNION ALL
+                SELECT jsonb_build_array('ontology', id, revision)
+                  FROM (SELECT id, xmin::text AS revision FROM ontologies, scope
+                        WHERE project_id=p ORDER BY seq DESC LIMIT 1) latest
+                UNION ALL
+                SELECT jsonb_build_array('draft', id, xmin::text, revision)
+                  FROM ontology_drafts, scope WHERE project_id=p AND id=d
+                UNION ALL
+                SELECT jsonb_build_array('operation', id, xmin::text)
+                  FROM ontology_operations, scope WHERE project_id=p AND draft_id=d
+            )
+            SELECT encode(sha256(convert_to(
+                coalesce(jsonb_agg(token ORDER BY token)::text, '[]'), 'UTF8')), 'hex') AS signature
+            FROM dependencies
+            ''', (project, draft_id)).fetchone()
+        return row['signature']
 
     @_snapshot_read
     def discovery_candidate_ids(self, project, candidate_ids, *, batch_id=None, run_id=None):
@@ -308,7 +383,8 @@ class PageReads:
         sql,params=ScopedReads(self.repo)._qualified(project,scope,kinds=['document'])
         fields=('title','source_file','source_format','source_size_bytes','document_parser',
                 'page_count','source_document_version_id','status','applicability',
-                'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode')
+                'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode',
+                'material_category','regulatory_type','regulatory_issuer','regulatory_number','regulatory_edition','regulatory_source_url')
         metadata=','.join("'"+key+"',r.body#>'{metadata,"+key+"}'" for key in fields)
         rows=self.repo._db.execute('''WITH documents AS MATERIALIZED (
             SELECT r.project_id,r.id,r.version,r.version_id,r.recorded_at,r.superseded_at,
@@ -348,7 +424,8 @@ class PageReads:
             return page
         fields=('title','source_file','source_format','source_size_bytes','document_parser',
                 'page_count','source_document_version_id','status','applicability',
-                'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode')
+                'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode',
+                'material_category','regulatory_type','regulatory_issuer','regulatory_number','regulatory_edition','regulatory_source_url')
         metadata=','.join("'"+key+"',r.body#>'{metadata,"+key+"}'" for key in fields)
         # MATERIALIZED fences expression inlining: parse/decompress each large
         # document once, rather than once per projected metadata field.

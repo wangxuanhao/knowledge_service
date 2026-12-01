@@ -8,7 +8,7 @@ def test_source_context_refresh_stops_after_short_page_and_keeps_both_endpoints(
     repo, _, project = system(tmp_path)
     repo.put_batch(project, [entity('a'), entity('b'),
         dict(id='edge', kind='relation', type='knows', text='关联', subject_id='a', object_id='b')])
-    reads, events = [], []
+    reads, events, context_only = [], [], []
     execute = repo._db.execute
 
     def track(statement, args=()):
@@ -18,6 +18,8 @@ def test_source_context_refresh_stops_after_short_page_and_keeps_both_endpoints(
 
     def enqueue(project_id, operation, version_id, payload):
         events.append((operation, payload.get('record_id', payload.get('id'))))
+        if operation == 'tombstone' and payload.get('source_context_refresh'):
+            context_only.append(payload['record_id'])
         return len(events)
 
     monkeypatch.setattr(repo._db, 'execute', track)
@@ -27,6 +29,7 @@ def test_source_context_refresh_stops_after_short_page_and_keeps_both_endpoints(
 
     assert events == [(operation, identifier) for identifier in ('a', 'b', 'edge')
                       for operation in ('tombstone', 'upsert')]
+    assert context_only == ['a', 'b']
     assert len(reads) == 1
 
 

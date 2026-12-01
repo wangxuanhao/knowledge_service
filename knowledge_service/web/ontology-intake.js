@@ -5,6 +5,7 @@
   else root.OntologyIntake=api.createUI(root);
 })(typeof window==='object'?window:globalThis,()=>{
   const clone=value=>JSON.parse(JSON.stringify(value));
+  const candidatePageSize=100,candidateBatchSize=1000;
   const same=(a,b)=>['project','draftId','revision','ontologyId','preview'].every(key=>(a[key]??null)===(b[key]??null));
   const termKind=item=>({entity:'class',relation:'relation',attribute:'attribute'})[item?.kind];
   const awaitingDraft=item=>!item?.materialized&&!!item?.linked_drafts?.some(link=>link.status==='draft_created');
@@ -39,11 +40,11 @@
       definitions:definitions.size,operations:(preview.suggestions||[]).length};
   }
   function createController({getContext,request,uid,canWrite=()=>true,getActor=()=> 'system:auth-disabled',storage=null,requireDurable=false,onChange=()=>{},onSaved=async()=>{}}){
-    const state={open:false,scope:{},items:[],terms:[],selected:[],mappings:{},target:'',targetRevision:null,draftDestination:'',existingTarget:'',existingRevision:null,total:0,offset:0,
-      ontologyId:null,preview:null,receipt:null,receiptSummary:null,pending:null,busy:false,activity:null,error:null,bulkMapped:null,filters:{status:'pending',document:'',kind:'',type:''},detailId:null,scopeNote:null,documents:[],documentsComplete:false,expandedDocuments:{},documentOffsets:{},documentErrors:{}};
+    const state={open:false,scope:{},items:[],terms:[],selected:[],mappings:{},separateTypeKeys:[],target:'',targetRevision:null,draftDestination:'',existingTarget:'',existingRevision:null,total:0,offset:0,
+      ontologyId:null,preview:null,previewDirty:false,receipt:null,receiptSummary:null,pending:null,busy:false,activity:null,error:null,bulkMapped:null,filters:{status:'pending',document:'',kind:'',type:''},detailId:null,scopeNote:null,documents:[],documentsComplete:false,expandedDocuments:{},documentOffsets:{},documentErrors:{}};
     let generation=0,previewContext=null,sessionReady=false,activeSessionKey=null;
     const pendingByProject=new Map();
-    const sessions=new Map();
+    const sessions=new Map(),excludedMappings=new Map();
     const sessionKey=scope=>JSON.stringify([getActor(),getContext().project,scope.documentId||'',scope.batchId||'',scope.runId||'',Boolean(scope.reviewDraft),...(scope.candidateIds||[]).slice().sort()]);
     const recoveryKey=(project,actor=getActor())=>'knowledge:ontology-intake:pending:v1:'+encodeURIComponent(actor)+':'+encodeURIComponent(project);
     function readPending(project){
@@ -64,7 +65,11 @@
     function forget(record){const key=recoveryKey(record.project,record.actor);pendingByProject.delete(key);try{storage?.removeItem(key);}catch{/* A retained receipt can be safely replayed with the original identity. */}}
     const changed=()=>onChange(state);
     const editable=()=>{if(state.busy)throw Error('正在处理，请稍候。');if(state.pending)throw Error('上次请求结果尚未确认，请先重试原请求。');};
-    const invalidate=()=>{state.preview=null;state.receipt=null;previewContext=null;state.error=null;state.bulkMapped=null;};
+    function invalidate(keepPreview=false){
+      state.previewDirty=keepPreview&&!!state.preview;
+      if(!state.previewDirty){state.preview=null;excludedMappings.clear();}
+      state.receipt=null;previewContext=null;state.error=null;state.bulkMapped=null;
+    }
     function assertScope(snapshot){
       const now=getContext();
       if(now.preview)throw Error('历史版本只读，请回到当前工作区。');
@@ -79,10 +84,10 @@
       }return [...groups.values()];
     }
     const loadedCount=id=>state.items.filter(item=>(item.document_id||'')===id).length;
-    async function list(append=false,documentId=null){
+    async function list(append=false,documentId=null,limit=candidatePageSize){
       const serial=generation,project=getContext().project,actor=getActor();
       const offset=documentId===null?state.offset:loadedCount(documentId);
-      let path='/candidates?offset='+offset+'&limit=100';
+      let path='/candidates?offset='+offset+'&limit='+limit;
       const scope={...state.scope,...(documentId===null?{}:{documentId})};
       for(const [key,param] of [['documentId','document_id'],['batchId','batch_id'],['runId','run_id']])if(scope[key])path+='&'+param+'='+encodeURIComponent(scope[key]);
       const data=await request(path,undefined,'GET');
@@ -132,10 +137,11 @@
         Object.assign(state,{open:true,scope:{...scope},items:[],terms:[],selected:[],mappings:{},
           target:context.draftId||'',targetRevision:context.revision??null,draftDestination:context.draftId?'existing':'',existingTarget:context.draftId||'',existingRevision:context.revision??null,total:0,offset:0,documents:[],documentsComplete:false,documentOffsets:{},documentErrors:{},expandedDocuments:clone(saved?.expandedDocuments||{}),preview:null,receipt:null,receiptSummary:null,pending:null,error:null,bulkMapped:null});
         state.filters=saved?.filters||{status:scope.reviewDraft?'draft':'pending',document:'',kind:'',type:''};state.detailId=saved?.detailId||null;state.scopeNote=null;
-        previewContext=null;await work(async()=>{
-          await list();
+        invalidate();await work(async()=>{
+          await list(false,null,Math.min(candidateBatchSize,Math.max(candidatePageSize,saved?.offset||0)));
           while(saved&&serial===generation&&state.open&&state.offset<Math.min(saved.offset,state.total)&&state.offset<10000){
-            const before=state.offset;await list(true);if(state.offset<=before)break;
+            const before=state.offset,end=Math.min(saved.offset,state.total,10000);
+            await list(true,null,Math.min(candidateBatchSize,end-before));if(state.offset<=before)break;
           }
           if(saved&&serial===generation&&state.open){
             for(const [id,prefix] of Object.entries(saved.documentOffsets||{})){
@@ -152,9 +158,24 @@
           }
         });if(serial===generation&&state.open)sessionReady=true;return state;
       },
-      close(){if(sessionReady&&state.open&&!state.pending&&!state.receipt)sessions.set(activeSessionKey,clone({selected:state.selected,mappings:state.mappings,target:state.target,targetRevision:state.targetRevision,draftDestination:state.draftDestination,existingTarget:state.existingTarget,existingRevision:state.existingRevision,offset:state.offset,filters:state.filters,detailId:state.detailId,expandedDocuments:state.expandedDocuments,documentOffsets:state.documentOffsets}));sessionReady=false;state.open=false;state.busy=false;state.activity=null;generation++;invalidate();changed();},
+      close(){if(sessionReady&&state.open&&!state.pending&&!state.receipt)sessions.set(activeSessionKey,clone({selected:state.selected,mappings:state.mappings,target:state.target,targetRevision:state.targetRevision,draftDestination:state.draftDestination,existingTarget:state.existingTarget,existingRevision:state.existingRevision,offset:state.offset,filters:state.filters,detailId:state.detailId,expandedDocuments:state.expandedDocuments,documentOffsets:state.documentOffsets}));sessionReady=false;state.open=false;state.busy=false;state.activity=null;state.separateTypeKeys=[];generation++;invalidate();changed();},
       back(){editable();invalidate();changed();},
       async more(){editable();await work(()=>list(true));},
+      async loadAll(onProgress=()=>{}){
+        editable();
+        const serial=generation,project=getContext().project,actor=getActor();
+        const active=()=>serial===generation&&state.open&&project===getContext().project&&actor===getActor();
+        if(!active()||state.offset>=state.total)return;
+        await work(async()=>{
+          while(active()&&state.offset<state.total){
+            const offset=state.offset;
+            await list(true,null,Math.min(candidateBatchSize,state.total-offset));
+            if(!active())return;
+            if(state.offset<=offset&&state.offset<state.total)throw Error('候选列表未返回下一批，请重试加载。');
+            onProgress();
+          }
+        },'load-all');
+      },
       async loadDocument(id){editable();
         if((state.scope.documentId&&state.scope.documentId!==id)||!state.documents.some(document=>document.document_id===id))throw Error('资料不在当前已核对范围。');
         const serial=generation,project=getContext().project,actor=getActor();
@@ -165,29 +186,41 @@
       },
       expandDocuments(on){editable();for(const document of state.documents)state.expandedDocuments[document.document_id]=on;changed();},
       select(id,on){return controller.selectMany([id],on);},
-      selectMany(ids,on){editable();const loaded=new Set(state.items.map(item=>item.id));
+      selectMany(ids,on,{keepPreview=false}={}){editable();const loaded=new Set(state.items.map(item=>item.id));
         if(ids.some(id=>!loaded.has(id)))throw Error('候选不在当前已读范围。');
         if(on&&state.items.some(item=>ids.includes(item.id)&&awaitingDraft(item)))throw Error('候选已加入草案，请查看关联草案继续审核，无需重复加入。');
         const next=on?[...new Set([...state.selected,...ids])]:state.selected.filter(id=>!ids.includes(id));
         if(next.length>10000)throw Error('一次最多处理 10000 条候选，请缩小范围。');
-        state.selected=next;if(!on)for(const id of ids)delete state.mappings[id];invalidate();changed();},
+        state.selected=next;
+        for(const id of ids){
+          if(on&&keepPreview&&excludedMappings.has(id)){
+            state.mappings[id]=excludedMappings.get(id);excludedMappings.delete(id);
+          }else if(!on){
+            if(keepPreview&&state.mappings[id])excludedMappings.set(id,state.mappings[id]);
+            delete state.mappings[id];
+          }
+        }
+        invalidate(keepPreview);changed();},
       useSuggestedMappings(ids=state.selected){editable();let count=0;
         for(const item of state.items){if(!ids.includes(item.id)||!state.selected.includes(item.id)||state.mappings[item.id])continue;
           const iri=item.suggested_mapping?.target_iri;
           if(iri&&state.terms.filter(term=>term.iri===iri&&term.kind===termKind(item)).length===1){state.mappings[item.id]=iri;count++;}
         }invalidate();state.bulkMapped=count;changed();},
-      mapping(id,iri){editable();if(iri&&!state.terms.some(term=>term.iri===iri))throw Error('只能明确映射到当前正式发布的术语。');
+      mapping(id,iri,{keepPreview=false}={}){editable();if(iri&&!state.terms.some(term=>term.iri===iri))throw Error('只能明确映射到当前正式发布的术语。');
         if(iri&&!state.terms.some(term=>term.iri===iri&&term.kind===termKind(state.items.find(item=>item.id===id))))throw Error('候选与正式术语的种类不匹配，请选择对应类型。');
-        if(iri)state.mappings[id]=iri;else delete state.mappings[id];invalidate();changed();},
-      target(id,revision,destination){editable();state.target=id||'';state.targetRevision=revision??(getContext().draftId===id?getContext().revision:null);
+        if(iri)state.mappings[id]=iri;else delete state.mappings[id];invalidate(keepPreview);changed();},
+      target(id,revision,destination){editable();if(state.target!==(id||''))state.separateTypeKeys=[];state.target=id||'';state.targetRevision=revision??(getContext().draftId===id?getContext().revision:null);
         if(id==='new')state.draftDestination='new';
         else if(id&&id!=='reuse'){state.draftDestination='existing';state.existingTarget=id;state.existingRevision=state.targetRevision;}
         else if(destination)state.draftDestination=destination;
         invalidate();changed();},
+      separateTypes(keys){editable();state.separateTypeKeys=keys?[...new Set([...state.separateTypeKeys,...keys])]:[];invalidate(true);changed();return controller.preview();},
       async preview(){editable();const snapshot=getContext();if(snapshot.preview)throw Error('历史版本只读。');
         if(snapshot.ontologyId!==state.ontologyId)throw Error('正式发布已变化，请重新读取候选。');const payload=body(),serial=generation;
+        if(state.separateTypeKeys.length)payload.separate_type_keys=state.separateTypeKeys;
         return work(async()=>{const result=await request('/selection-preview',payload,'POST');assertScope(snapshot);
-          if(serial!==generation||!state.open)throw Error('抽屉已关闭，请重新预览。');state.preview=result;previewContext=snapshot;return result;},'preview');},
+          if(serial!==generation||!state.open)throw Error('抽屉已关闭，请重新预览。');
+          state.preview=result;state.previewDirty=false;excludedMappings.clear();previewContext=snapshot;return result;},'preview');},
       async apply(kind){
         if(!state.open)throw Error('核对工作区已关闭，请重新打开并预览。');
         if(state.busy)throw Error('正在处理，请稍候。');
@@ -246,6 +279,7 @@
     return [message.message||message.reason||'需核对',message.candidate_id?'候选：'+label(message.candidate_id):'',message.required_by?'被以下事实依赖：'+label(message.required_by):''].filter(Boolean).join(' · ');
   }
   const kindLabels={entity:'实体',class:'实体类',relation:'关系',attribute:'属性'};
+  const definitionKindLabels={class:'实体类型',relation:'关系类型',attribute:'属性定义'};
   const valueLabels={'http://www.w3.org/2000/01/rdf-schema#label':'名称','http://www.w3.org/2000/01/rdf-schema#comment':'说明',
     'http://www.w3.org/2001/XMLSchema#string':'文本','http://www.w3.org/2001/XMLSchema#integer':'整数',
     'http://www.w3.org/2001/XMLSchema#decimal':'小数','http://www.w3.org/2001/XMLSchema#double':'浮点数',
@@ -268,6 +302,7 @@
     const doc=root.document,node=(tag,css,text)=>{const e=doc.createElement(tag);if(css)e.className=css;if(text!==undefined)e.textContent=String(text);return e;};
     const button=(text,fn)=>{const b=node('button','om-btn',text);b.type='button';b.onclick=()=>run(fn);return b;};
     let drawer=null,host=null,drafts=[],controller,openSerial=0,preparing=false,renderedStage=null;
+    let renderedPreview=null,previewSelection=new Set(),openIssueDetail=null,moreIssuesOpen=false;
     function revealInDrawer(target){
       const body=drawer?.body;if(!body||!target)return;
       // scrollIntoView also scrolls overflow:hidden ancestors and can hide the drawer header.
@@ -293,14 +328,16 @@
     }
     const context=()=>{const state=root.OntologyModel?.S||{};return {project:typeof current==='undefined'?null:current,draftId:state.draft?.status==='pending'?state.draft.id:null,
       revision:state.draft?.status==='pending'?state.draft.revision:null,ontologyId:state.ontologyId??null,preview:!!state.preview};};
-    async function bounded(promise,message){let timer;
-      try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),25000);})]);}
+    async function bounded(promise,message,timeout=25000){let timer;
+      try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),timeout);})]);}
       finally{clearTimeout(timer);}
     }
     async function request(path,body,method){
       const project=context().project;if(!project)throw Error('请先选择项目。');
-      return bounded(api('/api/projects/'+encodeURIComponent(project)+'/ontology-discovery'+path,body,method),
-        method==='GET'||path==='/selection-preview'?'读取或预览超时，请重试；尚未确认保存。':'请求超时；确认动作可能已完成，请用原请求重试核对。');
+      const route=path==='/add-selection'?path+'?view=receipt':path;
+      return bounded(api('/api/projects/'+encodeURIComponent(project)+'/ontology-discovery'+route,body,method),
+        method==='GET'||path==='/selection-preview'?'读取或预览超时，请重试；尚未确认保存。':'请求超时；确认动作可能已完成，请用原请求重试核对。',
+        path==='/selection-preview'?90000:25000);
     }
     const run=action=>{const serial=openSerial;return Promise.resolve().then(action).catch(error=>{if(serial!==openSerial||!controller.state.open)return;if(!controller.state.error)controller.state.error=error.message;render();});};
     let storage;try{storage=root.sessionStorage;}catch{storage=null;}
@@ -364,6 +401,15 @@
         select.value=s.filters[key];select.disabled=locked;select.onchange=()=>{s.filters[key]=select.value;if(key==='kind')s.filters.type='';render();doc.getElementById(select.id)?.focus();};label.append(select);filters.append(label);
       }host.append(filters,node('p','oi-filter-note','种类、建议类型筛选和批量选择仅作用于已读取候选；来源资料目录覆盖当前范围。'));
     }
+    const evidenceText=item=>typeof item.evidence==='string'?item.evidence:JSON.stringify(item.evidence,null,2);
+    function renderMapping(item,s,locked,terms,keepPreview=false){
+      const label=node('label','oi-mapping-label',keepPreview?'改用同类已发布术语':'确认已有类型（可选；直接入库时必填）'),mapping=node('select');
+      mapping.setAttribute('aria-label','确认正式术语映射：'+(item.text||describeCandidate(item)));
+      const blank=node('option',null,keepPreview?'沿用候选建议名称':'选择对应的已发布类型');blank.value='';mapping.append(blank);
+      for(const term of terms){const option=node('option',null,term.label||term.iri);option.value=term.iri;mapping.append(option);}
+      mapping.value=s.mappings[item.id]||'';mapping.disabled=locked;
+      mapping.onchange=()=>run(()=>controller.mapping(item.id,mapping.value,{keepPreview}));label.append(mapping);return label;
+    }
     function renderDetail(item,s,locked){
       const detail=node('section','oi-detail');detail.id='oi-detail-inspector';detail.tabIndex=-1;detail.setAttribute('aria-label','候选详情');detail.append(node('h4',null,'候选详情'));
       if(!item){detail.append(node('p','subtle','选择列表中的候选查看证据与类型映射。'));return detail;}
@@ -389,12 +435,9 @@
         }
         detail.append(button('查看关联草案',async()=>{const project=context().project;await root.OntologyModel.selectDraft(link.draft_id);if(context().project===project)drawer.close();}));
       }
-      if(item.evidence){const evidence=node('details','oi-evidence');evidence.open=true;evidence.append(node('summary',null,'来源证据'),node('pre',null,typeof item.evidence==='string'?item.evidence:JSON.stringify(item.evidence,null,2)));detail.append(evidence);}
+      if(item.evidence){const evidence=node('details','oi-evidence');evidence.open=true;evidence.append(node('summary',null,'来源证据'),node('pre',null,evidenceText(item)));detail.append(evidence);}
       if(s.selected.includes(item.id)){
-        const label=node('label','oi-mapping-label','确认已有类型（可选；直接入库时必填）'),mapping=node('select');mapping.setAttribute('aria-label','确认正式术语映射：'+(item.text||item.id));
-        const blank=node('option',null,'选择对应的已发布类型');blank.value='';mapping.append(blank);
-        for(const term of s.terms.filter(term=>term.kind===termKind(item))){const option=node('option',null,term.label||term.iri);option.value=term.iri;mapping.append(option);}
-        mapping.value=s.mappings[item.id]||'';mapping.disabled=locked;mapping.onchange=()=>run(()=>controller.mapping(item.id,mapping.value));label.append(mapping);detail.append(label);
+        detail.append(renderMapping(item,s,locked,s.terms.filter(term=>term.kind===termKind(item))));
         if(s.mappings[item.id])detail.append(node('p','oi-mapping-confirmed','已确认复用 '+termName(s,s.mappings[item.id])));
         else if(item.suggested_mapping)detail.append(node('p','subtle','建议复用 '+termName(s,item.suggested_mapping.target_iri,item.suggested_mapping.label)+'。采用建议或手动选择后计入确认。'));
       }
@@ -409,19 +452,96 @@
       const type=kindLabels[term?.kind||kind];
       return type?`${readable}（${type}）`:readable;
     }
-    function locateCandidate(s,id){
-      const item=s.items.find(row=>row.id===id);if(!item)return;
-      s.detailId=id;s.filters={status:'all',document:item.document_id||'',kind:'',type:''};
-      s.expandedDocuments[item.document_id||'']=true;
-      controller.back();
-      const detail=doc.getElementById('oi-detail-inspector');
-      detail?.focus({preventScroll:true});revealInDrawer(detail);
+    function renderIssueDetail(s,item,issue,id,locked,previousIds){
+      const panel=node('section','oi-issue-detail');panel.id=id;
+      panel.append(node('strong',null,describeCandidate(item)),node('p','subtle',sourceName(item)));
+      const evidence=node('div','oi-evidence');evidence.append(node('strong',null,'来源证据'));
+      evidence.append(item.evidence?node('pre',null,evidenceText(item)):node('p','subtle','这条候选没有记录证据片段。'));
+      panel.append(evidence);
+      const selected=s.selected.includes(item.id);
+      if(selected){
+        const terms=s.terms.filter(term=>term.kind===termKind(item));
+        if(terms.length){
+          const mapping=renderMapping(item,s,locked,terms,true);mapping.children[0].id=id+'-mapping';panel.append(mapping);
+          const suggested=issue.code==='mapping_confirmation_required'&&item.id===issue.candidate_id&&terms.find(term=>term.iri===issue.suggested_iri);
+          if(suggested&&s.mappings[item.id]!==suggested.iri){
+            const adopt=button('采用建议：'+(suggested.label||suggested.iri),()=>controller.mapping(item.id,suggested.iri,{keepPreview:true}));
+            adopt.disabled=locked;panel.append(adopt);
+          }
+        }else if(issue.code==='term_kind_conflict'){
+          panel.append(node('p','subtle','暂无同类已发布术语可供映射。'));
+        }
+      }
+      const isMissingDependency=issue.code==='dependency_missing'&&item.id===issue.candidate_id&&item.kind==='entity';
+      if(issue.code!=='term_kind_conflict'&&!awaitingDraft(item)&&(selected||previousIds.has(item.id)||isMissingDependency)){
+        const toggle=button(selected?'暂缓此候选':previousIds.has(item.id)?'恢复此候选':'补选关联实体',()=>controller.selectMany([item.id],!selected,{keepPreview:true}));
+        toggle.id=id+'-selection';toggle.disabled=locked;panel.append(toggle);
+        if(!selected&&previousIds.has(item.id))panel.append(node('p','subtle','已从本次选择移除，仍可在候选列表中核对。'));
+      }
+      return panel;
     }
-    function renderIssue(s,issue,items,bindings){
+    function issueTechnical(issue){
+      const technical=node('details','oi-technical');
+      technical.append(node('summary',null,'技术信息'),node('pre',null,JSON.stringify(issue,null,2)));
+      return technical;
+    }
+    function renderTermConflict(s,issue,index,locked,candidate,other){
+      const name=issue.target_label||candidate?.proposed_type||other?.proposed_type||'未命名定义';
+      const inBatch=issue.definition_source==='selection';
+      const origin=({selection:'本批候选',published:'正式本体中的定义',draft:'目标草案中的定义'})[issue.definition_source]||'已有定义';
+      const sides=[{item:candidate,kinds:[termKind(candidate)],origin:'本批候选',editable:true},
+        {item:other,kinds:issue.existing_kinds?.length?issue.existing_kinds:[termKind(other)],origin,editable:inBatch}];
+      for(const side of sides){
+        side.label=kindLabels[side.item?.kind]||'候选';
+        side.editable=side.editable&&!!side.item&&previewSelection.has(side.item.id)&&!awaitingDraft(side.item);
+        side.selected=side.editable&&s.selected.includes(side.item.id);
+      }
+      const card=node('article','oi-issue');
+      const deferred=sides.some(side=>side.editable&&!side.selected);
+      card.append(node('h4',null,'同名定义的种类冲突'),node('p',null,
+        `「${name}」对应了两种定义。${deferred?'下方显示本批调整。':inBatch?'在下方选本批要保留的一边。':'可在候选证据中核对映射，或暂缓这条候选。'}`));
+      const comparison=node('div','oi-term-conflict-sides');
+      let panel=null;
+      for(const [position,side] of sides.entries()){
+        const {item}=side,opposite=sides[1-position],id=`oi-term-conflict-${index}-${position}`;
+        const column=node('section','oi-term-conflict-side');
+        const kinds=side.kinds.filter(Boolean).map(kind=>definitionKindLabels[kind]||'其他定义').join('、')||'定义';
+        column.append(node('small','oi-term-conflict-origin',side.origin),node('h5',null,`${kinds}「${name}」`));
+        if(item){
+          column.append(node('p','oi-term-conflict-fact',describeCandidate(item)));
+          if(item.document_title&&item.document_title!==item.document_id)column.append(node('small','subtle',sourceName(item)));
+        }
+        if(side.editable){
+          const state=node('span','oi-term-conflict-state'+(side.selected?'':' is-deferred'),side.selected?'本批已选':'已暂缓 · 可恢复');
+          state.setAttribute('role','status');column.append(state);
+        }
+        const actions=node('div','oi-issue-actions');
+        if(item){
+          const expanded=openIssueDetail===id;
+          const view=button(`查看${side.label}证据`,()=>{openIssueDetail=expanded?null:id;render();doc.getElementById(view.id)?.focus({preventScroll:true});});
+          view.id=id+'-toggle';view.setAttribute('aria-expanded',String(expanded));view.setAttribute('aria-controls',id);actions.append(view);
+          if(expanded)panel=renderIssueDetail(s,item,issue,id,locked,new Set());
+        }
+        if(side.editable){
+          const choose=side.selected&&opposite.selected;
+          const label=choose?`保留此${side.label}，暂缓${opposite.label}候选`:side.selected?`暂缓此${side.label}候选`:`恢复此${side.label}候选`;
+          const action=button(label,()=>controller.selectMany([choose?opposite.item.id:item.id],!side.selected,{keepPreview:true}));
+          action.id=id+'-selection';action.disabled=locked;actions.append(action);
+        }
+        if(actions.children.length)column.append(actions);
+        comparison.append(column);
+      }
+      card.append(comparison);
+      if(panel)card.append(panel);
+      card.append(issueTechnical(issue));
+      return card;
+    }
+    function renderIssue(s,issue,items,bindings,index,locked,previousIds){
       if(typeof issue==='string')issue={message:issue};
       const candidate=items.get(issue.required_by||issue.candidate_id);
       const targetIri=issue.target_iri||bindings.get(candidate?.id)||s.mappings[candidate?.id];
       let other=items.get(issue.required_by?issue.candidate_id:issue.other_candidate_id)||issue.related_candidate;
+      if(issue.code==='term_kind_conflict')return renderTermConflict(s,issue,index,locked,candidate,other);
       if(!other&&candidate&&issue.code==='mapping_conflict'){
         other=s.items.find(item=>item.id!==candidate.id&&item.kind===candidate.kind&&item.proposed_type===candidate.proposed_type&&
           bindings.has(item.id)&&bindings.get(item.id)!==targetIri);
@@ -441,12 +561,6 @@
           break;
         case 'invalid_published_mapping':
           title='已选映射不可用';right='所选术语 · '+target;break;
-        case 'term_kind_conflict': {
-          title='同名定义的种类冲突';
-          if(left)left+='（'+(kindLabels[candidate.kind]||'候选')+'）';
-          const source=({selection:'本批候选',published:'正式本体',draft:'目标草案'})[issue.definition_source]||'已有定义';
-          right=source+' · '+(other?describeCandidate(other):issue.target_label||target)+(issue.existing_kinds?.length?'（'+issue.existing_kinds.map(kind=>kindLabels[kind]||'其他种类').join('、')+'）':'');break;
-        }
         case 'draft_term_retired':
           title='定义已停用';right='目标定义 · '+target;break;
         case 'datatype_conflict':
@@ -490,22 +604,38 @@
         for(const fact of [failure.focus,...failure.related||[]])for(const id of fact?.candidate_ids||[])relatedIds.add(id);
         card.append(check);
       }
-      const actions=node('div','oi-issue-actions');
+      const actions=node('div','oi-issue-actions');let panel;
       for(const id of relatedIds){
-        if(!s.items.some(item=>item.id===id))continue;
-        const action=id===candidate?.id?'查看候选详情':id===other?.id?'查看另一条候选':'查看 · '+describeCandidate(items.get(id));
-        actions.append(button(action,()=>locateCandidate(s,id)));
+        const item=items.get(id);if(!item)continue;
+        const panelId=`oi-issue-${index}-${encodeURIComponent(id)}`,expanded=openIssueDetail===panelId;
+        const action=id===candidate?.id?'查看候选详情':id===other?.id?'查看另一条候选':'查看 · '+describeCandidate(item);
+        const view=button(action,()=>{openIssueDetail=expanded?null:panelId;render();doc.getElementById(view.id)?.focus({preventScroll:true});});
+        view.id=panelId+'-toggle';view.setAttribute('aria-expanded',String(expanded));view.setAttribute('aria-controls',panelId);actions.append(view);
+        if(expanded)panel=renderIssueDetail(s,item,issue,panelId,locked,previousIds);
       }
       if(actions.children.length)card.append(actions);
-      const technical=node('details','oi-technical');
-      technical.append(node('summary',null,'技术信息'),node('pre',null,JSON.stringify(issue,null,2)));card.append(technical);
+      if(panel)card.append(panel);
+      card.append(issueTechnical(issue));
       return card;
     }
     function renderPreview(s,locked){const p=s.preview,stats=previewSummary(p),box=node('section','oi-preview');box.id='oi-selection-preview';box.append(node('h3',null,'03 核对预览并确认'),node('p',null,`${s.target==='reuse'?'确认后写入所选知识':s.target==='new'?'确认后新建草案，等待审核发布':'确认后加入所选草案，等待审核发布'} · 关联知识 ${(p.associated_fact_scope||[]).length} 条`),node('p','oi-preview-definition-summary',`新增定义：实体类型 ${stats.newClasses} 个 · 关系类型 ${stats.newRelations} 个 · 属性 ${stats.newAttributes} 个`),node('p','oi-preview-fact-summary',`候选知识 ${stats.selected} 条：实体 ${stats.entities} 条 · 关系 ${stats.relations} 条 · 属性 ${stats.attributes} 条`),node('p','subtle','定义是类型与字段的规则；候选知识是从原文抽出的实体、关系或属性陈述，均不是段落数。'));
         const reusedDependencies=draftDependencies(s).length;
         if(reusedDependencies)box.append(node('p','oi-dependency-note',`本次选择 ${s.selected.length} 条候选，复用原草案关联实体 ${reusedDependencies} 条，合计核对 ${selectionIds(s).length} 条。`));
         const names=new Map(s.terms.map(term=>[term.iri,term.label||term.iri]));
-        for(const binding of [...p.new||[],...p.reused||[]]){const item=s.items.find(row=>row.id===binding.candidate_id);if(item?.proposed_type)names.set(binding.target_iri,item.proposed_type);}
+        for(const binding of [...p.new||[],...p.reused||[]]){const item=s.items.find(row=>row.id===binding.candidate_id);if(item?.proposed_type&&!names.has(binding.target_iri))names.set(binding.target_iri,item.proposed_type);}
+        if(p.normalized_types?.length){
+          const groups=node('details','oi-preview-details');
+          groups.append(node('summary',null,`核对类型归并（${p.normalized_types.length} 组）`));
+          const list=node('ul');
+          for(const group of p.normalized_types){
+            names.set(group.target_iri,group.label);
+            const row=node('li',null,`${group.aliases.join('、')} → ${group.label} `);
+            if(group.separable_keys?.length){const keep=button('保留原类型',()=>controller.separateTypes(group.separable_keys));keep.disabled=locked;row.append(keep);}
+            list.append(row);
+          }
+          groups.append(list);box.append(groups);
+        }
+        if(s.separateTypeKeys.length){const restore=button('重新建议已拆分的类型',()=>controller.separateTypes(null));restore.disabled=locked;box.append(restore);}
         const detail=node('details','oi-preview-details');detail.open=false;detail.append(node('summary',null,`查看定义修改明细（${new Set((p.suggestions||[]).map(item=>item.target_iri)).size} 个定义）`),node('p','subtle',`${stats.operations} 项底层操作：创建、名称、说明和约束分别计数；不是新增知识条数。`));
         for(const suggestion of p.suggestions||[]){const d=node('details','oi-diff'),technical=node('details','oi-technical');
           technical.append(node('summary',null,'技术详情（原始操作与 RDF 值）'),node('pre',null,JSON.stringify(suggestion,null,2)));
@@ -517,13 +647,16 @@
         if(p.reused?.length)box.append(node('p','oi-mapping-confirmed',`复用已发布术语的候选 ${p.reused.length} 条`));
         const blocking=[...p.conflicts||[],...p.missing_dependencies||[]];
         if(blocking.length){
-          const byId=new Map(items.map(item=>[item.id,item])),section=node('section','oi-issues');
+          const byId=new Map(items.map(item=>[item.id,item])),section=node('section','oi-issues'),previousIds=new Set(facts.map(item=>item.id));
+          section.id='oi-preview-issues';section.tabIndex=-1;
           const bindings=new Map([...p.new||[],...p.reused||[]].map(item=>[item.candidate_id,item.target_iri]));
-          section.append(node('h4',null,`待处理问题（${blocking.length} 项）`),node('p','subtle','处理以下问题后可重新预览本批候选。'));
-          for(const issue of blocking.slice(0,5))section.append(renderIssue(s,issue,byId,bindings));
+          section.append(node('h4',null,`待处理问题（${blocking.length} 项）`),node('p','subtle','展开相关候选核对证据和本次处理方式。调整后可一起重新预览。'));
+          if(blocking.some(issue=>issue.code==='term_kind_conflict'))section.append(node('p','subtle','暂缓的候选可稍后核对。若两种含义都要保留，请在本体建模中用不同的名称区分定义。'));
+          for(const [index,issue] of blocking.slice(0,5).entries())section.append(renderIssue(s,issue,byId,bindings,index,locked,previousIds));
           if(blocking.length>5){
-            const more=node('details','oi-more-issues');more.append(node('summary',null,`查看其余 ${blocking.length-5} 项`));
-            for(const issue of blocking.slice(5))more.append(renderIssue(s,issue,byId,bindings));
+            const more=node('details','oi-more-issues');more.id='oi-more-issues';more.open=moreIssuesOpen;
+            more.append(node('summary',null,`查看其余 ${blocking.length-5} 项`));
+            for(const [index,issue] of blocking.slice(5).entries())more.append(renderIssue(s,issue,byId,bindings,index+5,locked,previousIds));
             section.append(more);
           }
           box.append(section);
@@ -538,9 +671,26 @@
           factSection.append(row);
         }box.append(factSection);
         const expectedIds=selectionIds(s),completeFacts=facts.length===expectedIds.length&&expectedIds.every(id=>facts.some(item=>item.id===id)&&outcomeLabels[outcomes.get(id)?.outcome]);
-        if(!completeFacts)box.append(node('p','oi-error','逐条事实范围或预期结果不完整，暂不能确认。请重新读取并预览。'));
+        if(!s.previewDirty&&!completeFacts)box.append(node('p','oi-error','逐条事实范围或预期结果不完整，暂不能确认。请重新读取并预览。'));
         for(const message of p.warnings||[])box.append(node('p','oi-warning',diagnosticText(message,items)));
-        const reuse=s.target==='reuse',apply=button(reuse?'确认写入所选知识':'确认加入草案，等待发布',()=>controller.apply(reuse?'reuse':'add'));apply.classList.add('primary');apply.disabled=locked||!completeFacts||!(reuse?p.can_confirm_reuse:p.can_add);const footer=node('div','oi-confirmbar'),back=button('返回调整选择',()=>controller.back());back.disabled=locked;footer.append(back,node('span',null,reuse?'确认后写入所选知识':'本次只加入草案，知识仍待审核发布'),apply);box.append(footer);host.append(box);
+        const reuse=s.target==='reuse',needsPreview=s.previewDirty||blocking.length>0||!completeFacts;
+        const apply=button(reuse?'确认写入所选知识':'确认加入草案，等待发布',()=>controller.apply(reuse?'reuse':'add'));
+        apply.disabled=locked||needsPreview||!(reuse?p.can_confirm_reuse:p.can_add);
+        const footer=node('div','oi-confirmbar'),back=button('返回调整选择',()=>controller.back());back.disabled=locked;
+        const missingMapping=reuse&&s.selected.some(id=>!s.mappings[id]);
+        const selected=new Set(s.selected),deferred=[...previewSelection].filter(id=>!selected.has(id)).length;
+        const adjustment=deferred?`本批已选 ${selected.size} 条，已暂缓 ${deferred} 条。重新预览后更新结果。`:`当前已选 ${selected.size} 条。上次结果待更新，请重新预览。`;
+        const status=node('span',null,!selected.size?'请恢复或选择至少一条候选。':missingMapping?'直接入库需要为每条候选确认映射。':s.previewDirty?adjustment:blocking.length?'处理冲突后，重新预览即可继续。':reuse?'确认后写入所选知识':'本次只加入草案，知识仍待审核发布');
+        status.setAttribute('role','status');footer.append(back,status);
+        if(needsPreview){
+          const refresh=button('重新预览本批候选',async()=>{
+            await controller.preview();
+            const target=doc.getElementById('oi-preview-issues')||doc.getElementById('oi-selection-preview');
+            target?.focus({preventScroll:true});revealInDrawer(target);
+          });
+          refresh.classList.add('primary');refresh.disabled=locked||!s.selected.length||missingMapping;footer.append(refresh);
+        }else apply.classList.add('primary');
+        footer.append(apply);box.tabIndex=-1;box.append(footer);host.append(box);
       }
     function progressCard(title,description){
       const box=node('section','oi-progress');box.setAttribute('role','status');box.setAttribute('aria-live','polite');
@@ -549,11 +699,15 @@
     function render(){if(!host||preparing)return;const s=controller.state;
       const oldScroll=host.querySelector?.('.oi-list-pane')?.scrollTop||0,focused=doc.activeElement?.id;
       const stage=s.busy&&['preview','apply','refresh'].includes(s.activity)?'progress':s.pending?'pending':s.receipt?'receipt':s.preview?'preview':'selection';
-      const bodyScroll=stage==='selection'&&renderedStage==='selection'?drawer.body.scrollTop:0;
+      const sameStage=stage===renderedStage;
+      const bodyScroll=sameStage?drawer.body.scrollTop:0;
+      if(s.preview!==renderedPreview){
+        renderedPreview=s.preview;previewSelection=new Set(s.preview?s.selected:[]);openIssueDetail=null;moreIssuesOpen=false;
+      }else if(renderedStage==='preview')moreIssuesOpen=doc.getElementById('oi-more-issues')?.open||false;
       renderedStage=stage;
       // Replacing all children can clamp the scroll owner to zero. Keep the
       // selection viewport stable; new progress/preview/result stages start fresh.
-      if(stage!=='selection')drawer.body.scrollTop=0;
+      if(!sameStage)drawer.body.scrollTop=0;
       host.replaceChildren();
       const current=context(),locked=s.busy||!!s.pending,scope=s.scope;
       const resultMode=!!s.receipt||s.busy&&['apply','refresh'].includes(s.activity);host.setAttribute('aria-busy',String(s.busy));
@@ -577,7 +731,7 @@
         const technical=node('details','oi-technical');technical.append(node('summary',null,'查看技术回执'));technical.ontoggle=()=>{if(technical.open&&technical.children.length===1)technical.append(node('pre',null,JSON.stringify(s.receipt,null,2)));};receipt.append(technical);
         if(s.receipt.draft_id){const view=button('查看这份工作草案',async()=>{await root.OntologyModel.selectDraft(s.receipt.draft_id);drawer.close();});view.classList.add('primary');receipt.append(view);}
         receipt.append(button('重新读取待处理候选',()=>controller.open(scope)));host.append(receipt);return;}
-      if(s.preview){renderPreview(s,locked);return;}
+      if(s.preview){renderPreview(s,locked);if(focused)doc.getElementById(focused)?.focus({preventScroll:true});drawer.body.scrollTop=bodyScroll;return;}
       const pendingCount=s.documents.reduce((sum,item)=>sum+(item.pending_count||0),0);
       const scopedCount=s.scope.reviewDraft?s.items.filter(item=>s.scope.candidateIds?.includes(item.id)).length:0;
       const documentSummary=s.scope.reviewDraft?`已读取 ${scopedCount} / ${s.scope.candidateIds?.length||0} 条关联候选`
@@ -645,9 +799,18 @@
         if(!group.length)content.append(node('p','subtle',allLoaded.length?'本资料已加载内容没有匹配当前筛选的候选。':'展开资料后按需读取候选，选择只作用于已加载内容。'));
       }
       if(!visible.length&&s.items.length)list.append(node('p','subtle',(s.filters.status||'pending')==='pending'?'当前筛选没有待核对候选。已加入草案的内容可切换到「已加入草案 · 待发布」查看。':'当前筛选没有匹配候选，可调整上方筛选。'));
-      // 翻页属于候选列表自身：放在列表滚动区底部（滚到底自然出现），
-      // 不再悬在左右两栏与「选择处理方式」之间，与资料内加载形成两套翻页观感。
-      if(s.offset<s.total){const more=button(`加载下一页候选（已加载 ${s.items.length} / ${s.total}）`,()=>controller.more());more.classList.add('oi-load-more');more.disabled=locked;list.append(more);}
+      if(s.offset<s.total){
+        const pagination=node('div','oi-pagination');
+        const progressText=()=>`正在加载候选（${s.offset} / ${s.total}）`;
+        const progress=node('p','oi-page-progress',s.activity==='load-all'?progressText():'');
+        progress.id='oi-load-all-progress';progress.setAttribute('role','status');
+        const all=button('加载全部候选',()=>controller.loadAll(()=>{
+          const activeProgress=doc.getElementById('oi-load-all-progress');
+          if(activeProgress)activeProgress.textContent=progressText();
+        }));all.classList.add('primary');all.disabled=locked;
+        const more=button(`加载下一页候选（已加载 ${s.items.length} / ${s.total}）`,()=>controller.more());more.classList.add('oi-load-more');more.disabled=locked;
+        pagination.append(all,more,progress);list.append(pagination);
+      }
       else if(s.items.length)list.append(node('p','oi-list-complete','已加载全部候选'));
       layout.append(list,renderDetail(active,s,locked));host.append(layout);list.scrollTop=oldScroll;
       if(s.scope.reviewDraft){

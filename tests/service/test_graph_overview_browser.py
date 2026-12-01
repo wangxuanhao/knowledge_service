@@ -370,8 +370,12 @@ def test_compact_full_canvas_node_inspection_enriches_details_without_moving_cam
     page, errors, calls, state = overview_page
     _loaded(page)
     state['detail_records']['n0'] = dict(class_label='详细条款', class_ontology_id='bound-release',
-        class_parents=[dict(id='Rule', label='上位规则')], class_ancestors=[dict(id='Rule', label='上位规则')],
-        attributes=[dict(predicate='code', label='法律编号', values=[dict(value='QA-42', datatype='string', accepted_support_count=1)])])
+        class_parents=[dict(id='Rule', label='上位规则')], class_ancestors=[dict(id='Rule', label='上位规则')])
+    value = dict(record_id='n0-code', version=1, version_id='n0-code-v1', value='QA-42',
+                 value_preview='QA-42', datatype='string', accepted_support_count=1)
+    attributes = dict(entity=state['nodes'][0], groups=[dict(predicate='code', label='法律编号',
+        total_values=1, values=[value])], property_count=1, value_count=1, next_cursor=None, watermark=1)
+    page.route('**/entities/n0/attributes', lambda route: route.fulfill(json=attributes))
     point = page.evaluate('''() => {const r=FullGraphView.renderer,d=r.displayDataset,i=d.nodeIndex.get('n0'),p=r.renderPositions||d.positions;
       window.__inspectionBefore={dataset:r.dataset,camera:[r.camera.x,r.camera.y,r.camera.scale]};
       return r.camera.worldToScreen(p[i*2],p[i*2+1],r.width,r.height);}''')
@@ -442,7 +446,7 @@ def test_source_canonical_navigation_keeps_originating_scope_and_frozen_evidence
       document.dispatchEvent(new CustomEvent('workspace:scope-changed',{detail:{projectId:current,page:'sources',scope:value}}));
     }''')
     page.locator('#source-list .source-item').first.click()
-    page.get_by_role('button', name='提取知识', exact=True).click()
+    page.get_by_role('button', name='抽取结果', exact=True).click()
     before = len(calls)
     page.get_by_role('button', name='查看正式知识', exact=True).click()
     page.wait_for_function("() => document.querySelector('#graph-detail').dataset.recordId === 'edge-exact'")

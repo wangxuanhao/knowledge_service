@@ -12,6 +12,12 @@ from .provenance import ProvenanceService
 from ..domain.applicability import dimension_mode
 from .qa_policy import DOCUMENT, DOCUMENT_LABEL, model_evidence, original_quote_allowed
 
+_TIMING_LABELS = {
+    'retrieval': '检索', 'eligibility': '证据资格校验', 'freeze': '冻结证据',
+    'summaries': '整理证据', 'llm_first_content': '模型首段输出', 'llm': '模型生成',
+    'complete': '保存问答终态', 'total': '总耗时',
+}
+
 
 def pending_block(rows):
     """结构待定的知识 → 问答页面用的那一份单列数据（**不是证据**）。
@@ -587,7 +593,8 @@ def finish_timings(context, started):
     timings = context['timings_ms']
     timings['total'] = (perf_counter() - started) * 1000
     timings.update((key, round(value, 3)) for key, value in list(timings.items()))
-    logging.getLogger('knowledge_service.timing').info('QA timings_ms=%s', timings)
+    detail = ' '.join(f'{_TIMING_LABELS.get(key, key)}={value:.1f}' for key, value in timings.items())
+    logging.getLogger(__name__).info('问答阶段耗时（毫秒） · %s', detail)
     return timings
 
 
@@ -600,6 +607,7 @@ def stream_events(service,p,request):
     provenance=ProvenanceService(service.repository)
     run_id=answer_id=None
     logger=logging.getLogger('knowledge_service.qa')
+    called=False
 
     def finish_running(status,public_error):
         activity_id=answer_id or run_id
@@ -619,7 +627,6 @@ def stream_events(service,p,request):
                                'generation':generation_state(request,evidence,context),
                                'answer_id':answer_id,'retrieval_run_id':run_id})
         answer='';mode='evidence_only'
-        called=False
         material = model_evidence(evidence, context)
         if request.get('generate') and material:
             llm_started = perf_counter()
@@ -645,7 +652,6 @@ def stream_events(service,p,request):
             if not answer:raise RuntimeError('模型未返回任何回答文本')
             context['timings_ms']['llm'] = (perf_counter() - llm_started) * 1000
             mode='llm'
-            called=True
         else:
             for row in evidence:
                 content=f"[{row['citation']}] {row['text']}\n\n";answer+=content;yield event('delta',{'text':content})
@@ -673,9 +679,9 @@ def stream_events(service,p,request):
         finish_running('cancelled',{'type':type(exc).__name__,'message':'回答流已取消。'})
         raise
     except Exception as exc:
-        # 把完整 traceback 打到服务日志，便于定位（原来只返回类型名，TypeError 无处查）
-        logger.exception('knowledge问答流异常: %s', exc)
-        # Exception text may contain provider credentials or raw response bodies.
-        # Persist only a fixed public summary and the exception type; keep SSE compatibility.
-        finish_running('failed',{'type':type(exc).__name__,'message':'回答不可用：'+type(exc).__name__})
-        yield event('error',{'detail':str(exc) if isinstance(exc,(ValueError,RuntimeError)) else '回答不可用：'+type(exc).__name__})
+        logger.exception('知识问答流失败')
+        public_message = '回答不可用：' + type(exc).__name__
+        finish_running('failed', {'type': type(exc).__name__, 'message': public_message})
+        # Provider exceptions can contain credentials and response bodies.
+        detail = str(exc) if not called and isinstance(exc, (ValueError, RuntimeError)) else public_message
+        yield event('error', {'detail': detail})

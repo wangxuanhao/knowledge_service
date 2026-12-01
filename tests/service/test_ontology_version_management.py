@@ -21,6 +21,7 @@
 from ontology_seed import seed_project_ontology
 from ontology_seed import seed_ontology
 import json
+import logging
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
@@ -104,9 +105,10 @@ def versions(client, base):
     return client.get(base + '/ontologies').json()['versions']
 
 
-def test_publish_result_is_exact_and_rejection_is_only_audited(tmp_path, caplog, request):
+def test_publish_result_is_exact_and_rejection_is_only_audited(tmp_path, caplog, monkeypatch, request):
     client, _, p, base, first = setup(tmp_path)
     request.addfinalizer(lambda: client.__exit__(None, None, None))
+    monkeypatch.setattr(logging.getLogger('knowledge_service'), 'propagate', True)
     draft = add_class(client, base, new_draft(client, base, first['id'], '发布结果核对'),
                       'https://test/Receipt', '回执')
     draft = review(client, base, draft)

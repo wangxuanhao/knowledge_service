@@ -181,6 +181,16 @@ def adapter_models(tmp_path):
     return FunASRAdapter(tmp_path/'asr',tmp_path/'vad')
 
 
+@pytest.mark.parametrize(('raw', 'expected'), [
+    ('<|zh|><|NEUTRAL|><|BGM|><|withitn|>第一段。<|en|><|HAPPY|><|Speech|><|withitn|> Hello!', '第一段。 Hello!'),
+    ('<|nospeech|><|Event_UNK|><|BGM|><|withoutitn|>', ''),
+])
+def test_asr_worker_keeps_only_spoken_text(raw, expected):
+    from knowledge_service.integrations import video_asr_worker
+
+    assert video_asr_worker.plain_transcription(raw) == expected
+
+
 def test_adapter_uses_private_json_offline_process_and_cleans_files(adapter_models,video,monkeypatch):
     from pathlib import Path
     original=subprocess.run;requests=[]

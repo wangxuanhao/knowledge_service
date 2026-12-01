@@ -26,7 +26,7 @@ def test_workbench_has_all_control_targets_and_no_native_dialogs():
     assert 'ontology-model-panel.js' in html and 'ontology-intake.js' in html
     assert '受控重解析原文' not in workspace
     assert 'button:disabled{cursor:not-allowed}' in workspace_css
-    assert 'contain:layout paint' in workspace_css and 'requestAnimationFrame(()=>{if(ui.graph===result||ui.graph===base)chart.resize();})' in workspace
+    assert 'contain:layout paint' in workspace_css
     assert all(text in workspace for text in ('系统修订时间','当前系统版本','上一个已知变更节点','仅切换系统修订，业务时间独立','/timeline?limit=100'))
     timeline=workspace[workspace.index('function applyTimelinePoint('):workspace.index('function moveTimeline(')]
     assert "if(get('known-at').value===value){renderTimelinePoints();return;}" in timeline

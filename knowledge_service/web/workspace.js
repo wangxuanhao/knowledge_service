@@ -35,11 +35,74 @@
   const scopePanel=get('scope');
   const details=get('cb-details');
   const TIME_FIELDS=new Set(['valid_from','valid_until']);
-  const cb={conditions:[],nextId:1,facets:[],custom:false};
-  const opLabel=op=>({eq:'等于',ne:'不等于',contains:'包含',in:'属于集合',gte:'大于等于',lte:'小于等于',exists:'存在',interval:'区间'}[op]||op);
+  const cb={conditions:[],nextId:1,facets:[],facetsProject:null,custom:false};
+  const KIND_OPTIONS=window.ScopeFields.recordKinds;
+  const opLabel=window.ScopeFields.operatorLabel;
   const TIME_OPS=[{v:'eq',t:'等于'},{v:'ne',t:'不等于'},{v:'gte',t:'大于等于'},{v:'lte',t:'小于等于'},{v:'interval',t:'区间'}];
   const TEXT_OPS=[{v:'eq',t:'等于'},{v:'ne',t:'不等于'},{v:'contains',t:'包含'},{v:'in',t:'属于集合'},{v:'gte',t:'大于等于'},{v:'lte',t:'小于等于'},{v:'exists',t:'字段存在'}];
+  const KIND_OPS=TEXT_OPS.slice(0,2);
+  const operators=field=>TIME_FIELDS.has(field)?TIME_OPS:field==='kind'?KIND_OPS:TEXT_OPS;
   const fieldLabel=field=>window.ScopeFields.label(field);
+  const choiceSources={
+    records:window.WorkspaceContext.createLookup(),
+    documents:window.WorkspaceContext.createLookup(),
+  };
+  function choiceSource(field){
+    if(field==='source_id'||(field==='id'&&window.WorkspaceContext.page==='sources'))return 'documents';
+    return ['id','type'].includes(field)?'records':null;
+  }
+  const hasValue=value=>value!==undefined;
+  const valueText=value=>Array.isArray(value)?value.map(valueText).join('，'):value===null?'null':String(value??'');
+  const projectFacet=field=>cb.facetsProject===current?cb.facets.find(facet=>facet.field===field):undefined;
+  function choiceQuery(source){
+    const {filters,...range}=scope();
+    const documents=source==='documents';
+    const body=documents?{...range,kinds:['document']}:{
+      ...range,kinds:(range.kinds||['entity','relation','attribute','chunk']).filter(kind=>kind!=='document'),
+      limit:30,include_total:false,
+    };
+    const path=documents?'/sources?summary_only=true&limit=30':'/records/page';
+    return {body,path,key:JSON.stringify([current,body])};
+  }
+  function conditionChoices(field){
+    const source=choiceSource(field);
+    if(!source)return projectFacet(field)?.values||[];
+    const rows=choiceSources[source].peek(choiceQuery(source).key)||[];
+    if(field==='type'){
+      const onto=ui.ontology?.summary||{};
+      return [...new Set([...rows.map(row=>row.type),
+        ...['classes','relations','attributes'].flatMap(kind=>(onto[kind]||[]).map(term=>term.id))].filter(Boolean))]
+        .map(value=>({value,label:labelOf(value)||value}));
+    }
+    return rows.map(row=>{
+      const title=String(row.metadata?.title||row.text||'').trim().slice(0,45);
+      return {value:row.id,label:title&&title!==row.id?title+' · '+row.id:row.id};
+    });
+  }
+  function renderExistingValues(select,field){
+    const choices=conditionChoices(field);
+    select.innerHTML='<option value="">'+(choices.length?'选择已有值':'暂无候选，可直接输入')+'</option>'+
+      choices.map((item,index)=>`<option value="${index}">${esc(item.label??(typeof item.value==='string'?item.value:JSON.stringify(item.value)))}</option>`).join('');
+    select.disabled=!choices.length;
+  }
+  function loadValueChoices(){
+    if(!current||!details.open)return;
+    const project=current;
+    for(const source of new Set(cb.conditions.map(c=>choiceSource(c.field)).filter(Boolean))){
+      const {key,body,path}=choiceQuery(source),lookup=choiceSources[source],url=endpoint(path);
+      if(lookup.peek(key)!==undefined)continue;
+      void lookup.read(key,async()=>{
+        const result=await api(url,body,'POST');
+        return result.documents||result.records||[];
+      }).then(rows=>{
+        if(current!==project||!details.open||choiceQuery(source).key!==key||lookup.peek(key)!==rows)return;
+        for(const select of get('cb-rows').querySelectorAll('.cb-existing-value')){
+          const condition=cb.conditions.find(c=>c.id===Number(select.closest('.cb-row').dataset.id));
+          if(condition&&choiceSource(condition.field)===source)renderExistingValues(select,condition.field);
+        }
+      }).catch(()=>{});
+    }
+  }
   function usesPostgresFields(){
     const page=window.WorkspaceContext?.page;
     return window.ScopeFields.usesPostgresFilters({page,purpose:get('scope-purpose')?.value,
@@ -66,28 +129,51 @@
       catch(error){warning.textContent=error.message;warning.hidden=false;}
     }
   }
-  function addCondition(field='valid_from',op='eq',value='',from='',to=''){
+  function addCondition(field='valid_from',op='eq',value=undefined,from='',to=''){
     cb.conditions.push({id:cb.nextId++,field,op,value,from,to});
     renderCB();syncFilters();
   }
   function removeCondition(id){cb.conditions=cb.conditions.filter(c=>c.id!==id);renderCB();syncFilters();}
+  function timeInput(c,key,label){
+    const local=window.TemporalScope.formatLocalInput(c[key]);
+    const className=key==='value'?'cb-value':key==='from'?'cb-date-from':'cb-date-to';
+    return `<input type="datetime-local" step="0.001" class="${className} cb-time-control" data-time-key="${key}" aria-label="${esc(label)}" value="${esc(local)}">`;
+  }
+  function conditionValueEditor(c){
+    if(c.op==='exists')return '';
+    const label=fieldLabel(c.field)+'的值';
+    if(TIME_FIELDS.has(c.field)){
+      if(c.op==='interval')return `<div class="cb-value-editor"><label>从${timeInput(c,'from',fieldLabel(c.field)+'起点')}</label><label>到${timeInput(c,'to',fieldLabel(c.field)+'终点')}</label></div>`;
+      return `<div class="cb-value-editor">${timeInput(c,'value',label)}<button type="button" class="cb-value-now secondary">现在</button></div>`;
+    }
+    if(c.field==='kind'){
+      return `<div class="cb-value-editor"><select class="cb-kind-value" aria-label="${esc(label)}"><option value="">选择记录种类</option>${KIND_OPTIONS.map(([value,text])=>
+        `<option value="${value}"${value===c.value?' selected':''}>${text}</option>`).join('')}</select></div>`;
+    }
+    const placeholder=c.op==='in'?'多个值用逗号分隔':`输入${fieldLabel(c.field)}`;
+    const choices=choiceSource(c.field)||conditionChoices(c.field).length;
+    return `<div class="cb-value-editor"><input type="text" class="cb-value" aria-label="${esc(label)}" value="${esc(valueText(c.value))}" placeholder="${esc(placeholder)}">${choices?
+      `<select class="cb-existing-value" aria-label="${esc('选择已有'+fieldLabel(c.field))}"></select>`:''}</div>`;
+  }
   function renderCB(){
     const rows=get('cb-rows');
     for(const id of ['cb-add','metadata-field-choice','metadata-value-choice'])get(id).disabled=cb.custom;
     if(cb.custom){rows.innerHTML='<p class="cb-empty">正在使用高级 JSON 条件；清空 JSON 后可恢复逐项编辑。</p>';}
     else if(!cb.conditions.length){rows.innerHTML='<p class="cb-empty">未添加其他条件</p>';}
     else{rows.innerHTML='';for(const c of cb.conditions){
-      const isTime=TIME_FIELDS.has(c.field),ops=isTime?TIME_OPS:TEXT_OPS,showInterval=c.op==='interval';
       const row=make('div','','cb-row');row.dataset.id=c.id;
-      row.innerHTML=`<select class="cb-field">${fieldOptions(c.field).map(o=>`<option value="${esc(o.v)}"${o.v===c.field?' selected':''}>${esc(o.l)}</option>`).join('')}</select><select class="cb-op">${ops.map(o=>`<option value="${o.v}"${o.v===c.op?' selected':''}>${o.t}</option>`).join('')}</select>${showInterval?`<span class="cb-date-label">从</span><input type="date" class="cb-date-from" value="${esc(c.from||'')}"><span class="cb-date-label">到</span><input type="date" class="cb-date-to" value="${esc(c.to||'')}">`:`<input type="text" class="cb-value" value="${esc(c.value||'')}" placeholder="${c.op==='exists'?'（无需填写）':'值'}"${c.op==='exists'?' disabled':''}>`}<button class="cb-remove secondary" title="删除">×</button>`;
+      row.innerHTML=`<select class="cb-field" aria-label="筛选字段">${fieldOptions(c.field).map(o=>`<option value="${esc(o.v)}"${o.v===c.field?' selected':''}>${esc(o.l)}</option>`).join('')}</select><select class="cb-op" aria-label="匹配方式">${operators(c.field).map(o=>`<option value="${o.v}"${o.v===c.op?' selected':''}>${o.t}</option>`).join('')}</select><button type="button" class="cb-remove secondary" aria-label="删除条件">×</button>${conditionValueEditor(c)}`;
+      const select=row.querySelector('.cb-existing-value');
+      if(select)renderExistingValues(select,c.field);
       rows.appendChild(row);
     }}
-    renderChips();updateChip();refreshFilterPurpose();
+    renderChips();updateChip();refreshFilterPurpose();loadValueChoices();
   }
   function renderChips(){
     get('cb-active-chips').innerHTML=cb.conditions.map(c=>{
       const time=window.DisplayTime.format;
-      const value=TIME_FIELDS.has(c.field)?time(c.value,c.value||''):c.value||'';
+      const value=TIME_FIELDS.has(c.field)?time(c.value,c.value||''):
+        c.field==='kind'?(KIND_OPTIONS.find(([kind])=>kind===c.value)?.[1]||''):valueText(c.value);
       const label=c.op==='interval'?`${fieldLabel(c.field)} ${time(c.from,'?')} → ${time(c.to,'?')}`:`${fieldLabel(c.field)} ${opLabel(c.op)} ${value}`;
       return `<span class="cb-chip"><span>${esc(label)}</span><button data-id="${c.id}" title="删除">×</button></span>`;
     }).join('');
@@ -96,7 +182,8 @@
     const parts=[];
     const applicability=window.ApplicabilityUI?.readQueryScope?.().applicability;
     for(const [dimension,label] of [['platforms','平台'],['businesses','业务'],['audiences','适用对象']]){
-      const values=applicability?.[dimension]?.values;if(values?.length)parts.push(label+'：'+values.join('、'));
+      const labels=window.ApplicabilityUI?.selectionLabels?.(applicability?.[dimension])||[];
+      if(labels.length)parts.push(label+'：'+labels.join('、'));
     }
     for(const id of ['type-scope','predicate-scope']){const select=get(id);if(select.value)parts.push(select.selectedOptions[0]?.textContent||select.value);}
     try{
@@ -114,22 +201,88 @@
     const conds=[];
     for(const c of cb.conditions){
       if(c.op==='interval'){if(c.from)conds.push({field:c.field,op:'gte',value:c.from});if(c.to)conds.push({field:c.field,op:'lte',value:c.to});}
-      else{const val=c.op==='exists'?true:c.value;if(c.field&&(c.op==='exists'||val))conds.push({field:c.field,op:c.op,value:val});}
+      else{
+        const value=c.op==='exists'?true:c.value;
+        if(c.field&&hasValue(value)&&(!Array.isArray(value)||value.length))conds.push({field:c.field,op:c.op,value});
+      }
     }
     const json=conds.length?JSON.stringify({and:conds},null,2):'';
     get('filters').value=json;
     const raw=get('cb-raw-json');if(raw&&document.activeElement!==raw)raw.value=json;
     updateChip();
   }
-  get('cb-rows').addEventListener('change',e=>{const row=e.target.closest('.cb-row');if(!row)return;const id=Number(row.dataset.id),c=cb.conditions.find(x=>x.id===id);if(!c)return;
-    if(e.target.classList.contains('cb-field')){c.field=e.target.value;const isTime=TIME_FIELDS.has(c.field);if(isTime&&!['eq','ne','gte','lte','interval'].includes(c.op))c.op='eq';else if(!isTime&&c.op==='interval')c.op='eq';renderCB();}
-    else if(e.target.classList.contains('cb-op')){c.op=e.target.value;renderCB();}
-    else if(e.target.classList.contains('cb-date-from')){c.from=e.target.value;syncFilters();renderChips();}
-    else if(e.target.classList.contains('cb-date-to')){c.to=e.target.value;syncFilters();renderChips();}
-    syncFilters();});
-  get('cb-rows').addEventListener('input',e=>{const row=e.target.closest('.cb-row');if(!row)return;const id=Number(row.dataset.id),c=cb.conditions.find(x=>x.id===id);if(!c)return;
-    if(e.target.classList.contains('cb-value')){c.value=e.target.value;syncFilters();renderChips();}});
-  get('cb-rows').addEventListener('click',e=>{const btn=e.target.closest('.cb-remove');if(btn)removeCondition(Number(btn.dataset.id));});
+  function rowCondition(control){
+    return cb.conditions.find(c=>c.id===Number(control.closest('.cb-row')?.dataset.id));
+  }
+  function chooseConditionValue(c,item){
+    if(c.op==='in')c.value=[...new Set([...(Array.isArray(c.value)?c.value:[]),item.value])];
+    else{
+      c.value=item.value;
+      if(c.op==='eq'&&item.op==='contains')c.op='contains';
+    }
+    renderCB();syncFilters();
+  }
+  function manualConditionValue(c,text){
+    const types=projectFacet(c.field)?.types||[];
+    const scalar=value=>{
+      if(!value||types.length!==1)return value;
+      if(types[0]==='number'&&value.trim()&&Number.isFinite(Number(value)))return Number(value);
+      if(types[0]==='boolean'&&['true','false'].includes(value))return value==='true';
+      return value;
+    };
+    if(c.op==='in')return [...new Set(text.split(/[,，]/).map(value=>value.trim()).filter(Boolean).map(scalar))];
+    return text===''?undefined:scalar(text);
+  }
+  function readTimeCondition(c,input){
+    try{
+      c[input.dataset.timeKey]=input.value?window.TemporalScope.parseLocalInput(input.value,fieldLabel(c.field)):undefined;
+      input.setCustomValidity('');
+    }catch(error){
+      input.setCustomValidity(error.message);
+    }
+  }
+  get('cb-rows').addEventListener('change',e=>{
+    const control=e.target,c=rowCondition(control);if(!c)return;
+    if(control.classList.contains('cb-field')){
+      if(c.field!==control.value){
+        c.field=control.value;c.value=undefined;c.from='';c.to='';
+        if(!operators(c.field).some(option=>option.v===c.op))c.op='eq';
+        renderCB();
+      }
+    }else if(control.classList.contains('cb-op')){
+      const wasList=c.op==='in';
+      c.op=control.value;
+      if(c.op==='in'&&hasValue(c.value)&&!Array.isArray(c.value))c.value=[c.value];
+      if(wasList&&c.op!=='in')c.value=c.value?.length?valueText(c.value):undefined;
+      renderCB();
+    }else if(control.classList.contains('cb-existing-value')){
+      const item=control.value===''?null:conditionChoices(c.field)[Number(control.value)];
+      if(item)chooseConditionValue(c,item);
+      return;
+    }else if(control.classList.contains('cb-kind-value')){
+      c.value=control.value||undefined;renderChips();
+    }else if(control.dataset.timeKey){
+      readTimeCondition(c,control);renderChips();
+    }
+    syncFilters();
+  });
+  get('cb-rows').addEventListener('input',e=>{
+    const control=e.target,c=rowCondition(control);if(!c)return;
+    if(control.dataset.timeKey)readTimeCondition(c,control);
+    else if(control.classList.contains('cb-value'))c.value=manualConditionValue(c,control.value);
+    else return;
+    syncFilters();renderChips();
+  });
+  get('cb-rows').addEventListener('click',e=>{
+    if(!e.target.closest('.cb-remove,.cb-value-now'))return;
+    const c=rowCondition(e.target);if(!c)return;
+    if(e.target.closest('.cb-remove')){removeCondition(c.id);return;}
+    const input=e.target.closest('.cb-row').querySelector('[data-time-key="value"]');
+    c.value=new Date().toISOString();
+    input.value=window.TemporalScope.formatLocalInput(c.value);
+    input.setCustomValidity('');
+    syncFilters();renderChips();
+  });
   get('cb-active-chips').addEventListener('click',e=>{const btn=e.target.closest('button');if(btn)removeCondition(Number(btn.dataset.id));});
   get('cb-add').onclick=()=>addCondition();
 
@@ -139,8 +292,13 @@
     get('metadata-value-choice').innerHTML='<option value="">选择已有值，或在下方手填</option>'+(field?.values||[]).map((v,i)=>`<option value="${i}">${esc(JSON.stringify(v.value))}</option>`).join('');
     if(field){get('metadata-facet-summary').textContent=`${field.records} 条记录有此字段 · ${field.types.join(' / ')}${field.truncated?' · 值较多，仅列出部分':''}`;}
   }
-  get('metadata-field-choice').onchange=()=>{selectFacet();const val=get('metadata-field-choice').value;if(val)addCondition(val,'eq','');};
-  get('metadata-value-choice').onchange=()=>{const field=cb.facets.find(f=>f.field===get('metadata-field-choice').value),i=get('metadata-value-choice').value;if(field&&i!==''){const item=field.values[Number(i)];const last=cb.conditions[cb.conditions.length-1];if(last){last.value=typeof item.value==='string'?item.value:JSON.stringify(item.value);last.op=item.op||'eq';renderCB();syncFilters();}}};
+  get('metadata-field-choice').onchange=()=>{selectFacet();const val=get('metadata-field-choice').value;if(val)addCondition(val);};
+  get('metadata-value-choice').onchange=()=>{
+    const field=cb.facets.find(f=>f.field===get('metadata-field-choice').value),index=get('metadata-value-choice').value;
+    const item=field&&index!==''?field.values[Number(index)]:null;
+    const condition=field&&cb.conditions.findLast(c=>c.field===field.field);
+    if(item&&condition)chooseConditionValue(condition,item);
+  };
   function renderFacetChoices(records){
     const previous=get('metadata-field-choice').value,fields=visibleFacets();
     get('metadata-field-choice').innerHTML='<option value="">选择其他 Metadata 字段</option>'+fields.map(f=>`<option value="${esc(f.field)}">${esc(fieldLabel(f.field))} · ${f.records} 条</option>`).join('');
@@ -163,6 +321,7 @@
     if(p!==current||page!==window.WorkspaceContext?.page||!details.open||!usesPostgresFields()||key!==JSON.stringify([current,currentRange])||metadataLookup.peek(key)!==result)return;
     displayedMetadataKey=key;
     cb.facets=result.fields;
+    cb.facetsProject=p;
     renderFacetChoices(result.records);
     renderCB();
   }
@@ -188,17 +347,7 @@
     void options().catch(error=>status(error.message,true));
   };
   get('graph-labels').onchange=()=>{const show=get('graph-labels').checked;if(window.GraphWorkbench?.setLabels)GraphWorkbench.setLabels(show);else wb.chart?.setOption({series:[{label:{show},emphasis:{label:{show}},select:{label:{show}}}]});};
-  get('graph-edge-labels').onchange=()=>{
-    if(!ui.graph||!wb.chart)return;
-    const show=get('graph-edge-labels').checked;
-    wb.chart.setOption({series:[{edgeLabel:{show:show&&ui.graph.nodes.length<=20},emphasis:{edgeLabel:{show}},select:{edgeLabel:{show}}}]});
-    if(!show){
-      // ECharts keeps cached emphasis/select text states when all labels turn
-      // off. Drop that text so hovering cannot revive it; enabling recreates it.
-      const edges=wb.chart.getModel().getSeriesByIndex(0).getEdgeData();
-      for(let i=0;i<edges.count();i++)edges.getItemGraphicEl(i)?.removeTextContent();
-    }
-  };
+  get('graph-edge-labels').onchange=()=>window.GraphWorkbench?.setEdgeLabels(get('graph-edge-labels').checked);
 
   // ── Compact system-time change points ──
   const uiTimeline={events:[],project:null,loading:false,truncated:false};
@@ -296,7 +445,7 @@
         buttons:{in:get('mindmap-zoom-in'),out:get('mindmap-zoom-out'),reset:get('mindmap-reset-view')},
         onInspect:row=>{
           const projectId=current,accepts=()=>current===projectId;
-          window.EntityAttributePanel?.open({entity:row,projectId,accepts,
+          window.EntityAttributePanel?.open({entity:row,projectId,accepts,dock:get('tab-mindmap'),
             scope:{...window.WorkspaceContext?.read(projectId,'search')||scope(),...ontologyScope()},
             onLocateLedger:id=>{if(accepts())return window.focusLedgerRecord?.({id,kind:'entity'});}});
         },
@@ -631,6 +780,32 @@
       for(const row of rows){if(row.kind!==kind||!row.type||known.has(row.type))continue;const option=document.createElement('option');option.value=row.type;option.textContent=row.type_label||labelOf(row.type);select.appendChild(option);known.add(row.type);}
     }
   }
+  function localGraphLinks(edges, displayType){
+    const pairs=new Map();
+    const links=edges.map(edge=>{
+      const {subject_id:source,object_id:target}=edge;
+      const name=edge.type_label||displayType(edge.type);
+      const lineStyle=GraphTypeFilter.isAttributeEdge(edge)?{type:'dashed',opacity:.55,width:1}:undefined;
+      const link={id:edge.id,source,target,name,value:name,rawType:term(edge.type),lineStyle};
+      if(source!==target){
+        const key=JSON.stringify(source<target?[source,target]:[target,source]);
+        if(!pairs.has(key))pairs.set(key,[]);
+        pairs.get(key).push(link);
+      }
+      return link;
+    });
+    for(const pair of pairs.values()){
+      if(pair.length<2)continue;
+      const middle=(pair.length-1)/2;
+      const spacing=Math.min(.2,.7/middle);
+      pair.forEach((link,index)=>{
+        // ECharts measures the curve relative to the arrow direction.
+        const direction=link.source<link.target?1:-1;
+        link.lineStyle={...link.lineStyle,curveness:(index-middle)*spacing*direction};
+      });
+    }
+    return links;
+  }
   function renderGraph(result, selectedType='', base=result, options={}){
     localHoverPreview?.clear();
     window.syncGraphCreateAccess?.();
@@ -695,7 +870,7 @@
     // ECharts 5's series-wide label manager detaches graph edge text and applies
     // its inverse graph scale a second time. GraphWorkbench culls node names; let
     // native graph edge labels retain their own screen-space transform.
-chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor:'#ffffff',borderColor:'#e1e2e8',textStyle:{color:'#27272a'},padding:16,extraCssText:'border-radius:10px;box-shadow:0 8px 24px #10182824;max-width:310px'},legend:[{show:false,type:'scroll',data:types,formatter:categoryLabel,bottom:0,textStyle:{fontSize:12,color:'#627b82'}}],series:[{type:'graph',layout:'none',draggable:true,roam:'scale',scaleLimit:{min:.05,max:4},...GraphWorkbench.bounds(positioned,chart.getWidth(),chart.getHeight()),center:null,zoom:1,...viewport,selectedMode:'single',select:{itemStyle:{borderColor:appearance.selected,borderWidth:3},lineStyle:{color:appearance.selected,width:2,opacity:1},label:{show:showLabels,fontWeight:600},edgeLabel:{show:showEdgeLabels}},labelLayout:null,label:{show:showLabels,position:'right',fontSize:window.GraphAppearance?.labelSize?.(result.nodes.length)||12,color:appearance.text,distance:6,width:128,overflow:'truncate',backgroundColor:null,padding:0,borderRadius:0},edgeSymbol:['none','arrow'],edgeLabel:{show:showEdgeLabels&&result.nodes.length<=20,formatter:'{c}',fontSize:12,color:'#506570',opacity:1},emphasis:{focus:'adjacency',lineStyle:{color:appearance.selected,width:1.5,opacity:.7},label:{show:showLabels,color:'#3f3f46'},edgeLabel:{show:showEdgeLabels}},force:{repulsion:320,edgeLength:100,gravity:.1,initLayout:'circular',layoutAnimation:false},categories:types.map(name=>({name,itemStyle:{color:name==='attribute:'?attrColor:nodeColor({type:name.slice(7)})}})),data:positioned.map(n=>{const attribute=GraphTypeFilter.isAttributeNode(n),label=attribute?'属性值':(n.type_label||displayType(n.type));const index=catIndex(categoryKey(n)),size=nodeSizes?.get(n.id)||nodeSize;return {id:n.id,name:n.text,x:n.x,y:n.y,category:index,categoryName:label,symbol:attribute?'roundRect':'circle',symbolSize:attribute?[72,22]:(matched.has(n.id)?Math.max(18,size+6):size),label:{show:labelIds.has(n.id)?undefined:false},itemStyle:{color:attribute?attrColor:nodeColor(n),borderColor:appearance.outline,borderWidth:result.nodes.length>100?0:(appearance.nodeOutlineWidth??1.2),...(attribute&&n.status==='contradicting'?{borderColor:'#b42318',borderWidth:2,borderType:'dashed'}:{}),...(matched.has(n.id)?{borderColor:appearance.selected,borderWidth:3}:{})}}}),links:result.edges.map(e=>{const attribute=GraphTypeFilter.isAttributeEdge(e);return {id:e.id,source:e.subject_id,target:e.object_id,name:e.type_label||displayType(e.type),value:e.type_label||displayType(e.type),rawType:term(e.type),lineStyle:attribute?{type:'dashed',opacity:.55,width:1}:undefined};}),lineStyle:{color:appearance.edge,opacity:appearance.edgeOpacity??.35,width:appearance.edgeWidth??1,curveness:appearance.edgeCurveness??.1}}]},{replaceMerge:['series']});
+chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor:'#ffffff',borderColor:'#e1e2e8',textStyle:{color:'#27272a'},padding:16,extraCssText:'border-radius:10px;box-shadow:0 8px 24px #10182824;max-width:310px'},legend:[{show:false,type:'scroll',data:types,formatter:categoryLabel,bottom:0,textStyle:{fontSize:12,color:'#627b82'}}],series:[{type:'graph',layout:'none',draggable:true,roam:'scale',scaleLimit:{min:.05,max:4},...GraphWorkbench.bounds(positioned,chart.getWidth(),chart.getHeight()),center:null,zoom:1,...viewport,selectedMode:'single',select:{itemStyle:{borderColor:appearance.selected,borderWidth:3},lineStyle:{color:appearance.selected,width:appearance.selectedEdgeWidth??2,opacity:1},label:{show:showLabels,fontWeight:600},edgeLabel:{show:showEdgeLabels}},labelLayout:null,label:{show:showLabels,position:'right',fontSize:window.GraphAppearance?.labelSize?.(result.nodes.length)||12,color:appearance.text,distance:6,width:128,overflow:'truncate',backgroundColor:null,padding:0,borderRadius:0},edgeSymbol:['none','arrow'],edgeSymbolSize:[0,appearance.edgeArrowSize??[5,8]],edgeLabel:{show:showEdgeLabels&&result.nodes.length<=20,formatter:'{c}',fontSize:12,color:'#506570',opacity:1},emphasis:{focus:'adjacency',lineStyle:{color:appearance.selected,width:1.5,opacity:.7},label:{show:showLabels,color:'#3f3f46'},edgeLabel:{show:showEdgeLabels}},force:{repulsion:320,edgeLength:100,gravity:.1,initLayout:'circular',layoutAnimation:false},categories:types.map(name=>({name,itemStyle:{color:name==='attribute:'?attrColor:nodeColor({type:name.slice(7)})}})),data:positioned.map(n=>{const attribute=GraphTypeFilter.isAttributeNode(n),label=attribute?'属性值':(n.type_label||displayType(n.type));const index=catIndex(categoryKey(n)),size=nodeSizes?.get(n.id)||nodeSize;return {id:n.id,name:n.text,x:n.x,y:n.y,category:index,categoryName:label,symbol:attribute?'roundRect':'circle',symbolSize:attribute?[72,22]:(matched.has(n.id)?Math.max(18,size+6):size),label:{show:labelIds.has(n.id)?undefined:false},itemStyle:{color:attribute?attrColor:nodeColor(n),borderColor:appearance.outline,borderWidth:result.nodes.length>100?0:(appearance.nodeOutlineWidth??1.2),...(attribute&&n.status==='contradicting'?{borderColor:'#b42318',borderWidth:2,borderType:'dashed'}:{}),...(matched.has(n.id)?{borderColor:appearance.selected,borderWidth:3}:{})}}}),links:localGraphLinks(result.edges,displayType),lineStyle:{color:appearance.edge,opacity:appearance.edgeOpacity??.55,width:appearance.edgeWidth??1.2,curveness:appearance.edgeCurveness??.1}}]},{replaceMerge:['series']});
     const visibleEntities=GraphTypeFilter.entityNodes(result),visibleRelations=GraphTypeFilter.relationEdges(result),attributeCount=result.nodes.length-visibleEntities.length;
     GraphWorkbench.mount(chart,result,current,inspect,effectiveGraphScope(),options);
     bindLocalExploration(result,selectedType);
@@ -867,7 +1042,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     if(!('ontology_ids' in authorityScope))authorityScope.ontology_ids=null;
     renderHits(result,authorityScope,body.query);
     const modeLabel={hybrid:'混合',semantic:'语义',keyword:'关键词'}[result.active_mode]||result.active_mode;
-    const explicitScope=body.applicability&&Object.values(body.applicability).some(value=>Array.isArray(value)?value.length:value?.mode==='specific');
+    const explicitScope=body.applicability&&Object.values(body.applicability).some(value=>
+      Array.isArray(value)?value.length:value?.mode==='specific'||window.ApplicabilityUI?.includesUnfilled?.(value));
     const resolvedScope=explicitScope?window.ApplicabilityUI?.describe?.(result.query_scope||result.scope||result):
       body.filters||body.valid_at||body.known_at?'按已设置的 Metadata 条件检索':'全项目 · 未设置 Metadata 限制';
     get('search-summary').textContent=`${modeLabel} · ${result.candidate_count} 候选 · ${result.hits.length} 命中 · ${(performance.now()-started).toFixed(0)} ms${expansionSummary(result)}${resolvedScope?' · '+resolvedScope:''}`;
@@ -1190,7 +1366,34 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     status('已展开 '+hops+' 跳邻域');
   });
   window.expandGraphBranch=(id,hops=1)=>window.drawGraph(id,hops,{expand:true});
-  window.ScopeEditor={restore(value){cb.conditions=[];cb.custom=Boolean(value.filters);renderCB();updateChip();}};
+  function editableConditions(filters){
+    if(!filters)return [];
+    const leaves=Array.isArray(filters.and)&&Object.keys(filters).length===1?filters.and:[filters];
+    const supported=leaves.every(condition=>{
+      if(!condition||typeof condition.field!=='string'||
+         !operators(condition.field).some(option=>option.v===condition.op))return false;
+      const {field,op,value}=condition;
+      if(op==='exists')return value===true;
+      if(TIME_FIELDS.has(field))return typeof value==='string'&&!!window.TemporalScope.formatLocalInput(value);
+      if(field==='kind')return KIND_OPTIONS.some(([kind])=>kind===value);
+      if(op==='in')return Array.isArray(value)&&value.length&&
+        value.every(item=>item===null||['string','number','boolean'].includes(typeof item));
+      return value===null||['string','number','boolean'].includes(typeof value);
+    });
+    return supported?leaves.map(condition=>({...condition,id:cb.nextId++,from:'',to:''})):null;
+  }
+  window.ScopeEditor={
+    restore(value){
+      const conditions=editableConditions(value.filters);
+      cb.conditions=conditions||[];cb.custom=conditions===null;
+      renderCB();
+    },
+    validate(){
+      for(const input of get('cb-rows').querySelectorAll('.cb-time-control')){
+        if(!input.reportValidity())throw Error('请检查时间条件中的日期和时间');
+      }
+    },
+  };
   let searchScopeDirty=false;
   async function refreshOwnedScope(){
     const page=window.WorkspaceContext?.page;
@@ -1349,7 +1552,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     try{
       // 顺序有意义：先刷新本体术语缓存（labelOf/term 都依赖它），再取实体选项，
       // 最后才重画图——否则图上的类型名还是旧版本。
-      const latest=await loadOntologyTerms({fresh:true});if(project!==current||generation!==ontologyLoadGeneration)return;ui.ontology=latest;
+      const latest=await loadOntologyTerms({fresh:true,publishedRequest:event.detail?.publishedRequest});
+      if(project!==current||generation!==ontologyLoadGeneration)return;ui.ontology=latest;
       await Promise.all([options(),discoverMetadata()]);
       if(project!==current||generation!==ontologyLoadGeneration)return;
       resetTimeline();

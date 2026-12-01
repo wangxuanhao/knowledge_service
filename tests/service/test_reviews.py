@@ -2,6 +2,7 @@ from ontology_seed import seed_ontology
 import pytest
 from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
+from knowledge_service.domain.search_projection import PROJECTION_SCHEMA_VERSIONS
 from knowledge_service.integrations.embeddings import HashingEncoder
 from knowledge_service.services.governance import writable
 from knowledge_service.services.ontology import Ontology
@@ -79,7 +80,8 @@ def install_failing_projection(service, monkeypatch):
 
     monkeypatch.setattr(service.encoder, 'encode', fail)
     adapter = MilvusProjectionAdapter(Store(), encoder=service.encoder)
-    sync = ProjectionSync(service.repository.projections, {'milvus': adapter}, schema_version=3)
+    sync = ProjectionSync(service.repository.projections, {'milvus': adapter},
+                          schema_version=PROJECTION_SCHEMA_VERSIONS['milvus'])
 
     def drain(project):
         result = sync.drain_once(project, 'milvus')
@@ -91,7 +93,7 @@ def install_failing_projection(service, monkeypatch):
 
 
 def assert_failed_projection_prefix(repo, project, index, attempts, writes, drains):
-    """Earlier document tombstones may deliver; no upsert or ACK may succeed."""
+    """Earlier document and endpoint refresh tombstones may deliver before encoding fails."""
     queued=projection_events(repo,project,index['watermark'])
     assert all(event['payload']['_milvus_projection']['index_version']==index['index_version']
                and event['payload']['_milvus_projection']['embedding_model']==index['embedding_model']
@@ -103,8 +105,12 @@ def assert_failed_projection_prefix(repo, project, index, attempts, writes, drai
     assert body['version_id'] in {row['version_id'] for row in repo.history(project,body['record_id'])}
     assert attempts==[[body['text']]]
     prefix=[event for event in queued if event['seq']<first['seq'] and event['operation']=='tombstone']
-    document_ids={row['id'] for row in repo.current_records(project) if row['kind']=='document'}
-    assert all(event['payload']['_milvus_projection']['record_id'] in document_ids for event in prefix)
+    current={row['id']:row for row in repo.current_records(project)}
+    for event in prefix:
+        payload=event['payload']
+        record=current[payload['_milvus_projection']['record_id']]
+        assert record['kind']=='document' or (record['kind']=='entity' and
+            payload.get('source_context_refresh') is True and record['version_id']==event['version_id'])
     expected=[('delete', [event['payload']['_milvus_projection']['record_id']], project,
                index['index_version'], index['catalog']) for event in prefix]
     assert writes==expected
@@ -117,7 +123,7 @@ def assert_failed_projection_prefix(repo, project, index, attempts, writes, drai
         'WHERE project_id=? AND index_version=? AND version_id=?',
         (project,index['index_version'],body['version_id'])).fetchone()['n']==0
     with pytest.raises(RuntimeError,match='requires_rebuild'):
-        repo.projections.search_index(project,3)
+        repo.projections.search_index(project,PROJECTION_SCHEMA_VERSIONS['milvus'])
     return queued,first
 
 
@@ -202,9 +208,11 @@ def test_embedding_failure_leaves_no_partial_approval(review,monkeypatch):
     assert assertion['status']=='accepted' and assertion['canonical_record_id']==relation['id']
     assert repo.list_assertion_events(p,c['id'])[-1]['to_status']=='accepted'
     queued,first=assert_failed_projection_prefix(repo,p,index,attempts,writes,drains)
-    assert first['version_id']==relation['version_id']
+    endpoints={row['version_id'] for row in before if row['id'] in {relation['subject_id'],relation['object_id']}}
+    assert first['version_id'] in endpoints
     relation_event=next(event for event in queued if event['operation']=='upsert'
                         and event['version_id']==relation['version_id'])
+    assert relation_event['seq']>first['seq']
     envelope=relation_event['payload']['_milvus_projection']
     assert envelope['index_version']==index['index_version']
     assert envelope['embedding_model']==service.encoder.identity

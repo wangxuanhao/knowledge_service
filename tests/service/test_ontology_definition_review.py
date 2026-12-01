@@ -71,6 +71,25 @@ def test_definition_decision_atomically_approves_more_than_100_operations(workbe
     assert result['draft']['validation_fingerprint'] == submitted['validation_fingerprint']
 
 
+def test_definition_review_validates_once(workbench, monkeypatch):
+    submitted = definition_draft(workbench)
+    client, _, _ = workbench
+    engine = client.app.state.ontology_drafts.quality_engine
+    check = engine.check
+    calls = []
+
+    def observe(payload):
+        calls.append(payload)
+        return check(payload)
+
+    monkeypatch.setattr(engine, 'check', observe)
+
+    response = decide_definition(workbench, submitted)
+
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+
+
 def test_definition_selection_uses_exact_target_and_ignores_references(workbench):
     other = 'urn:other:Child'
     submitted = definition_draft(workbench, annotation(value='first'),

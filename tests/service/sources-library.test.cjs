@@ -88,6 +88,38 @@ test('the library shows the configured platform on the document row and in its d
   assert.match(env.get('source-meta').querySelector('.source-platform').textContent,/适用平台\s*美团、京东/);
 });
 
+test('the library gives upload types distinct icons and labels ZIP separately from its contents',async()=>{
+  const samples=[
+    ['rules.ZIP','markdown','zip'],['rules.md','markdown','markdown'],
+    ['rules.pdf','pdf','pdf'],['rules.docx','docx','word'],
+    ['rules.txt','text','text'],['rules.htm','html','html'],
+    ['picture.webp',undefined,'image'],['recording.mp4','mp4','video'],
+    ['picture.jpg','jpeg','image'],['recording.webm','webm','video'],
+    ['rules.zip','zip-md','zip'],[undefined,undefined,'doc'],
+  ];
+  const documents=samples.map(([source_file,source_format],index)=>{
+    const doc=documentRow('type-'+index);
+    Object.assign(doc.metadata,{source_file,source_format});
+    return doc;
+  });
+  const env=setup({documents});
+  await settle();
+  const rows=env.rows(),paths=new Map();
+  rows.forEach((row,index)=>{
+    const [, ,type]=samples[index];
+    const icon=row.querySelector('.source-item__icon');
+    assert.ok(icon.classList.contains('source-item__icon--'+type),samples[index].join(' '));
+    assert.equal(icon.getAttribute('aria-hidden'),'true');
+    const path=icon.querySelector('path').getAttribute('d');
+    if(paths.has(type))assert.equal(path,paths.get(type));
+    paths.set(type,path);
+  });
+  assert.equal(new Set(paths.values()).size,paths.size);
+  assert.match(rows[0].textContent,/ZIP · Markdown/);
+  assert.match(rows[6].textContent,/WEBP/);
+  assert.match(rows[10].textContent,/ZIP · Markdown/);
+});
+
 test('document details group missing image paths in one collapsed notice',async()=>{
   const doc=documentRow('one');
   doc.metadata.warnings=['a.png','b.png','a.png'].map(path=>({code:'source_asset_missing',severity:'warning',path}));

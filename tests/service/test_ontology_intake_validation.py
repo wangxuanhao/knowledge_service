@@ -76,6 +76,9 @@ class Repository:
     def list_ontologies(self, project):
         return [{'id': 'ontology', 'turtle': self.turtle}]
 
+    def current_ontology_id(self, project):
+        return self.list_ontologies(project)[-1]['id']
+
     def get_ontology(self, project, ontology_id):
         assert ontology_id == 'ontology'
         return self.list_ontologies(project)[0]
@@ -84,15 +87,16 @@ class Repository:
         assert version == 'doc-v1'
         return deepcopy(self.document)
 
-    def list_assertions(self, project):
+    def list_assertions(self, project, status=None):
         owners = {candidate: record['id'] for record in self.records
                   for candidate in discovery._materialized_candidate_ids([record])}
-        return [{'id': candidate['id'], 'kind': candidate['kind'], 'document_id': 'doc',
+        rows = [{'id': candidate['id'], 'kind': candidate['kind'], 'document_id': 'doc',
                  'document_version_id': 'doc-v1', 'payload': candidate,
                  'canonical_record_id': owners.get(candidate['id']),
                  'status': 'accepted' if candidate['id'] in owners else 'pending',
                  'decision_version': 2 if candidate['id'] in owners else 1}
                 for candidate in CANDIDATES]
+        return [row for row in rows if status is None or row['status'] == status]
 
     def formal_write_snapshot(self, project):
         snapshot = {'project_id': project, 'storage_namespace': 'test',
@@ -110,6 +114,11 @@ class Repository:
 
     def list_intake_runs(self, project):
         return deepcopy(self.runs)
+
+    def overlapping_intake_bindings(self, project, ids):
+        return [run for run in self.list_intake_runs(project)
+                if run['status'] == 'draft_created'
+                and set(ids).intersection(run.get('accepted_candidate_ids') or ())]
 
     def intake_transaction(self):
         return nullcontext()
@@ -153,6 +162,9 @@ class FixturePageReads:
         assert project == 'p'
         return {'documents': [deepcopy(self.repository.document)], 'assertions': self.repository.list_assertions(project),
                 'materialized': deepcopy(self.repository.records)}
+
+    def discovery_selection_inputs(self, project, candidate_ids):
+        return self.discovery_inputs(project)
 
 
 # This module imports services under its private package name, so replacing its

@@ -184,19 +184,21 @@
   function open(options){
     if(!root.document)return;
     if(!drawer){
-      drawer=root.document.createElement('dialog');drawer.className='entity-attribute-dialog';drawer.setAttribute('aria-labelledby','entity-attribute-drawer-title');drawer.innerHTML='<header class="attribute-drawer-heading"><div><small>实体详情</small><h3 id="entity-attribute-drawer-title"></h3></div><button type="button" class="secondary" aria-label="关闭实体属性">关闭 ×</button></header><div class="attribute-drawer-body"></div>';root.document.body.append(drawer);drawer.querySelector('button').onclick=()=>drawer.close();
+      drawer=root.document.createElement('dialog');drawer.className='entity-attribute-dialog';drawer.setAttribute('aria-labelledby','entity-attribute-drawer-title');drawer.innerHTML='<header class="attribute-drawer-heading"><div><small>实体详情</small><h3 id="entity-attribute-drawer-title"></h3></div><div class="attribute-drawer-actions"><button type="button" class="secondary" aria-label="关闭实体属性">关闭 ×</button></div></header><div class="attribute-drawer-body"></div>';drawer.querySelector('button').onclick=()=>drawer.close();
       drawer.addEventListener('close',()=>{if(drawer.open)return;mounts.get(drawer.querySelector('.attribute-drawer-body'))?.dispose();if(drawerTrigger?.isConnected)drawerTrigger.focus({preventScroll:true});});
       root.document.addEventListener('keydown',event=>{if(event.key==='Escape'&&drawer.open&&!root.document.querySelector('dialog[open]:modal')){event.preventDefault();drawer.close();}});
       for(const event of ['workspace:scope-changed','workspace:page-changed','graph-workspace:invalidated'])root.document.addEventListener(event,()=>{if(drawer.open)drawer.close();});
       root.document.getElementById('project')?.addEventListener('change',()=>{if(drawer.open)drawer.close();});
     }
-    const header=drawer.querySelector('.attribute-drawer-heading');
-    header.querySelector('[data-attribute-ledger]')?.remove();
+    const container=options.dock||root.document.body;
+    if(drawer.parentElement!==container)container.append(drawer);
+    const actions=drawer.querySelector('.attribute-drawer-actions');
+    actions.querySelector('[data-attribute-ledger]')?.remove();
     if(typeof options.onLocateLedger==='function'){
       const action=root.document.createElement('button');action.type='button';action.className='secondary';
       action.dataset.attributeLedger='';action.textContent='在台账查看';
       action.onclick=()=>{if(!drawer.open||options.accepts?.()===false)return;drawer.close();options.onLocateLedger(options.entity.id);};
-      header.insertBefore(action,header.lastElementChild);
+      actions.prepend(action);
     }
     drawer.querySelector('h3').textContent=options.entity.text||options.entity.id;
     if(!drawer.open){drawerTrigger=root.document.activeElement;drawer.show();}return mount(drawer.querySelector('.attribute-drawer-body'),{...options,accepts:()=>drawer.open&&(!options.accepts||options.accepts())});

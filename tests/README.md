@@ -29,7 +29,7 @@ node --test tests/service/qa-viewport-layout.browser.cjs
 
 该入口不是普通 Node 契约 glob 的一部分。它使用实际 HTML/CSS 验证移动端展开引用、异步侧栏变化后输入框仍可见，不访问业务 API 或模型。使用已有 Playwright 安装，通过 `NODE_PATH` 提供其模块；不要在应用目录新增前端构建依赖。
 
-脑图探索使用相同的浏览器依赖，单独运行 `node --test tests/service/entity-mindmap-view.browser.cjs`。纯模型与导出测试 `entity-mindmap-model.test.cjs`、`entity-mindmap-export.test.cjs` 已包含在默认 Node glob；截图及规范导出样本写入 `.benchmarks/mindmap-explorer/`。关系路径按本次加载的节点出现位置计算，不表示业务关系方向；导出包含折叠后代，截断结果有「部分结果」说明。
+脑图探索使用相同的浏览器依赖，单独运行 `node --test tests/service/entity-mindmap-view.browser.cjs`。纯模型与导出测试 `entity-mindmap-model.test.cjs`、`entity-mindmap-export.test.cjs` 已包含在默认 Node glob；截图及规范导出样本写入 `.benchmarks/mindmap-explorer/`。路径可沿连接双向追踪，路径明细和画布箭头按每条关系的实际方向显示。导出包含折叠后代，截断结果有「部分结果」说明。
 
 纯 Docker 迁移安全测试也可以绕开 pytest 的全局 PG fixture 独立运行：
 
@@ -42,7 +42,7 @@ python -m unittest discover -s tests/scripts -p "test_*.py"
 - 在测试进程设置 `KG_TEST_POSTGRES_ADMIN_DSN`，填写独立测试实例的主机、端口和管理员凭据。测试需要新建数据库、安装扩展和清理表数据。
 - 省略 DSN 中的数据库名和 `KG_TEST_POSTGRES_DB` 时，每次会话会新建唯一的 `knowledge_test_<随机标识>`，结束时只清理本次创建的库。手动指定库名时，请使用尚未创建的名称。
 - pytest 通过 `KG_SKIP_DOTENV` 隔离应用配置。PostgreSQL 不可用时，全局测试夹具可能跳过整套 Python 测试。请核对测试摘要和跳过原因。
-- strict xfail 用于明确记录尚未修复的缺陷，例如来源读取的 MVCC 一致性问题；不属于可删除的历史垃圾。
+- strict xfail 用于明确记录尚未修复的缺陷，缺陷解决后恢复为普通回归用例。
 - 测试文件之间存在共享导入和 `runpy` 依赖，不能直接按功能批量搬目录。
 - 截图和临时验收输出写入被 Git 忽略的 `.benchmarks/`；当前手册使用的正式截图在 `docs/manual-redesign/`。
 

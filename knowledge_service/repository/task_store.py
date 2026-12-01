@@ -23,6 +23,24 @@ class TaskStore:
                 WHERE kind='job' ORDER BY seq DESC LIMIT ?''', (limit,)).fetchall()
         return [json.loads(row['payload']) for row in rows]
 
+    def prepare_jobs_startup(self):
+        """Interrupt jobs with no durable inputs and return retained upload paths."""
+        with self.repo.unit_of_work():
+            self.repo._db.execute("""
+                UPDATE artifacts SET payload=(payload::jsonb || jsonb_build_object(
+                    'status', 'interrupted', 'updated_at', ?::text,
+                    'error', '服务在完成前重启；重试前请检查收据'))::text
+                WHERE kind='job' AND payload::jsonb->>'status' IN ('queued','running')
+                  AND NOT jsonb_exists(payload::jsonb, 'payload')
+            """, (now(),))
+            rows = self.repo._db.execute("""
+                SELECT payload::jsonb#>>'{payload,staged,path}' AS path
+                FROM artifacts WHERE kind='job' AND payload::jsonb->>'kind'='ingest_upload'
+                  AND payload::jsonb->>'status' IS DISTINCT FROM 'completed'
+                  AND NULLIF(payload::jsonb#>>'{payload,staged,path}', '') IS NOT NULL
+            """).fetchall()
+        return [row['path'] for row in rows]
+
     def claim(self, kind, owner, *, lease_seconds=120, task_id=None):
         stamp = now()
         with self.repo.unit_of_work():

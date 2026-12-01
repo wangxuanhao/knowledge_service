@@ -11,7 +11,7 @@
   function updatePicker(name){
     const label=picker(name)?.querySelector?.('summary span');
     if(!label)return;
-    const values=selected(name);
+    const values=selected(name).map(value=>value||'未填写');
     label.textContent=values.join('、')||'不限';
     label.title=values.join('、');
   }
@@ -21,14 +21,16 @@
       if(!options)continue;
       const checked=new Set(applicability?.[name]?.values||[]);
       const values=new Set([...checked,...(vocabulary[name]||[])]);
+      const includesUnfilled=window.ApplicabilityUI?.includesUnfilled?.(applicability?.[name]);
       options.replaceChildren();
-      for(const value of values){
+      for(const value of [...values,'']){
         const label=document.createElement('label'),input=document.createElement('input');
-        input.type='checkbox';input.value=value;input.checked=checked.has(value);
-        label.append(input,value);options.append(label);
+        input.type='checkbox';input.value=value;input.checked=value?checked.has(value):!!includesUnfilled;
+        input.disabled=!current;
+        label.append(input,value||'未填写');options.append(label);
       }
       if(vocabularyStatus||!values.size){
-        const message=document.createElement('small');message.textContent=vocabularyStatus||'当前项目没有可选值';options.append(message);
+        const message=document.createElement('small');message.textContent=vocabularyStatus||'当前项目没有已填写的值';options.append(message);
       }
       updatePicker(name);
     }
@@ -105,6 +107,7 @@
     renderChips();
   }
   function capture(){
+    window.ScopeEditor?.validate?.();
     const raw=get('cb-raw-json').value.trim(),canonical=get('filters').value.trim();
     const filters=raw||canonical;
     // Parse before changing the applied entry. A failed draft keeps the old scope.
@@ -126,17 +129,44 @@
   function renderChips(){
     const host=get('applied-scope-chips');if(!host)return;host.replaceChildren();
     const value=context.read(current),parts=[];
-    for(const [key,label] of [['platforms','平台'],['businesses','业务'],['audiences','对象']]){const values=value.applicability?.[key]?.values;if(values?.length)parts.push({label:label+'：'+values.join('、'),key});}
+    for(const [key,label] of [['platforms','平台'],['businesses','业务'],['audiences','对象']]){
+      const labels=window.ApplicabilityUI?.selectionLabels?.(value.applicability?.[key])||[];
+      if(labels.length)parts.push({label:label+'：'+labels.join('、'),key});
+    }
     if(value.valid_at)parts.push({label:'业务时点（固定）：'+window.DisplayTime.format(value.valid_at)+' · '+(value.include_unknown===false?'不含生效时间未知':'含生效时间未知'),key:'valid_at'});
     if(value.known_at)parts.push({label:'系统修订时点：'+window.DisplayTime.format(value.known_at),key:'known_at'});
-    if(value.filters)parts.push({label:'更多字段 '+window.ScopeFields.countConditions(value.filters)+' 项',key:'filters'});
+    if(value.filters){
+      const conjunction=Array.isArray(value.filters.and)&&value.filters.and.length&&Object.keys(value.filters).length===1
+        ?value.filters.and:null;
+      (conjunction||[value.filters]).forEach((condition,index)=>parts.push({
+        label:window.ScopeFields.describeFilter(condition,{formatTime:window.DisplayTime.format}),
+        join:index>0,
+        remove(){
+          const remaining=conjunction?.filter((_,position)=>position!==index);
+          value.filters=remaining?.length?{and:remaining}:null;
+        },
+      }));
+    }
     if(context.page==='qa'){
       const label=document.createElement('span');label.className='qa-scope-project';
       const projectName=String(get('project').selectedOptions?.[0]?.textContent||'当前项目').trim();
       label.textContent=current?projectName+(parts.length?'':' · 全部资料'):'请选择项目';
       host.append(label);
     }
-    for(const item of parts){const button=document.createElement('button');button.type='button';button.className='applied-scope-chip secondary';button.textContent=item.label+' ×';button.title=item.label;button.onclick=()=>{if(dimensions.includes(item.key)){delete value.applicability[item.key];}else{value[item.key]=null;if(item.key==='valid_at')value.include_unknown=true;}store.edit(current,context.page,value);store.apply(current,context.page);restore();changed();};host.append(button);}
+    for(const item of parts){
+      if(item.join){
+        const join=document.createElement('span');join.className='scope-chip-join subtle';join.textContent='且';host.append(join);
+      }
+      const button=document.createElement('button');button.type='button';button.className='applied-scope-chip secondary';
+      button.textContent=item.label+' ×';button.title=item.label;
+      button.onclick=()=>{
+        if(item.remove)item.remove();
+        else if(dimensions.includes(item.key))delete value.applicability[item.key];
+        else{value[item.key]=null;if(item.key==='valid_at')value.include_unknown=true;}
+        store.edit(current,context.page,value);store.apply(current,context.page);restore();changed();
+      };
+      host.append(button);
+    }
     get('scope-time-applied').textContent='已应用：'+window.TemporalScope.describe(value);
     get('scope-toggle').textContent=(context.page==='qa'?'问答范围':'筛选')+(parts.length?' · '+parts.length:'');
     get('scope-toggle').setAttribute('aria-expanded',String(details.open));

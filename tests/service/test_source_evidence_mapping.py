@@ -120,7 +120,8 @@ def test_mixed_video_location_keeps_independent_asset_time_groups():
             by_id = {value['id']: value for value in segments.values()}
             return SimpleNamespace(fetchall=lambda: [by_id[i] for i in ids if i in by_id])
     store=SourceStore(SimpleNamespace(_lock=threading.RLock(),_db=DB()))
-    store.get_version=lambda *args: {'blocks':[]}
+    store.get_version_header=lambda *args: {}
+    store._list=lambda *args: []
     result=store.locate('p','v','chunk')
     assert result['asset_id'] is None and result['start_ms'] is None
     assert [(g['asset_id'],g['start_ms'],g['end_ms']) for g in result['media_locations']]==[

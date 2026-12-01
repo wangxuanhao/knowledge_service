@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from itertools import islice
 from uuid import uuid4
 
@@ -169,6 +170,9 @@ class ProjectionStore:
     def __init__(self, repository):
         self.repository = repository
         self._db = repository._db
+        self.delivery_lease_seconds = int(os.getenv('KG_PROJECTION_LEASE_SECONDS', '30'))
+        if self.delivery_lease_seconds <= 0:
+            raise ValueError('KG_PROJECTION_LEASE_SECONDS must be positive')
 
     def index_summary(self, project_id, index_version):
         with self.repository._lock:
@@ -299,6 +303,36 @@ class ProjectionStore:
             (project_id, seq, operation, version_id, _json(payload), utc_now()))
         return seq
 
+    def _enqueue_batch(self, project_id, events):
+        # The surrounding write owns the transaction. Reserving a contiguous
+        # range once keeps consumer ordering and rolls back with the outbox rows.
+        row = self._db.execute(
+            '''INSERT INTO project_projection_sequences(project_id,projection_seq)
+               VALUES (?,?) ON CONFLICT(project_id) DO UPDATE
+               SET projection_seq=project_projection_sequences.projection_seq
+                                  + EXCLUDED.projection_seq
+               RETURNING projection_seq''', (project_id, len(events))).fetchone()
+        last = int(row['projection_seq'])
+        first = last - len(events) + 1
+        has_milvus_cursor = self.cursor(project_id, 'milvus') is not None
+        created_at = utc_now()
+        rows = []
+        for operation, version_id, payload in events:
+            payload = {key: value for key, value in payload.items() if key != 'embedding'}
+            if has_milvus_cursor:
+                envelope = self._milvus_envelope(project_id, operation, version_id, payload)
+                if envelope is not None:
+                    payload['_milvus_projection'] = envelope
+            rows.append({'operation': operation, 'version_id': version_id, 'payload': payload})
+        self._db.execute(
+            '''INSERT INTO projection_outbox
+               (project_id,seq,operation,version_id,payload,created_at)
+               SELECT ?,? + ordinal,item->>'operation',item->>'version_id',item->'payload',?
+               FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS batch(item,ordinal)
+               ORDER BY ordinal''',
+            (project_id, first - 1, created_at, _json(rows)))
+        return list(range(first, last + 1))
+
     def _milvus_envelope(self, project_id, operation, version_id, payload):
         from ..domain.search_filter_catalog import FilterCatalog
         from ..domain.search_projection import build_projections
@@ -332,14 +366,14 @@ class ProjectionStore:
                 (str(exc), utc_now(), project_id))
             return None
 
-    def enqueue_record_change(self, project_id, old_record, new_record):
+    def enqueue_record_change(self, project_id, old_record, new_record, *, defer_upsert=False):
         sequences = []
         if old_record is not None:
             sequences.append(self.enqueue(
                 project_id, 'tombstone', old_record['version_id'], {
                     'record_id': old_record['id'],
                     'version_id': old_record['version_id']}))
-        if not any((new_record.get('metadata') or {}).get(key) for key in ('_deleted', '_audit')):
+        if not defer_upsert and not any((new_record.get('metadata') or {}).get(key) for key in ('_deleted', '_audit')):
             sequences.append(self.enqueue(
                 project_id, 'upsert', new_record['version_id'], new_record))
         if new_record.get('kind') == 'document':
@@ -366,13 +400,15 @@ class ProjectionStore:
                 sequences.extend(self.enqueue_record_change(project_id, record, record))
             after = rows[-1]['id']
 
-    def enqueue_source_context_changes(self, project_id, record_ids):
+    def enqueue_source_context_changes(self, project_id, record_ids, *, unprojected_versions=()):
         """Freeze supported bodies only after the formal assertion actions finish."""
         if not self._db.in_transaction:
             raise RuntimeError('source projection changes require repository transaction')
         ids = sorted(set(record_ids))
         if not ids:
             return []
+        unprojected_versions = set(unprojected_versions)
+        emitted = set()
 
         # Each branch produces distinct IDs, so its first page suffices for
         # finding the first page of the union. Fetch one extra ID for lookahead.
@@ -383,11 +419,13 @@ class ProjectionStore:
                 FROM record_versions
                 WHERE project_id=? AND superseded_at IS NULL AND id=ANY(?::text[])
             ), direct AS (
-                SELECT id FROM changed WHERE id>? ORDER BY id LIMIT {lookahead}
+                SELECT id FROM changed WHERE id>?
+                  AND (?::boolean IS NULL OR (read_kind='entity')=?::boolean)
+                ORDER BY id LIMIT {lookahead}
             ), attributes AS (
                 SELECT id FROM record_versions
                 WHERE project_id=? AND superseded_at IS NULL AND read_kind='attribute'
-                  AND read_subject_id=ANY(?::text[]) AND id>?
+                  AND read_subject_id=ANY(?::text[]) AND id>? AND ?::boolean IS NOT TRUE
                 ORDER BY id LIMIT {lookahead}
             ), endpoints AS (
                 SELECT DISTINCT entity.id FROM changed
@@ -395,6 +433,7 @@ class ProjectionStore:
                 JOIN record_versions entity ON entity.project_id=? AND entity.id=endpoint.id
                     AND entity.superseded_at IS NULL AND entity.read_kind='entity'
                 WHERE changed.read_kind IN ('relation', 'attribute') AND entity.id>?
+                  AND ?::boolean IS NOT FALSE
                 ORDER BY entity.id LIMIT {lookahead}
             ), page AS (
                 SELECT id FROM (
@@ -406,23 +445,50 @@ class ProjectionStore:
                 AND record.superseded_at IS NULL
             ORDER BY record.id'''
         sequences = []
-        for start in range(0, len(ids), page_size):
-            selected = ids[start:start + page_size]
-            after = ''
-            while True:
-                rows = self._db.execute(statement, (project_id, selected, after,
-                    project_id, selected, after, project_id, after, project_id)).fetchall()
-                for raw in rows[:page_size]:
+
+        def affected_pages(entity_only):
+            for start in range(0, len(ids), page_size):
+                selected = ids[start:start + page_size]
+                after = ''
+                while True:
+                    rows = self._db.execute(statement, (
+                        project_id, selected, after, entity_only, entity_only,
+                        project_id, selected, after, entity_only,
+                        project_id, after, entity_only, project_id)).fetchall()
+                    yield rows[:page_size]
+                    if len(rows) <= page_size:
+                        break
+                    after = rows[page_size - 1]['id']
+
+        # Put endpoint nodes before their facts for Neo4j. Two passes let us
+        # preserve that order without buffering record bodies across pages.
+        passes = (True, False) if unprojected_versions else (None,)
+        for entity_only in passes:
+            for rows in affected_pages(entity_only):
+                events = []
+                for raw in rows:
                     record = self.repository._record(raw)
                     if record['kind'] not in {'entity', 'relation', 'attribute'}:
                         continue
-                    sequences.append(self.enqueue(project_id, 'tombstone', record['version_id'],
-                        {'record_id': record['id'], 'version_id': record['version_id']}))
+                    version_id = record['version_id']
+                    if version_id in emitted:
+                        continue
+                    emitted.add(version_id)
+                    # A newly written version has no indexed rows of its own.
+                    # Its prior version, if any, was already tombstoned by the write.
+                    if version_id not in unprojected_versions:
+                        tombstone = {'record_id': record['id'], 'version_id': version_id}
+                        if record['kind'] == 'entity' and raw['read_visible']:
+                            # Milvus replaces context rows; Neo4j keeps the node's edges.
+                            tombstone['source_context_refresh'] = True
+                        events.append(('tombstone', version_id, tombstone))
                     if raw['read_visible']:
-                        sequences.append(self.enqueue(project_id, 'upsert', record['version_id'], record))
-                if len(rows) <= page_size:
-                    break
-                after = rows[page_size - 1]['id']
+                        events.append(('upsert', version_id, record))
+                if unprojected_versions:
+                    for offset in range(0, len(events), page_size):
+                        sequences.extend(self._enqueue_batch(project_id, events[offset:offset + page_size]))
+                else:
+                    sequences.extend(self.enqueue(project_id, *event) for event in events)
         return sequences
 
     def project_watermark(self, project_id):
@@ -450,9 +516,12 @@ class ProjectionStore:
         return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(
             timespec='microseconds').replace('+00:00', 'Z')
 
+    def _delivery_expiry(self, lease_seconds=None):
+        return self._expiry(self.delivery_lease_seconds if lease_seconds is None else lease_seconds)
+
     def claim_contiguous_batch(self, project_id, target, schema_version,
                                limit=100, after_seq=None, owner=None,
-                               lease_seconds=30, build=None):
+                               lease_seconds=None, build=None):
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('projection batch limit must be 1..1000')
         owner = owner or target
@@ -497,7 +566,7 @@ class ProjectionStore:
             if not events:
                 return None
             contiguous_end(base, events)
-            token, expires = str(uuid4()), self._expiry(lease_seconds)
+            token, expires = str(uuid4()), self._delivery_expiry(lease_seconds)
             start, end = int(events[0]['seq']), int(events[-1]['seq'])
             self._db.execute(
                 '''UPDATE projection_cursors SET
@@ -515,14 +584,14 @@ class ProjectionStore:
                 (cursor.get('rebuild_state') or {}).get('index_version'),
                 (cursor.get('rebuild_state') or {}).get('catalog'))
 
-    def renew_claim(self, claimed, lease_seconds=30):
+    def renew_claim(self, claimed, lease_seconds=None):
         with self.repository._transaction():
             cursor = _decode_row(self._db.execute(
                 '''SELECT * FROM projection_cursors
                    WHERE project_id=? AND target=? FOR UPDATE''',
                 (claimed.project_id, claimed.target)).fetchone())
             claimed.assert_matches(cursor)
-            expires = self._expiry(lease_seconds)
+            expires = self._delivery_expiry(lease_seconds)
             result = self._db.execute(
                 '''UPDATE projection_cursors SET claim_until=?,updated_at=?
                    WHERE project_id=? AND target=? AND claim_owner=?
@@ -773,7 +842,7 @@ class ProjectionStore:
                    WHERE project_id=? AND target=? FOR UPDATE''',
                 (project_id, target)).fetchone())
             # Lock waits must not consume the lease we are about to issue.
-            now, expires = utc_now(), self._expiry(30)
+            now, expires = utc_now(), self._delivery_expiry()
             state = existing.get('rebuild_state') or {}
             unfinished = state.get('build_id') and state.get('phase') != 'ready'
             if target == 'milvus' and ((state.get('catalog') or {}).get('fields') or

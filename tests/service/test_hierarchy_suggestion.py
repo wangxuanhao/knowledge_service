@@ -144,10 +144,12 @@ def test_explicit_parent_discovery_refresh_calls_the_model_again(monkeypatch):
 
 
 def test_repeated_discovery_disambiguates_case_only_class_names_and_iris(monkeypatch):
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from rdflib import Graph, RDFS, URIRef
     from knowledge_service.services import hierarchy_suggestion as module
     from knowledge_service.services.ontology_drafts_commands import DraftCommandMixin
+    from knowledge_service.services.ontology_operations import apply_operations
     turtle = '''@prefix ex: <urn:test:> .
         @prefix owl: <http://www.w3.org/2002/07/owl#> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -157,17 +159,21 @@ def test_repeated_discovery_disambiguates_case_only_class_names_and_iris(monkeyp
     draft = {'id': 'test', 'revision': 1, 'status': 'pending', 'title': 'Test'}
     class Probe(DraftCommandMixin):
         store = SimpleNamespace(get=lambda *args: draft)
+        repository = SimpleNamespace(read_snapshot=nullcontext)
         def _assert_revision(self, *args): pass
         def _check_current(self, *args): pass
-        def _ontology_for_draft(self, *args): return turtle, []
-        def command(self, project, identifier, revision, command):
-            return {'turtle': command['edited_turtle']}
+        def _history(self, *args): return [], []
+        def _ontology_for_draft(self, *args, **kwargs): return turtle, []
+        def _append_discovered_parents(self, project, draft, revision, turtle, additions, history_rows):
+            return {'turtle': apply_operations(turtle, [
+                {'action': 'add_parent', 'target_iri': child, 'after': {'value': parent}}
+                for child, parent in additions])}
     def suggest(names, **kwargs):
         assert len({name.strip().casefold() for name in names}) == len(names)
         child = next(name for name in names if 'urn:test:shop' in name)
         return {child: ['Root']}
     monkeypatch.setattr(module, 'suggest_hierarchy', suggest)
-    result = Probe().discover_parents('project', 'test', 1)
+    result = Probe.discover_parents.__wrapped__(Probe(), 'project', 'test', 1)
     graph = Graph().parse(data=result['draft']['turtle'], format='turtle')
     assert (URIRef('urn:test:shop'), RDFS.subClassOf, URIRef('urn:test:Root')) in graph
     assert not list(graph.objects(URIRef('urn:test:Shop'), RDFS.subClassOf))

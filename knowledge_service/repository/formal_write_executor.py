@@ -1,6 +1,7 @@
 """Mechanical executor for service-prepared formal-write action plans."""
 from __future__ import annotations
 
+from itertools import groupby
 import json
 from uuid import uuid4
 
@@ -90,6 +91,121 @@ class FormalWriteExecutor:
             self._version_for_ref(project_id, action['record_ref']),
             replay=mode == 'replay')
         return created
+
+    @staticmethod
+    def _grouped_actions(plan):
+        if plan['operation'] != 'adopt_discovery':
+            yield from ((None, action) for action in plan['actions'])
+            return
+        def group(action):
+            if action.get('kind') == 'assertion_accept' and action.get('mode') == 'pending':
+                return 'adopt_pending_batch'
+            if action.get('kind') == 'fact_key_insert':
+                return 'adopt_record_batch'
+            if (action.get('kind') == 'record_put' and type(action.get('expected_version')) is int
+                    and action['expected_version'] == 0
+                    and 'manual_actor' not in action
+                    and action['record'].get('kind') in {'entity', 'relation', 'attribute'}):
+                return 'adopt_record_batch'
+            return None
+
+        for kind, actions in groupby(plan['actions'], group):
+            if kind is None:
+                yield from ((None, action) for action in actions)
+                continue
+            batch = list(actions)
+            if len(batch) == 1:
+                yield None, batch[0]
+            else:
+                yield kind, batch
+
+    def _execute_new_adoption_records(self, project_id, actions, operation_context, publication_id):
+        record_actions = [action for action in actions if action['kind'] == 'record_put']
+        key_actions = [action for action in actions if action['kind'] == 'fact_key_insert']
+        # New keys only reference the project at insertion time. No action in
+        # this group reads a key or a record written by another action.
+        for offset in range(0, len(key_actions), 500):
+            batch = key_actions[offset:offset + 500]
+            values = ','.join('(?,?,?,?,NULL)' for _ in batch)
+            self.repository._db.execute(
+                f'''INSERT INTO fact_keys
+                    (project_id,fact_key,canonical_record_id,created_at,retired_at)
+                    VALUES {values}''',
+                [value for action in batch for value in
+                 (project_id, action['fact_key'], action['record_id'], utc_now())])
+        records = [self._bind_publication(action['record'], publication_id) for action in record_actions]
+        saved = self.repository._put_new_formal_records(project_id, records, operation_context)
+        for action, record in zip(record_actions, saved, strict=True):
+            self.tokens[action['token']] = record
+        return saved
+
+    @staticmethod
+    def _bind_publication(record, publication_id):
+        if record.get('ontology_id') != PUBLICATION_RELEASE:
+            return record
+        if publication_id is None:
+            raise ValueError('待发布本体只能在发布事务中绑定')
+        return {**record, 'ontology_id': publication_id}
+
+    def _execute_pending_adoptions(self, project_id, actions):
+        """Accept existing assertions and append their exact provenance atomically."""
+        assertion_store = self.repository._assertions
+        proposed = [assertion_store._validate_assertion(action['assertion']) for action in actions]
+        ids = [item['id'] for item in proposed]
+        if len(ids) != len(set(ids)):
+            raise ValueError('正式写入计划的断言必须唯一')
+        current = assertion_store.get_many(project_id, ids)
+        updates = []
+        for item, action in zip(proposed, actions, strict=True):
+            old = current.get(item['id'])
+            expected = action['resulting_version'] - 1
+            if (old is None or old['status'] != 'pending' or old['decision_version'] != expected):
+                raise ValueError('版本冲突：断言已变更')
+            if assertion_store._origin(old) != assertion_store._origin(item):
+                raise ValueError('断言出现 ID 冲突')
+            canonical, reason, actor = (action['canonical_record_id'], action['reason'], action['actor'])
+            if not all(isinstance(value, str) and value.strip() for value in (canonical, reason, actor)):
+                raise ValueError('断言接受需要规范记录、原因与操作者')
+            record = self._record_for_ref(project_id, action['record_ref'])
+            if record['id'] != canonical:
+                raise ValueError('断言接受与其规范决策冲突')
+            updates.append({'id': item['id'], 'expected': expected, 'record_id': canonical,
+                            'version_id': record['version_id'], 'reason': reason.strip(),
+                            'actor': actor.strip(), 'event_id': str(uuid4())})
+
+        db = self.repository._db
+        accepted = {}
+        for offset in range(0, len(updates), 500):
+            batch = updates[offset:offset + 500]
+            encoded = json.dumps(batch, ensure_ascii=False)
+            rows = db.execute(
+                '''UPDATE assertions AS a
+                   SET status='accepted',canonical_record_id=i.record_id,decision_reason=i.reason,
+                       decision_version=i.expected+1,decided_at=?,actor=i.actor
+                   FROM jsonb_to_recordset(?::jsonb) AS i(
+                       id text, expected bigint, record_id text, reason text, actor text)
+                   WHERE a.project_id=? AND a.id=i.id
+                     AND a.status='pending' AND a.decision_version=i.expected
+                   RETURNING a.*''', (self.operation_time, encoded, project_id)).fetchall()
+            if len(rows) != len(batch):
+                raise ValueError('版本冲突：断言已变更')
+            accepted.update((row['id'], assertion_store._assertion(row)) for row in rows)
+            db.execute(
+                '''INSERT INTO assertion_events
+                       (id,assertion_id,project_id,from_status,to_status,decision_version,
+                        reason,actor,canonical_record_id,created_at)
+                   SELECT event_id,id,?,'pending','accepted',expected+1,reason,actor,record_id,?
+                   FROM jsonb_to_recordset(?::jsonb) AS i(
+                       event_id text, id text, expected bigint, reason text, actor text, record_id text)
+                ''', (project_id, self.operation_time, encoded))
+            db.execute(
+                '''INSERT INTO record_version_assertions
+                       (project_id,record_id,record_version_id,assertion_id,assertion_event_id,created_at)
+                   SELECT ?,record_id,version_id,id,event_id,?
+                   FROM jsonb_to_recordset(?::jsonb) AS i(
+                       record_id text, version_id text, id text, event_id text)
+                ''', (project_id, self.operation_time, encoded))
+        return [accepted[id] for id in ids]
 
     def _execute_assertion_transition(self, project_id, action):
         updated = self.repository._transition_assertion(
@@ -205,9 +321,24 @@ class FormalWriteExecutor:
                 raise OperationContextStale('操作时间已早于新的断言决定；请重新发起抽取/写入以取得新的操作上下文')
         assertion_results = []
         context_records = set()
+        unprojected_versions = set()
         entity_writes={action['record']['id'] for action in plan['actions']
                        if action['kind']=='record_put' and action['record'].get('kind')=='entity'}
-        for action in plan['actions']:
+        for batch_kind, action in self._grouped_actions(plan):
+            if batch_kind == 'adopt_record_batch':
+                stored = self._execute_new_adoption_records(
+                    project_id, action, operation_context, publication_id)
+                for saved in stored:
+                    unprojected_versions.add(saved['version_id'])
+                    context_records.add(saved['id'])
+                continue
+            if batch_kind == 'adopt_pending_batch':
+                updates = self._execute_pending_adoptions(project_id, action)
+                for decision, updated in zip(action, updates, strict=True):
+                    context_records.add(updated['canonical_record_id'])
+                    if decision['result']:
+                        assertion_results.append(updated)
+                continue
             kind = action.get('kind')
             if kind == 'source_identity_projection_gate':
                 from ..domain.entity_identity import require_projection_ready
@@ -221,16 +352,15 @@ class FormalWriteExecutor:
                         WHERE project_id=? AND record_id=ANY(?::text[])''',
                         (project_id,ids[offset:offset+1000]))
             elif kind == 'record_put':
-                record = action['record']
-                if record.get('ontology_id') == PUBLICATION_RELEASE:
-                    if publication_id is None:
-                        raise ValueError('待发布本体只能在发布事务中绑定')
-                    # Never rewrite matching strings in assertion payloads, quotes or fact values.
-                    record = {**record, 'ontology_id': publication_id}
+                record = self._bind_publication(action['record'], publication_id)
+                defer_new_projection = record['kind'] in {'entity', 'relation', 'attribute'}
                 saved = self.repository._put(
                     project_id, record, action['expected_version'],
-                    operation=operation_context, **({'manual_actor': action['manual_actor']}
+                    operation=operation_context, defer_new_projection=defer_new_projection,
+                    **({'manual_actor': action['manual_actor']}
                                                     if 'manual_actor' in action else {}))
+                if defer_new_projection:
+                    unprojected_versions.add(saved['version_id'])
                 self.tokens[action['token']] = saved
                 context_records.add(saved['id'])
             elif kind in {
@@ -274,7 +404,8 @@ class FormalWriteExecutor:
             else:
                 raise ValueError(f'正式写入计划包含未知动作：{kind!r}')
         if context_records:
-            self.repository.projections.enqueue_source_context_changes(project_id, sorted(context_records))
+            self.repository.projections.enqueue_source_context_changes(
+                project_id, sorted(context_records), unprojected_versions=unprojected_versions)
         records = [
             self._record_for_ref(project_id, ref) for ref in plan['result_refs']]
         if ([row['id'] for row in assertion_results]

@@ -6,6 +6,7 @@ import json
 import re
 
 from ..core.llm_config import validate_base_url
+from ..core.logging import copy_log_context
 from ..core.net import external_client
 
 
@@ -308,7 +309,7 @@ def generate_global_answer(question, details, evidence, config, *, rule_judgment
             in_flight = []
             for batch, references in wave:
                 batch_sources = _evidence_for_model([sources[ref] for ref in sorted(references)], excerpt=True)
-                future = executor.submit(_map_batch, question, batch, batch_sources, config,
+                future = executor.submit(copy_log_context().run, _map_batch, question, batch, batch_sources, config,
                                          scored=True, rule_judgment=rule_judgment)
                 in_flight.append((future, len(batch), references))
             # Consume in report order so concurrency cannot reorder equally scored findings.

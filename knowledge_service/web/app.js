@@ -16,12 +16,12 @@ const iso = id => $(id).value ? new Date($(id).value).toISOString() : null;
 let ontologyTerms = new Map();
 function cacheOntologyTerms(summary={}){ontologyTerms.clear();const push=t=>ontologyTerms.set(t.id,t).set(t.name,t);(summary.classes||[]).forEach(push);(summary.relations||[]).forEach(push);(summary.attributes||[]).forEach(push);}
 let ontologyTermsRequest=null,ontologyTermsGeneration=0;
-function loadOntologyTerms({fresh=false}={}){
+function loadOntologyTerms({fresh=false,publishedRequest=null}={}){
   const p=current;if(!p){ontologyTerms.clear();return Promise.resolve(null);}
   if(fresh){ontologyTermsGeneration++;ontologyTermsRequest=null;}
   const generation=ontologyTermsGeneration;
   if(ontologyTermsRequest?.project===p)return ontologyTermsRequest.promise;
-  const promise=api(endpoint('/ontology'),undefined,'GET').then(result=>{
+  const promise=(publishedRequest??api(endpoint('/ontology'),undefined,'GET')).then(result=>{
     if(p!==current||generation!==ontologyTermsGeneration||ontologyTermsRequest?.promise!==promise)return null;cacheOntologyTerms(result.summary);return result;
   }).catch(()=>{if(p===current&&generation===ontologyTermsGeneration&&ontologyTermsRequest?.promise===promise)ontologyTerms.clear();return null;})
     .finally(()=>{if(ontologyTermsRequest?.promise===promise)ontologyTermsRequest=null;});

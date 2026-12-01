@@ -711,6 +711,40 @@ class DiscoveryRunStore:
             raise KeyError(run_id)
         return json.loads(row['payload'])
 
+    def source_snapshots(self, project_id, run_ids):
+        """Fetch the integrity fields without transferring stored receipts."""
+        if not run_ids:
+            return {}
+        with self.repo._lock:
+            rows = self._db.execute(
+                '''WITH runs AS MATERIALIZED (
+                       SELECT id, payload::jsonb AS body FROM artifacts
+                       WHERE kind=? AND project_id=? AND id=ANY(?::text[])
+                   )
+                   SELECT id, jsonb_build_object(
+                       'status', body->'status', 'source_documents', body->'source_documents',
+                       'assertion_snapshots', body->'assertion_snapshots')::text AS snapshot
+                   FROM runs''', (KIND, project_id, list(run_ids))).fetchall()
+        return {row['id']: json.loads(row['snapshot']) for row in rows}
+
+    def overlapping_intake_bindings(self, project_id, candidate_ids):
+        """Read only the active bindings that can conflict with a selection."""
+        with self.repo._lock:
+            rows = self._db.execute(
+                '''WITH runs AS MATERIALIZED (
+                       SELECT seq, payload::jsonb AS body FROM artifacts
+                       WHERE kind=? AND project_id=?
+                   )
+                   SELECT jsonb_build_object(
+                       'unified_draft_id', body->'unified_draft_id',
+                       'accepted_candidate_ids', body->'accepted_candidate_ids')::text AS binding
+                   FROM runs
+                   WHERE body->>'intake_request_hash' IS NOT NULL
+                     AND body->>'status' = 'draft_created'
+                     AND jsonb_exists_any(body->'accepted_candidate_ids', ?::text[])
+                   ORDER BY seq DESC''', (KIND, project_id, list(candidate_ids))).fetchall()
+        return [json.loads(row['binding']) for row in rows]
+
     def list(self, project_id, *, intake_only=False):
         self.repo.get_project(project_id)
         with self.repo._lock:

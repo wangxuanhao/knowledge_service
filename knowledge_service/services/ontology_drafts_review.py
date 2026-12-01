@@ -3,16 +3,20 @@
 
 from __future__ import annotations
 
+import logging
+
+from ..core.logging import log_operation
 from .ontology_drafts_core import (
     IRREVERSIBLE_ACTIONS, PENDING_STATES, REVIEW_STATES, FINAL_STATES, REVERT_WARNING, StaleSource, ValidationChanged, ValidationFailed, _status_guard, _require_submitted, _canonical_json, _fingerprint, _semantic_operation, is_annotation_only, _text,
 )
 from .ontology import Ontology
-from .ontology_operations import apply_operations
+from .ontology_operations import _apply_operations, _requires_ontology_context, apply_operations
 from .ontology_operations import is_batch_eligible
 from .ontology_operations import operation_fingerprint
 import json
 
 
+LOG = logging.getLogger(__name__)
 
 class DraftReviewPublishMixin:
     """审核计划、发布前置校验与原子发布（含逐条裁决与批量收下）。"""
@@ -37,9 +41,10 @@ class DraftReviewPublishMixin:
             candidate_ids = reference.get('candidate_ids') or []
             if reference.get('candidate_id'):
                 candidate_ids = [*candidate_ids, reference['candidate_id']]
+            source_candidates = self._source_candidates(document) if candidate_ids else {}
             candidates = {}
             for candidate_id in dict.fromkeys(candidate_ids):
-                candidate = self._candidate(document, candidate_id)
+                candidate = source_candidates.get(candidate_id)
                 if candidate is None:
                     raise StaleSource(
                         f'source candidate {candidate_id!r} no longer exists')
@@ -71,18 +76,27 @@ class DraftReviewPublishMixin:
             'note': note or '',
         })
 
-    def _publication_effect_plan(self, project_id, draft, turtle, approved):
+    def _publication_effect_plan(self, project_id, draft, turtle, approved,
+                                 operation_rows=None):
         context = draft.get('source_context') or {}
         direct_effect = context.get('publication_effects')
         if direct_effect and (not isinstance(direct_effect, dict)
                               or direct_effect.get('kind') not in {'candidate'}):
             raise StaleSource('obsolete source effects; select candidates through current intake')
         if context.get('intake_bindings'):
-            from .ontology_intake_publication import composite_plan
-            return composite_plan(self, project_id, draft, turtle, approved)
+            from .ontology_intake_publication import ApprovedDependencies, composite_plan
+            if operation_rows is None:
+                history = self._history(project_id, draft['id'])[0]
+                operations = self._active_operations(project_id, draft['id'])
+            else:
+                history, operations = operation_rows
+            dependencies = ApprovedDependencies(history, operations, approved, turtle)
+            return composite_plan(self, project_id, draft, turtle, approved,
+                                  dependencies=dependencies)
         return self._single_publication_effect_plan(project_id, draft, turtle, approved)
 
-    def _single_publication_effect_plan(self, project_id, draft, turtle, approved):
+    def _single_publication_effect_plan(self, project_id, draft, turtle, approved, *,
+                                        dependencies=None):
         """Freeze service-owned source effects for the repository transaction.
 
         The repository rechecks the supplied source snapshots before applying this
@@ -116,16 +130,12 @@ class DraftReviewPublishMixin:
                     or run.get('unified_draft_id') != draft['id']):
                 raise StaleSource('discovery publication run is not current')
 
-            active_operations = self._active_operations(project_id, draft['id'])
-            operation_history = self._history(project_id, draft['id'])[0]
-            effective_ids = {
-                operation['id']
-                for operation in active_operations}
-            history_ids = {
-                operation['id']
-                for operation in operation_history}
-            from .ontology_intake_publication import ApprovedDependencies
-            dependencies = ApprovedDependencies(operation_history, active_operations, approved, turtle)
+            if dependencies is None:
+                from .ontology_intake_publication import ApprovedDependencies
+                active_operations = self._active_operations(project_id, draft['id'])
+                operation_history = self._history(project_id, draft['id'])[0]
+                dependencies = ApprovedDependencies(operation_history, active_operations,
+                                                    approved, turtle)
             initial_ids = {
                 outcome['candidate_id']
                 for outcome in run.get('initial_candidate_outcomes') or []}
@@ -143,9 +153,9 @@ class DraftReviewPublishMixin:
                 if inactive:
                     inactive_candidates.add(binding['candidate_id'])
                     reason_code = 'ontology_validation_failed'
-                elif any(operation_id in effective_ids for operation_id in missing):
+                elif any(operation_id in dependencies.active for operation_id in missing):
                     reason_code = 'required_operation_rejected'
-                elif any(operation_id in history_ids for operation_id in missing):
+                elif any(operation_id in dependencies.by_id for operation_id in missing):
                     reason_code = 'required_operation_superseded'
                 else:
                     reason_code = 'required_operation_missing'
@@ -286,7 +296,8 @@ class DraftReviewPublishMixin:
         _require_submitted(draft, '收下并发布')
         self._check_current(
             project_id, draft, expected_revision,
-            expected_ontology_id=expected_ontology_id)
+            expected_ontology_id=expected_ontology_id, check_source=False)
+        source_snapshot = self._check_source_current(project_id, draft)
         actor = _text(actor, 'actor')
         idempotency_key = _text(idempotency_key, 'idempotency_key')
         # 发布说明必填（服务端裁决，不是界面上的软提示）：版本记录要能回答
@@ -308,7 +319,8 @@ class DraftReviewPublishMixin:
         operations = self._active_from_history(history)
         report, fingerprint, validated_turtle = self._require_validation(
             project_id, draft, validation_fingerprint,
-            acknowledged_warning_codes, allow_errors=True, operations=operations)
+            acknowledged_warning_codes, allow_errors=True, operations=operations,
+            source_snapshot=source_snapshot)
         decisions = {row['operation_id']: row
                      for row in self._effective_decisions(decision_rows)}
         invalid = [
@@ -360,7 +372,7 @@ class DraftReviewPublishMixin:
             'note': note,
         }
         request['source_effect_plan'] = self._publication_effect_plan(
-            project_id, draft, approved_turtle, approved)
+            project_id, draft, approved_turtle, approved, (history, operations))
         request['client_request_hash'] = self._client_publish_hash(
             project_id, draft_id, expected_revision, expected_ontology_id,
             validation_fingerprint, acknowledged_warning_codes,
@@ -379,35 +391,57 @@ class DraftReviewPublishMixin:
         （规则唯一出处是 ``ontology_operations.operation_risk`` /
         ``is_batch_eligible``，本方法只是把结论整理成可渲染的行）。
         """
+        plan, _, _ = self._review_plan_snapshot(project_id, draft_id)
+        return plan
+
+    def _review_plan_snapshot(self, project_id, draft_id, *, with_evidence=False):
         # Fetch one consistent plan input; do not hold the read transaction
         # while replaying the graph or building the response.
         with self.repository.read_snapshot():
             draft = self.store.get(project_id, draft_id)
             if draft['status'] in FINAL_STATES:
                 raise ValueError('已终结的草案没有审查计划')
-            history, decision_rows = self._history(project_id, draft_id)
-            try:
-                base = self._base_turtle(project_id, draft['base_ontology_id'])
-            except ValueError:
-                base = None
-        operations = self._active_from_history(history)
+            history, decision_rows = self._history(
+                project_id, draft_id, with_evidence=with_evidence)
+            operations = self._active_from_history(history)
+            report = draft.get('validation_report') or {}
+            warning_codes = sorted(self._warning_codes(report))
+            base = None
+            applicable = []
+            needs_overlay = not warning_codes and any(
+                operation.get('risk') == 'low' and _requires_ontology_context(
+                    operation['action'], operation.get('before'), operation.get('after'))
+                for operation in operations)
+            if needs_overlay:
+                try:
+                    applicable = [row for row in operations
+                                  if (row.get('validation') or {}).get('rebase_status') != 'conflict'
+                                  and not (row.get('validation') or {}).get('errors')]
+                    if applicable and not with_evidence:
+                        evidence = self.store.operation_evidence(
+                            project_id, draft_id, [row['id'] for row in applicable])
+                        applicable = [{**row, 'evidence': evidence[row['id']]}
+                                      for row in applicable]
+                    base = self._base_turtle(project_id, draft['base_ontology_id'])
+                except (KeyError, ValueError):
+                    pass
         try:
             # 草案叠加图用于判断"注释指向了停用术语"这类需要本体语境的资格
-            turtle = None if base is None else self._apply_active_overlay(base, operations)
+            ontology = None if base is None else Ontology(base)
+            if ontology is not None and applicable:
+                _apply_operations(ontology, map(_semantic_operation, applicable))
         except ValueError:
-            turtle = None
-        report = draft.get('validation_report') or {}
+            ontology = None
         decisions = {
             row['operation_id']: row
             for row in self._effective_decisions(decision_rows)}
-        blocked_ids = {
-            operation_id
-            for issue in report.get('errors') or []
-            for operation_id in issue.get('operation_ids') or []}
-        has_unscoped_errors = any(
-            not (issue.get('operation_ids') or [])
-            for issue in report.get('errors') or [])
-        warning_codes = sorted(self._warning_codes(report))
+        errors_by_operation = {}
+        has_unscoped_errors = False
+        for issue in report.get('errors') or []:
+            operation_ids = issue.get('operation_ids') or []
+            has_unscoped_errors |= not operation_ids
+            for operation_id in dict.fromkeys(operation_ids):
+                errors_by_operation.setdefault(operation_id, []).append(issue)
         items = []
         for operation in operations:
             decision = decisions.get(operation['id'])
@@ -417,12 +451,13 @@ class DraftReviewPublishMixin:
                 # 操作指纹变了，旧决定不再决定任何东西
                 decision = None
             items.append(self._review_plan_item(
-                operation, decision, report, blocked_ids, has_unscoped_errors,
-                warning_codes, turtle))
+                operation, decision, errors_by_operation.get(operation['id'], []),
+                has_unscoped_errors,
+                warning_codes, ontology))
         counts = {
             name: sum(1 for item in items if item['classification'] == name)
             for name in ('safe', 'manual', 'blocked')}
-        return {
+        plan = {
             'draft_id': draft_id, 'status': draft['status'],
             'revision': draft['revision'],
             'policy_version': self.plan_policy_version,
@@ -441,17 +476,15 @@ class DraftReviewPublishMixin:
                           for item in items],
             }),
         }
+        return plan, draft, (history, decision_rows)
 
-    def _review_plan_item(self, operation, decision, report, blocked_ids,
-                          has_unscoped_errors, warning_codes, turtle):
+    def _review_plan_item(self, operation, decision, operation_errors,
+                          has_unscoped_errors, warning_codes, ontology):
         """把单条操作整理成一行审查计划；分类规则与 decide() 完全一致。"""
         validation = operation.get('validation') or {}
         operation_warnings = list(validation.get('warnings') or [])
-        operation_errors = [
-            issue for issue in report.get('errors') or []
-            if operation['id'] in (issue.get('operation_ids') or [])]
         codes = []
-        blocked = operation['id'] in blocked_ids or has_unscoped_errors
+        blocked = bool(operation_errors) or has_unscoped_errors
         if validation.get('rebase_status') == 'conflict':
             blocked = True
             codes.append('rebase_conflict')
@@ -461,8 +494,8 @@ class DraftReviewPublishMixin:
             classification, batch_eligible = 'blocked', False
         else:
             # 批量资格判定走服务端同一条规则，再叠加"草案级警告"闸门
-            batch_eligible = not warning_codes and is_batch_eligible(
-                operation, ontology=turtle)
+            batch_eligible = (not warning_codes and operation.get('risk') == 'low'
+                              and is_batch_eligible(operation, ontology=ontology))
             if batch_eligible:
                 classification = 'safe'
                 codes.append('low_risk_no_warning')
@@ -557,14 +590,17 @@ class DraftReviewPublishMixin:
             add('base_outdated', '草案基线已不是项目当前本体版本',
                 remediation='重新基线（rebase）并重新校验')
         source_snapshot = None
+        source_error = None
         if not editing and (draft['source_kind'] in {'discovery', 'candidate'}
                             or (draft.get('source_context') or {}).get('intake_bindings')):
             try:
                 source_snapshot = self._source_snapshot(project_id, draft)
             except StaleSource as exc:
+                source_error = exc
                 add('stale_source', str(exc) or '来源快照已变化',
                     remediation='刷新来源快照并重新校验')
-        history, decision_rows = self._history(project_id, draft_id)
+        history, decision_rows = (self._history(project_id, draft_id, with_evidence=False)
+                                  if editing else self._history(project_id, draft_id))
         operations = self._active_from_history(history)
         if not operations and not revert_from:
             # 回退草案没有操作是正常的（它的内容就是那一版），别在这里报"没有有效变更"。
@@ -606,6 +642,8 @@ class DraftReviewPublishMixin:
                 severity='info', remediation='完成变更审核后读取完整发布清单')
         else:
             try:
+                if source_error is not None:
+                    raise source_error
                 report, fingerprint, _ = self._compute_validation(
                     project_id, draft, operations=operations, source_snapshot=source_snapshot)
             except Exception as exc:  # 防御性边界：校验本身不可用时也不能抛给前端
@@ -666,68 +704,14 @@ class DraftReviewPublishMixin:
             self, project_id, draft_id, expected_revision,
             expected_ontology_id, validation_fingerprint, target_iri, action,
             reason, acknowledged_warning_codes, actor):
-        """Decide every undecided operation with this exact target atomically.
-
-        This is an explicit human decision about one definition. Only the
-        unattended batch policy and caller-list cap are bypassed; fingerprints,
-        reasons, blockers, warnings and lifecycle guards still belong to
-        ``_decide``. The caller cannot supply the operation set.
-
-        While the draft is reviewable, a known target with no undecided current
-        operations returns ``already_decided=True`` without advancing revision.
-        Stale requests and final drafts still fail the normal review guards.
-        """
+        """Resolve the current definition and record its decision together."""
         target_iri = _text(target_iri, 'target_iri')
-        actor = _text(actor, 'actor')
         if action not in {'approve', 'reject', 'request_changes'}:
             raise ValueError('unsupported definition decision action')
-        # The nested _decide also validates under this outer transaction.
-        quality_engine = self._prepare_quality_engine()
-        with self.repository.unit_of_work():
-            draft = self.store.get(project_id, draft_id)
-            self._assert_revision(draft, expected_revision)
-            _status_guard(draft, REVIEW_STATES, '做审核决定')
-            _require_submitted(draft, '做审核决定')
-            self._check_current(
-                project_id, draft, expected_revision,
-                expected_ontology_id=expected_ontology_id)
-            self._require_validation(
-                project_id, draft, validation_fingerprint,
-                acknowledged_warning_codes, allow_errors=True, quality_engine=quality_engine)
-            operations = [
-                operation for operation in self._active_operations(project_id, draft_id)
-                if operation.get('target_iri') == target_iri]
-            if not operations:
-                raise ValueError('definition target has no current operations')
-            _, rows = self._history(project_id, draft_id)
-            current_decisions = {
-                row['operation_id']: row for row in self._effective_decisions(rows)}
-            pending = [operation for operation in operations
-                       if not ((decision := current_decisions.get(operation['id']))
-                               and decision.get('action') in {'approve', 'reject'}
-                               and decision.get('operation_fingerprint')
-                               == operation['fingerprint'])]
-            # 「退回继续编辑」作用于该定义的全部当前操作：即使其中一些已经批准/
-            # 拒绝，也要把整份草案退回可编辑态并作废本轮校验；内容没变的操作在
-            # 重新提交后仍保留原决定，改过的操作指纹变化、旧决定自动失效。
-            targets = operations if action == 'request_changes' else pending
-            if targets:
-                decisions = [{
-                    'operation_id': operation['id'],
-                    'operation_fingerprint': operation['fingerprint'],
-                    'action': action, 'reason': reason,
-                } for operation in targets]
-                updated = self._decide(
-                    project_id, draft_id, expected_revision, expected_ontology_id,
-                    validation_fingerprint, decisions, acknowledged_warning_codes,
-                    actor, trusted_definition=True, quality_engine=quality_engine)
-            else:
-                updated = self._preview(project_id, draft)
-            return {'draft': updated, 'definition': {
-                'target_iri': target_iri, 'action': action,
-                'decided': len(targets), 'already_decided': not targets,
-                'operation_ids': [operation['id'] for operation in targets],
-            }}
+        return self._decide(
+            project_id, draft_id, expected_revision, expected_ontology_id,
+            validation_fingerprint, None, acknowledged_warning_codes, actor,
+            definition=(target_iri, action, reason))
 
     def batch_approve(self, project_id, draft_id, expected_revision,
                       expected_ontology_id, validation_fingerprint,
@@ -747,7 +731,8 @@ class DraftReviewPublishMixin:
         ``acknowledged_warning_codes`` 仍然照常校验：草案带警告时集合本来就是空的，
         所以走不到批量写入。
         """
-        plan = self.review_plan(project_id, draft_id)
+        plan, draft, history_rows = self._review_plan_snapshot(
+            project_id, draft_id, with_evidence=True)
         target, skipped = [], []
         for item in plan['items']:
             if item.get('decision') is None:
@@ -766,17 +751,18 @@ class DraftReviewPublishMixin:
         }
         if not target:
             # 没有可批量批准的项不是错误：把"为什么没有"如实回给 UI。
-            return {'draft': self.get(project_id, draft_id), 'batch': summary}
+            return {'draft': self._preview(project_id, draft, history_rows=history_rows),
+                    'batch': summary}
         decisions = [{
             'operation_id': item['operation_id'],
             'operation_fingerprint': item['operation_fingerprint'],
             'action': 'approve',
             'reason': None,
         } for item in target]
-        draft = self.decide(
+        draft = self._decide(
             project_id, draft_id, expected_revision, expected_ontology_id,
             validation_fingerprint, decisions, acknowledged_warning_codes,
-            actor, assisted_batch=True)
+            actor, assisted_batch=True, review_history=(draft['revision'], history_rows))
         return {'draft': draft, 'batch': summary}
 
 
@@ -823,16 +809,18 @@ class DraftReviewPublishMixin:
                     project_id, draft_id, expected_revision,
                     expected_ontology_id, validation_fingerprint,
                     acknowledged_warning_codes, idempotency_key, actor, note))
-        prepared = self.publish_preflight(
-            project_id, draft_id, expected_revision, expected_ontology_id,
-            validation_fingerprint, acknowledged_warning_codes,
-            idempotency_key, actor, note)
+        with log_operation(LOG, '正式发布预检'):
+            prepared = self.publish_preflight(
+                project_id, draft_id, expected_revision, expected_ontology_id,
+                validation_fingerprint, acknowledged_warning_codes,
+                idempotency_key, actor, note)
         if self.publisher is None:
             raise RuntimeError(
                 'atomic ontology publication delegate is not configured')
-        if callable(self.publisher):
-            return self.publisher(**prepared)
-        publish = getattr(self.publisher, 'publish_ontology_draft', None)
-        if publish is None:
-            raise TypeError('publisher must be callable or expose publish_ontology_draft')
-        return publish(**prepared)
+        with log_operation(LOG, '正式发布事务'):
+            if callable(self.publisher):
+                return self.publisher(**prepared)
+            publish = getattr(self.publisher, 'publish_ontology_draft', None)
+            if publish is None:
+                raise TypeError('publisher must be callable or expose publish_ontology_draft')
+            return publish(**prepared)

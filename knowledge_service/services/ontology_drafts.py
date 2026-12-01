@@ -16,14 +16,24 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from contextlib import contextmanager
 import json
+import logging
+from threading import Thread
 from uuid import uuid4
+
 from rdflib import Literal, RDF, RDFS, URIRef
 from rdflib.namespace import OWL
+
+from ..core.logging import log_operation, project_operation
 from ..core.time import utc_now
 from ..repository.ontology_draft_store import OntologyDraftConflict
 from .ontology import Ontology
-from .ontology_operations import (apply_operations, is_batch_eligible, operation_fingerprint, validate_ontology_invariants)
+from .ontology_operations import (
+    apply_operations, is_batch_eligible, operation_fingerprint, replay_operations,
+    validate_ontology_invariants,
+)
 
 from .ontology_drafts_core import (
     VALIDATION_RULE_VERSION, PLAN_POLICY_VERSION, IRREVERSIBLE_ACTIONS, PENDING_STATES, ACCEPTED_STATES, REJECTED_STATES, FINAL_STATES, EDITABLE_STATES, REVIEW_STATES, OPEN_STATES, REVERT_SOURCE, REVERT_WARNING, SUBMITTED_STATES, NEIGHBORHOOD_LINK_LIMIT, ANNOTATION_ACTIONS, OntologyDraftError, RevisionConflict, StaleBase, StaleSource, ValidationChanged, ValidationFailed, BatchNotAllowed, DraftImmutable, _STATUS_LABEL, _STATUS_COPY, _status_guard, _require_submitted, _canonical_json, _fingerprint, _semantic_operation, is_annotation_only, _text, _as_list,
@@ -35,6 +45,8 @@ from .ontology_drafts_review import DraftReviewPublishMixin
 from ..integrations.semantica_ontology import (
     QualityEngineUnavailable, SemanticaOntologyQuality, ontology_payload,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 class OntologyDrafts(
@@ -53,11 +65,34 @@ class OntologyDrafts(
         self.validation_rule_version = _text(
             validation_rule_version, 'validation_rule_version')
         self.plan_policy_version = PLAN_POLICY_VERSION
-        # Keep application construction independent from the optional Semantica
-        # runtime.  The quality gate is required when validation runs, not when
-        # an API/router instance is assembled (discovery adapters may provide a
-        # deliberately minimal ``semantica`` module in tests or deployments).
         self.quality_engine = quality_engine
+        self._quality_warmup = None
+
+    @contextmanager
+    def read_view(self):
+        with self.repository.independent_read_view() as reader:
+            view = OntologyDrafts(reader, validation_rule_version=self.validation_rule_version,
+                                  quality_engine=self.quality_engine)
+            view._quality_warmup = self._quality_warmup
+            yield view
+
+    def start_quality_warmup(self):
+        """Load the optional runtime without delaying the application lifespan."""
+        if self.quality_engine is not None or self._quality_warmup is not None:
+            return
+        warmup = Future()
+        self._quality_warmup = warmup
+
+        def load_engine():
+            try:
+                with log_operation(LOG, 'Semantica 质量引擎预加载'):
+                    engine = SemanticaOntologyQuality()
+            except Exception as exc:
+                warmup.set_exception(exc)
+            else:
+                warmup.set_result(engine)
+
+        Thread(target=load_engine, name='ontology-quality-warmup', daemon=True).start()
 
     # ------------------------------------------------------------------ basics
     def _latest_id(self, project_id):
@@ -157,8 +192,9 @@ class OntologyDrafts(
         return [row for row in cls._effective_from_history(history)
                 if (row.get('validation') or {}).get('rebase_status') != 'no-op']
 
-    def _ontology_for_draft(self, project_id, draft):
-        operations = self._active_operations(project_id, draft['id'])
+    def _ontology_for_draft(self, project_id, draft, *, history=None):
+        operations = (self._active_operations(project_id, draft['id'])
+                      if history is None else self._active_from_history(history))
         turtle = self._base_turtle(project_id, draft['base_ontology_id'])
         return self._apply_active_overlay(turtle, operations), operations
 
@@ -171,8 +207,11 @@ class OntologyDrafts(
             turtle = apply_operations(turtle, map(_semantic_operation, applicable))
         return turtle
 
-    def _preview(self, project_id, draft, *, with_evidence=True, verify=True):
-        if with_evidence:
+    def _preview(self, project_id, draft, *, with_evidence=True, verify=True,
+                 overlay_turtle=None, history_rows=None, include_turtle=True):
+        if history_rows is not None:
+            history, all_decisions = history_rows
+        elif with_evidence:
             history, all_decisions = self._history(project_id, draft['id'])
         else:
             history, all_decisions = self._history(
@@ -190,14 +229,22 @@ class OntologyDrafts(
                       if (row.get('validation') or {}).get('rebase_status')
                       not in {'no-op', 'conflict'}
                       and not (row.get('validation') or {}).get('errors')]
+        ontology = None
         try:
-            turtle = self._base_turtle(project_id, draft.get('base_ontology_id'))
-            if applicable:
-                operations = map(_semantic_operation, applicable)
-                turtle = (apply_operations(turtle, operations, verify=False)
-                          if not verify else apply_operations(turtle, operations))
+            if applicable and overlay_turtle is not None:
+                turtle = overlay_turtle
+            else:
+                turtle = self._base_turtle(project_id, draft.get('base_ontology_id'))
+                if applicable:
+                    ontology = replay_operations(
+                        turtle, map(_semantic_operation, applicable), verify=verify)
+                    if include_turtle:
+                        turtle = ontology.graph.serialize(format='turtle')
         except ValueError:
             turtle = self._base_turtle(project_id, draft.get('base_ontology_id'))
+            ontology = None
+        if ontology is None and turtle.strip():
+            ontology = Ontology(turtle)
         batches = []
         context = draft.get('source_context') or {}
         for binding in context.get('intake_bindings') or []:
@@ -213,7 +260,7 @@ class OntologyDrafts(
             'associated_knowledge': {
                 'selected': len({x for batch in batches for x in batch['candidate_ids']}),
                 'per_batch': batches},
-            'ontology': Ontology(turtle).summary() if turtle.strip() else {
+            'ontology': ontology.summary() if ontology is not None else {
                 'classes': [], 'relations': [], 'attributes': [], 'triples': 0},
         }
 
@@ -229,12 +276,13 @@ class OntologyDrafts(
         return references
 
     @staticmethod
-    def _candidate(document, candidate_id):
+    def _source_candidates(document):
         metadata = document.get('metadata') or {}
-        candidates = [*(metadata.get('review_candidates') or []),
-                      *(metadata.get('discovery_candidates') or [])]
-        return next((item for item in candidates
-                     if item.get('id') == candidate_id), None)
+        by_id = {}
+        for field in ('review_candidates', 'discovery_candidates'):
+            for candidate in metadata.get(field) or []:
+                by_id.setdefault(candidate.get('id'), candidate)
+        return by_id
 
     def _current_source_document(self, project_id, document_id):
         """Read the unsuperseded source revision without a wall-clock race."""
@@ -247,22 +295,31 @@ class OntologyDrafts(
 
     def _source_snapshot(self, project_id, draft, *, require_current=True):
         context = draft.get('source_context') or {}
+        documents, candidate_indexes, fingerprints = {}, {}, {}
         if require_current and context.get('intake_bindings'):
-            from .ontology_intake import assert_intake_sources, intake_run_ids
-            assert_intake_sources(self.repository, project_id, context)
-            for run_id in intake_run_ids(context):
-                run = self.repository.get_discovery_run(project_id, run_id)
+            from .ontology_intake import assert_intake_sources
+            for run in assert_intake_sources(self.repository, project_id, context):
                 references = run.get('source_documents')
                 if not isinstance(references, list):
                     raise StaleSource('关联候选缺少不可变来源快照，请重新核对绑定')
                 # Rebase may refresh draft-level refs; it cannot silently
                 # change the frozen fact scope of an immutable intake run.
-                self._source_snapshot(project_id, {'source_context': {'documents': references}})
+                self._source_reference_snapshots(
+                    project_id, self._source_references({'documents': references}),
+                    require_current, documents, candidate_indexes, fingerprints)
+        return self._source_reference_snapshots(
+            project_id, self._source_references(context), require_current,
+            documents, candidate_indexes, fingerprints)
+
+    def _source_reference_snapshots(self, project_id, references, require_current,
+                                    documents, candidate_indexes, fingerprints):
         snapshots = []
-        for reference in self._source_references(context):
+        for reference in references:
             document_id = reference.get('document_id') or reference.get('id')
             try:
-                document = self._current_source_document(project_id, document_id)
+                if document_id not in documents:
+                    documents[document_id] = self._current_source_document(project_id, document_id)
+                document = documents[document_id]
             except KeyError as exc:
                 if require_current:
                     raise StaleSource(
@@ -287,23 +344,27 @@ class OntologyDrafts(
             candidate_ids = reference.get('candidate_ids') or []
             if reference.get('candidate_id'):
                 candidate_ids = [*candidate_ids, reference['candidate_id']]
+            if candidate_ids and document_id not in candidate_indexes:
+                candidate_indexes[document_id] = self._source_candidates(document)
+            statuses = reference.get('candidate_statuses') or {}
+            expected_fingerprints = reference.get('candidate_fingerprints') or {}
             candidates = []
             for candidate_id in candidate_ids:
-                candidate = self._candidate(document, candidate_id)
+                candidate = candidate_indexes[document_id].get(candidate_id)
                 if candidate is None:
                     if require_current:
                         raise StaleSource(
                             f'source candidate {candidate_id!r} no longer exists')
                     continue
-                expected_status = reference.get('expected_candidate_status')
-                statuses = reference.get('candidate_statuses') or {}
-                expected_status = statuses.get(candidate_id, expected_status)
+                expected_status = statuses.get(candidate_id, reference.get('expected_candidate_status'))
                 if (require_current and expected_status is not None
                         and candidate.get('status') != expected_status):
                     raise StaleSource(
                         f'source candidate {candidate_id!r} status changed')
-                expected_fingerprints = reference.get('candidate_fingerprints') or {}
-                actual_fingerprint = _fingerprint(candidate)
+                key = document_id, candidate_id
+                if key not in fingerprints:
+                    fingerprints[key] = _fingerprint(candidate)
+                actual_fingerprint = fingerprints[key]
                 if (require_current and expected_fingerprints.get(candidate_id)
                         and expected_fingerprints[candidate_id] != actual_fingerprint):
                     raise StaleSource(
@@ -465,19 +526,15 @@ class OntologyDrafts(
         # 的判据会让刚提交的请求被当成"还没提交"，收件箱直接把它弹回编辑台。
         if not draft.get('submitted_at'):
             return 'editing'
-        operations = self._active_operations(project_id, draft['id'])
+        history, decision_rows = self._history(project_id, draft['id'], with_evidence=False)
+        operations = self._active_from_history(history)
         if not operations:
             return 'editing'
-        _, decision_rows = self._history(project_id, draft['id'])
-        decided = set()
-        for row in self._effective_decisions(decision_rows):
-            if row.get('action') not in {'approve', 'reject'}:
-                continue
-            operation = next((item for item in operations
-                              if item['id'] == row.get('operation_id')), None)
-            if operation and row.get('operation_fingerprint') == operation['fingerprint']:
-                decided.add(operation['id'])
-        if all(operation['id'] in decided for operation in operations):
+        decisions = {row['operation_id']: row for row in self._effective_decisions(decision_rows)}
+        if all((row := decisions.get(operation['id'])) is not None
+               and row.get('action') in {'approve', 'reject'}
+               and row.get('operation_fingerprint') == operation['fingerprint']
+               for operation in operations):
             return 'settled'
         return 'reviewing'
 
@@ -524,14 +581,19 @@ class OntologyDrafts(
                     'current_ontology_id': latest,
                     'draft': draft,
                 })
-        if check_source and (draft['source_kind'] in {'discovery', 'candidate'}
-                             or (draft.get('source_context') or {}).get('intake_bindings')):
+        if check_source:
+            self._check_source_current(project_id, draft)
+        return latest
+
+    def _check_source_current(self, project_id, draft):
+        if (draft['source_kind'] in {'discovery', 'candidate'}
+                or (draft.get('source_context') or {}).get('intake_bindings')):
             try:
-                self._source_snapshot(project_id, draft)
+                return self._source_snapshot(project_id, draft)
             except StaleSource as exc:
                 self._mark_stale(
-                    project_id, draft, expected_revision, 'stale_source', exc)
-        return latest
+                    project_id, draft, draft['revision'], 'stale_source', exc)
+        return None
 
     # --------------------------------------------------------------- lifecycle
     @staticmethod
@@ -582,7 +644,8 @@ class OntologyDrafts(
         # structure, so read without evidence and skip fingerprint re-hashing
         # on this display path (writes still verify).
         result = self._preview(project_id, self.store.get(project_id, draft_id),
-                               with_evidence=not canvas, verify=not canvas)
+                               with_evidence=not canvas, verify=not canvas,
+                               include_turtle=not canvas)
         if canvas:
             result = {key: value for key, value in result.items()
                       if key not in {'source_context', 'draft', 'turtle'}}
@@ -617,14 +680,11 @@ class OntologyDrafts(
         ``reason`` 是给用户看的"下一步"，不是给日志看的：只写当前真正该做的那一步，
         不要并列两条互相指向（否则会把用户指去点另一个同样进不去的门）。
         """
-        drafts = self.store.list(project_id)
-        selected = None
-        if draft_id:
-            selected = next((item for item in drafts if item['id'] == draft_id), None)
+        draft_count, open_draft_count, selected = self.store.stage_inputs(project_id, draft_id)
         status = selected['status'] if selected else None
         label = _STATUS_LABEL.get(status, status or '') if status else ''
         has_draft = selected is not None
-        has_drafts = has_draft or bool(drafts)
+        has_drafts = bool(draft_count)
         # 终态（已收下 / 已驳回）是"只读账本"：只有「发现」还能进，理由指向真正能干活的地方。
         terminal = bool(has_draft and status in FINAL_STATES)
         if terminal:
@@ -635,8 +695,7 @@ class OntologyDrafts(
         else:
             terminal_reason = ''
         # 「待处理」＝请求还没收下也没驳回 —— 只有这种草案能改、能处理。
-        open_drafts = [draft for draft in drafts if draft['status'] in PENDING_STATES]
-        has_open_draft = bool(open_drafts)
+        has_open_draft = bool(open_draft_count)
         editable_selected = bool(has_draft and status in PENDING_STATES)
         # 这两件都是**推导**，不是状态：细分阶段（还没提交/待逐条处理/全部有决定）与
         # 「要不要先重新基线」。只对选中的那份算，避免为列表里每一份都读一遍决定。
@@ -701,8 +760,8 @@ class OntologyDrafts(
         return {
             'project_id': project_id,
             'draft_id': selected['id'] if selected else None,
-            'draft_count': len(drafts),
-            'open_draft_count': len(open_drafts),
+            'draft_count': draft_count,
+            'open_draft_count': open_draft_count,
             'status': status,
             'status_label': label or None,
             'status_copy': _STATUS_COPY.get(status) if status else None,
@@ -762,7 +821,8 @@ class OntologyDrafts(
             return {'kind': 'review', 'label': '去收件箱逐条处理', 'stage': 'review',
                     'enabled': True,
                     'title': '进入收件箱：逐条收下或不收；全部有决定后会自动发布'}
-        changes = len(self._active_operations(project_id, draft['id']))
+        history, _ = self._history(project_id, draft['id'], with_evidence=False)
+        changes = len(self._active_from_history(history))
         return {'kind': 'design', 'label': '去本体建模层改这份草案', 'stage': 'review',
                 'enabled': True,
                 'title': (f'这份草案还在编辑中（修订 {revision}，{changes} 条变更）：'
@@ -770,6 +830,7 @@ class OntologyDrafts(
                           else '这份草案还没有变更：去「本体建模层」补变更，或驳回它')}
 
 
+    @project_operation(LOG, '创建本体草案')
     def create(self, project_id, base_ontology_id_or_none=None, source='manual',
                title=None, actor=None, *, source_context=None, summary='',
                base_ontology_id=None):
@@ -899,11 +960,17 @@ class OntologyDrafts(
                 existing.add(encoded)
 
     def _prepare_quality_engine(self):
-        # Only initialize the runtime here; never read draft data or run a check.
-        # Carry an unavailable engine into the normal validation report, without
-        # retrying its import inside the transaction or caching failures across requests.
+        if self.quality_engine is not None:
+            return self.quality_engine
+        warmup = self._quality_warmup
+        if warmup is not None:
+            try:
+                return warmup.result()
+            except QualityEngineUnavailable:
+                # A failed preload must not prevent the usual on-demand recovery.
+                self._quality_warmup = None
         try:
-            return self.quality_engine or SemanticaOntologyQuality()
+            return SemanticaOntologyQuality()
         except QualityEngineUnavailable as exc:
             return exc
 
@@ -919,11 +986,11 @@ class OntologyDrafts(
             'issues': [], 'error': 'not_run',
         }
         try:
-            candidate_turtle = apply_operations(candidate_turtle, [
+            candidate_ontology = replay_operations(candidate_turtle, [
                 _semantic_operation(row) for row in operations
                 if (row.get('validation') or {}).get('rebase_status') != 'conflict'
                 and not (row.get('validation') or {}).get('errors')])
-            candidate_ontology = Ontology(candidate_turtle)
+            candidate_turtle = candidate_ontology.graph.serialize(format='turtle')
             graph_report = validate_ontology_invariants(candidate_ontology)
             errors.extend(graph_report.get('errors') or [])
             overlay_warnings, overlay_info = self._overlay_dependency_issues(
@@ -932,7 +999,7 @@ class OntologyDrafts(
             self._extend_unique(info, overlay_info)
             try:
                 if quality_engine is None:
-                    quality_engine = self.quality_engine or SemanticaOntologyQuality()
+                    quality_engine = self._prepare_quality_engine()
                 if isinstance(quality_engine, QualityEngineUnavailable):
                     raise quality_engine
                 semantica_quality = quality_engine.check(
@@ -973,7 +1040,7 @@ class OntologyDrafts(
                       if row.get('kind') in {'entity', 'relation', 'attribute'}]
             historical['checked_records'] = len(formal)
             if formal:
-                historical_report = Ontology(candidate_turtle).validate_timeline(formal)
+                historical_report = candidate_ontology.validate_timeline(formal)
                 if not historical_report.get('conforms'):
                     historical['nonconforming_records'] = len(
                         historical_report.get('errors') or [])
@@ -993,7 +1060,13 @@ class OntologyDrafts(
             'semantica_quality': semantica_quality,
         }
         if source_snapshot is None:
-            source_snapshot = self._source_snapshot(project_id, draft)
+            try:
+                source_snapshot = self._source_snapshot(project_id, draft)
+            except StaleSource as exc:
+                if (draft.get('source_kind') in {'discovery', 'candidate'}
+                        or (draft.get('source_context') or {}).get('intake_bindings')):
+                    self._mark_stale(project_id, draft, draft['revision'], 'stale_source', exc)
+                raise
         fingerprint = _fingerprint({
             'rule_version': self.validation_rule_version,
             'base_ontology_id': draft['base_ontology_id'],
@@ -1003,18 +1076,21 @@ class OntologyDrafts(
         })
         return report, fingerprint, candidate_turtle
 
+    @project_operation(LOG, '校验本体草案')
     def validate(self, project_id, draft_id, expected_revision):
         draft = self.store.get(project_id, draft_id)
         self._assert_revision(draft, expected_revision)
         _status_guard(draft, OPEN_STATES, '重新校验')
-        self._check_current(project_id, draft, expected_revision)
+        self._check_current(project_id, draft, expected_revision, check_source=False)
         quality_engine = self._prepare_quality_engine()
         with self.repository.unit_of_work():
             draft = self.store.get(project_id, draft_id)
             self._assert_revision(draft, expected_revision)
-            self._check_current(project_id, draft, expected_revision)
-            report, fingerprint, _ = self._compute_validation(
-                project_id, draft, quality_engine=quality_engine)
+            self._check_current(project_id, draft, expected_revision, check_source=False)
+            history_rows = self._history(project_id, draft_id)
+            report, fingerprint, turtle = self._compute_validation(
+                project_id, draft, operations=self._active_from_history(history_rows[0]),
+                quality_engine=quality_engine)
             # validated_at＝“校验通过”的落点（迁移 0004）：待处理的草案、校验无阻断错误才写入。
             # A3 之前这里认 submitted（状态里的一档）；现在 submitted 并进 pending，
             # 判据自然变成「待处理」—— 也就是说"提交过没有"由 validated_at 与
@@ -1025,19 +1101,20 @@ class OntologyDrafts(
                 'validation_fingerprint': fingerprint,
                 'validated_at': utc_now() if validated else None,
             })
-        return self._preview(project_id, updated)
+        return self._preview(project_id, updated, overlay_turtle=turtle, history_rows=history_rows)
 
+    @project_operation(LOG, '提交本体草案审核')
     def submit(self, project_id, draft_id, expected_revision):
         draft = self.store.get(project_id, draft_id)
         self._assert_revision(draft, expected_revision)
         _status_guard(draft, EDITABLE_STATES, '提交审核')
-        self._check_current(project_id, draft, expected_revision)
+        self._check_current(project_id, draft, expected_revision, check_source=False)
         quality_engine = self._prepare_quality_engine()
         with self.repository.unit_of_work():
             draft = self.store.get(project_id, draft_id)
             self._assert_revision(draft, expected_revision)
             _status_guard(draft, EDITABLE_STATES, '提交审核')
-            self._check_current(project_id, draft, expected_revision)
+            self._check_current(project_id, draft, expected_revision, check_source=False)
             history, decision_rows = self._history(project_id, draft_id)
             active = self._active_from_history(history)
             # 回退草案可以**零变更**：它的内容就是那一版的结构，"回退"本身就是这次提交的
@@ -1047,17 +1124,8 @@ class OntologyDrafts(
             if not active and not self._revert_base(project_id, draft):
                 raise ValidationFailed(
                     'a draft must contain at least one effective operation')
-            report, fingerprint, _ = self._compute_validation(
+            report, fingerprint, turtle = self._compute_validation(
                 project_id, draft, operations=active, quality_engine=quality_engine)
-            current_ids = {row['id'] for row in active}
-            retained = {
-                row['operation_id']: row
-                for row in self._effective_decisions(decision_rows)
-                if row['operation_id'] in current_ids
-                and row['action'] in {'approve', 'reject'}
-                and row['operation_fingerprint'] == next(
-                    (operation['fingerprint'] for operation in active
-                     if operation['id'] == row['operation_id']), None)}
             # A3：提交**不改状态**（草案仍然是「待处理」）。提交做的事只有一件 ——
             # 冻结这一轮的快照：写报告与指纹、并要求重新校验（validated_at 清空）。
             # 旧代码在这里根据已保留的决定把状态推到 reviewed / closed，那是把
@@ -1070,7 +1138,8 @@ class OntologyDrafts(
                 # 提交本身就会把上一次的"校验通过"作废）。
                 'submitted_at': utc_now(),
             })
-        return self._preview(project_id, updated)
+        return self._preview(project_id, updated, overlay_turtle=turtle,
+                             history_rows=(history, decision_rows))
 
     # ---------------------------------------------------------------- decisions
     @staticmethod
@@ -1107,155 +1176,153 @@ class OntologyDrafts(
             validation_fingerprint, decisions, acknowledged_warning_codes,
             actor, assisted_batch=assisted_batch)
 
+    @project_operation(LOG, '审核或发布本体草案')
     def _decide(self, project_id, draft_id, expected_revision,
                 expected_ontology_id, validation_fingerprint, decisions,
                 acknowledged_warning_codes, actor, *, assisted_batch=False,
-                trusted_definition=False, quality_engine=None):
-        draft = self.store.get(project_id, draft_id)
-        self._assert_revision(draft, expected_revision)
-        _status_guard(draft, REVIEW_STATES, '做审核决定')
-        # A3：状态里没有"已提交"这一档了，但"提交审核"仍然是一道门 ——
-        # 没提交过的请求没有冻结的变更集合，直接收下等于把流程里的一步删掉。
-        _require_submitted(draft, '做审核决定')
-        self._check_current(
-            project_id, draft, expected_revision,
-            expected_ontology_id=expected_ontology_id)
+                definition=None, review_history=None):
         actor = _text(actor, 'actor')
-        proposed = _as_list(decisions, 'decisions')
-        # The cap bounds caller-supplied lists. Both larger server-selected
-        # paths remain atomic and retain every individual decision guard.
-        if not proposed or (not assisted_batch and not trusted_definition
-                            and len(proposed) > 100):
-            raise BatchNotAllowed('a decision request must contain 1..100 decisions')
-        if quality_engine is None:
-            quality_engine = self._prepare_quality_engine()
-        report, _, turtle = self._require_validation(
-            project_id, draft, validation_fingerprint,
-            acknowledged_warning_codes, allow_errors=True, quality_engine=quality_engine)
-        operations = {row['id']: row for row in self._active_operations(
-            project_id, draft_id)}
-        _, previous_rows = self._history(project_id, draft_id)
-        latest_decisions = {
-            row['operation_id']: row
-            for row in self._effective_decisions(previous_rows)}
-        previous = {
-            row['operation_id']: row
-            for row in latest_decisions.values()
-            if row.get('action') in {'approve', 'reject'}
-            and row.get('operation_id') in operations
-            and row.get('operation_fingerprint') == operations[
-                row['operation_id']]['fingerprint']
-        }
-        blocked_ids = {
-            operation_id
-            for issue in report.get('errors') or []
-            for operation_id in issue.get('operation_ids') or []}
-        has_unscoped_errors = any(
-            not (issue.get('operation_ids') or [])
-            for issue in report.get('errors') or [])
-        warning_codes = self._warning_codes(report)
-        if len(proposed) > 1 and not trusted_definition:
-            # 批量决定有两条通道，判据都在服务端：
-            # ① 默认（严格）：只允许「服务端判定低风险 + 草案无警告」的批准；
-            # ② assisted_batch=True（工作台「一键批准」）：允许「可批准且不需要写理由」的
-            #    中风险变更 —— 阻断项、高风险项、草案带警告时的全部变更仍然一条都不放行。
-            # 任何一条不满足就整批拒绝，绝不产生"批了一半"的决定。
-            def batch_allowed(item):
-                operation = operations.get(item.get('operation_id'))
-                if item.get('action') != 'approve' or operation is None:
-                    return False
-                if not assisted_batch:
-                    return (is_batch_eligible(operation, ontology=turtle)
-                            and not warning_codes)
-                if operation['id'] in blocked_ids or has_unscoped_errors:
-                    return False
-                return not warning_codes and operation.get('risk') != 'high'
-
-            if not all(batch_allowed(item) for item in proposed):
-                raise BatchNotAllowed(
-                    '批量决定包含不可批量的变更：阻断项、高风险项或需要写理由的变更必须逐条处理')
-        saved = []
-        for item in proposed:
-            if not isinstance(item, dict):
-                raise ValueError('each decision must be an object')
-            operation = operations.get(item.get('operation_id'))
-            if operation is None:
-                raise ValueError('decision operation is not current')
-            if item.get('operation_fingerprint') != operation['fingerprint']:
-                raise ValidationChanged('decision operation fingerprint changed')
-            action = item.get('action')
-            if action not in {'approve', 'reject', 'request_changes'}:
-                raise ValueError('unsupported decision action')
-            if (action == 'approve'
-                    and (operation['id'] in blocked_ids or has_unscoped_errors)):
-                raise ValidationFailed(
-                    'blocking operations cannot be approved',
-                    details={'report': report, 'operation_id': operation['id']})
-            reason = item.get('reason')
-            if action in {'reject', 'request_changes'}:
-                reason = _text(reason, 'reason')
-            if action == 'approve' and operation['risk'] == 'high':
-                reason = _text(reason, 'reason')
-            if action == 'approve' and warning_codes:
-                reason = _text(reason, 'reason')
-            saved.append({
-                'id': item.get('id') or str(uuid4()),
-                'operation_id': operation['id'],
-                'operation_fingerprint': operation['fingerprint'],
-                'action': action, 'reason': reason, 'actor': actor,
-                'supersedes_decision_id': (
-                    latest_decisions.get(operation['id']) or {}).get('id'),
-            })
+        quality_engine = self._prepare_quality_engine()
         with self.repository.unit_of_work():
-            locked = self.store.get(project_id, draft_id)
-            self._assert_revision(locked, expected_revision)
-            _status_guard(locked, REVIEW_STATES, '做审核决定',
-                          '先在「设计」阶段点「提交审核」冻结变更集合。')
+            draft = self.store.get(project_id, draft_id)
+            self._assert_revision(draft, expected_revision)
+            _status_guard(draft, REVIEW_STATES, '做审核决定')
+            _require_submitted(draft, '做审核决定')
             self._check_current(
-                project_id, locked, expected_revision,
-                expected_ontology_id=expected_ontology_id)
-            self._require_validation(
-                project_id, locked, validation_fingerprint,
-                acknowledged_warning_codes, allow_errors=True, quality_engine=quality_engine)
-            # A3：这条保护以前挂在 reviewed 状态上（"已审核的草案不能再改决定，要重审先要求调整"）。
-            # 状态收窄成三种之后由**推导**承担：每条活跃变更都已有当前决定 ＝ 这份请求已经
-            # 可以收下了，此时再改决定必须先「退回继续编辑」（request_changes），否则就是
-            # 绕过"冻结快照"那道门（改一下变更、旧决定照样有效）。
-            locked_operations = self._active_operations(project_id, draft_id)
-            _, locked_rows = self._history(project_id, draft_id)
-            locked_decisions = {
-                row['operation_id']: row
-                for row in self._effective_decisions(locked_rows)}
-            settled = bool(locked_operations) and all(
-                (row := locked_decisions.get(operation['id'])) is not None
-                and row.get('action') in {'approve', 'reject'}
-                and row.get('operation_fingerprint') == operation['fingerprint']
-                for operation in locked_operations)
-            if settled and not any(
-                    item.get('action') == 'request_changes' for item in proposed):
-                raise DraftImmutable(
-                    '全部变更都已经有决定了，不能做审核决定；要重审请先在「本体建模层」'
-                    '点「退回继续编辑」，改完重新提交并校验。',
-                    details={'status': locked['status'], 'pending_phase': 'settled',
-                             'draft_id': draft_id})
-            self.store.append_decisions(project_id, draft_id, saved)
-            combined = {**previous}
-            combined.update({
-                row['operation_id']: row for row in saved
-                if row['action'] in {'approve', 'reject'}})
-            # 决定不再把状态在 editing/submitted/reviewed 之间推来推去，只有
-            # **一种决定会改状态**：退回继续编辑（下面是 request_changes）。
-            # 审核不通过（全部不批准）不再自动进入终态：审核人应当能把这轮
-            # 决定退回编辑继续修改，只有显式「关闭草案」才标记为已驳回。
-            # 否则「全部不批准」等于把草案锁死，用户只能重开一份新草案。
-            request_changes = any(row['action'] == 'request_changes' for row in saved)
-            updated = self._cas(project_id, draft_id, expected_revision, {
-                'status': 'pending',
-                # 退回继续编辑＝这一轮的校验作废（改了东西就不能拿旧报告去发布）
-                **({'validation_report': None, 'validation_fingerprint': None,
-                    'submitted_at': None} if request_changes else {}),
-            })
-        return self._preview(project_id, updated)
+                project_id, draft, expected_revision,
+                expected_ontology_id=expected_ontology_id, check_source=False)
+            # The review projection was captured at one revision. The write
+            # guards and final CAS still check that revision independently.
+            history, decision_rows = (
+                review_history[1]
+                if review_history is not None and review_history[0] == draft['revision']
+                else self._history(project_id, draft_id))
+            active = self._active_from_history(history)
+            operations = {row['id']: row for row in active}
+            latest_decisions = {row['operation_id']: row
+                                for row in self._effective_decisions(decision_rows)}
+            report, _, turtle = self._require_validation(
+                project_id, draft, validation_fingerprint, acknowledged_warning_codes,
+                allow_errors=True, quality_engine=quality_engine, operations=active)
+
+            if definition is not None:
+                target_iri, action, reason = definition
+                targets = [operation for operation in active if operation['target_iri'] == target_iri]
+                if not targets:
+                    raise ValueError('definition target has no current operations')
+                if action != 'request_changes':
+                    targets = [operation for operation in targets
+                               if not ((decision := latest_decisions.get(operation['id']))
+                                       and decision['action'] in {'approve', 'reject'}
+                                       and decision['operation_fingerprint'] == operation['fingerprint'])]
+                proposed = [{'operation_id': operation['id'],
+                             'operation_fingerprint': operation['fingerprint'],
+                             'action': action, 'reason': reason} for operation in targets]
+            else:
+                proposed = _as_list(decisions, 'decisions')
+                if not proposed or (not assisted_batch and len(proposed) > 100):
+                    raise BatchNotAllowed('a decision request must contain 1..100 decisions')
+
+            updated = draft
+            if proposed:
+                blocked_ids = {
+                    operation_id
+                    for issue in report.get('errors') or []
+                    for operation_id in issue.get('operation_ids') or []}
+                has_unscoped_errors = any(
+                    not (issue.get('operation_ids') or [])
+                    for issue in report.get('errors') or [])
+                warning_codes = self._warning_codes(report)
+                if len(proposed) > 1 and definition is None:
+                    # 批量决定有两条通道，判据都在服务端：
+                    # ① 默认（严格）：只允许「服务端判定低风险 + 草案无警告」的批准；
+                    # ② assisted_batch=True（工作台「一键批准」）：允许「可批准且不需要写理由」的
+                    #    中风险变更 —— 阻断项、高风险项、草案带警告时的全部变更仍然一条都不放行。
+                    # 任何一条不满足就整批拒绝，绝不产生"批了一半"的决定。
+                    def batch_allowed(item):
+                        operation = operations.get(item.get('operation_id'))
+                        if item.get('action') != 'approve' or operation is None:
+                            return False
+                        if not assisted_batch:
+                            return (is_batch_eligible(operation, ontology=turtle)
+                                    and not warning_codes)
+                        if operation['id'] in blocked_ids or has_unscoped_errors:
+                            return False
+                        return not warning_codes and operation.get('risk') != 'high'
+
+                    if not all(batch_allowed(item) for item in proposed):
+                        raise BatchNotAllowed(
+                            '批量决定包含不可批量的变更：阻断项、高风险项或需要写理由的变更必须逐条处理')
+                saved = []
+                for item in proposed:
+                    if not isinstance(item, dict):
+                        raise ValueError('each decision must be an object')
+                    operation = operations.get(item.get('operation_id'))
+                    if operation is None:
+                        raise ValueError('decision operation is not current')
+                    if item.get('operation_fingerprint') != operation['fingerprint']:
+                        raise ValidationChanged('decision operation fingerprint changed')
+                    action = item.get('action')
+                    if action not in {'approve', 'reject', 'request_changes'}:
+                        raise ValueError('unsupported decision action')
+                    if (action == 'approve'
+                            and (operation['id'] in blocked_ids or has_unscoped_errors)):
+                        raise ValidationFailed(
+                            'blocking operations cannot be approved',
+                            details={'report': report, 'operation_id': operation['id']})
+                    reason = item.get('reason')
+                    if action in {'reject', 'request_changes'}:
+                        reason = _text(reason, 'reason')
+                    if action == 'approve' and operation['risk'] == 'high':
+                        reason = _text(reason, 'reason')
+                    if action == 'approve' and warning_codes:
+                        reason = _text(reason, 'reason')
+                    saved.append({
+                        'id': item.get('id') or str(uuid4()),
+                        'operation_id': operation['id'],
+                        'operation_fingerprint': operation['fingerprint'],
+                        'action': action, 'reason': reason, 'actor': actor,
+                        'supersedes_decision_id': (
+                            latest_decisions.get(operation['id']) or {}).get('id'),
+                    })
+                # A3：这条保护以前挂在 reviewed 状态上（"已审核的草案不能再改决定，要重审先要求调整"）。
+                # 状态收窄成三种之后由**推导**承担：每条活跃变更都已有当前决定 ＝ 这份请求已经
+                # 可以收下了，此时再改决定必须先「退回继续编辑」（request_changes），否则就是
+                # 绕过"冻结快照"那道门（改一下变更、旧决定照样有效）。
+                settled = bool(active) and all(
+                    (row := latest_decisions.get(operation['id'])) is not None
+                    and row.get('action') in {'approve', 'reject'}
+                    and row.get('operation_fingerprint') == operation['fingerprint']
+                    for operation in active)
+                if settled and not any(
+                        item.get('action') == 'request_changes' for item in proposed):
+                    raise DraftImmutable(
+                        '全部变更都已经有决定了，不能做审核决定；要重审请先在「本体建模层」'
+                        '点「退回继续编辑」，改完重新提交并校验。',
+                        details={'status': draft['status'], 'pending_phase': 'settled',
+                                 'draft_id': draft_id})
+                decision_rows = [*decision_rows, *self.store.append_decisions(project_id, draft_id, saved)]
+                # 决定不再把状态在 editing/submitted/reviewed 之间推来推去，只有
+                # **一种决定会改状态**：退回继续编辑（下面是 request_changes）。
+                # 审核不通过（全部不批准）不再自动进入终态：审核人应当能把这轮
+                # 决定退回编辑继续修改，只有显式「关闭草案」才标记为已驳回。
+                # 否则「全部不批准」等于把草案锁死，用户只能重开一份新草案。
+                request_changes = any(row['action'] == 'request_changes' for row in saved)
+                updated = self._cas(project_id, draft_id, expected_revision, {
+                    'status': 'pending',
+                    # 退回继续编辑＝这一轮的校验作废（改了东西就不能拿旧报告去发布）
+                    **({'validation_report': None, 'validation_fingerprint': None,
+                        'submitted_at': None} if request_changes else {}),
+                })
+        preview = self._preview(project_id, updated, overlay_turtle=turtle,
+                                history_rows=(history, decision_rows))
+        if definition is None:
+            return preview
+        return {'draft': preview, 'definition': {
+            'target_iri': target_iri, 'action': definition[1],
+            'decided': len(proposed), 'already_decided': not proposed,
+            'operation_ids': [item['operation_id'] for item in proposed],
+        }}
 
     def close(self, project_id, draft_id, expected_revision, actor, reason):
         actor, reason = _text(actor, 'actor'), _text(reason, 'reason')
@@ -1339,6 +1406,7 @@ class OntologyDrafts(
             return json.loads(_canonical_json(old))
         return None
 
+    @project_operation(LOG, '更新本体草案基线')
     def rebase(self, project_id, draft_id, expected_revision,
                expected_ontology_id):
         draft = self.store.get(project_id, draft_id)

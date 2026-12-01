@@ -6,6 +6,7 @@
   const CARD_WIDTH=280,COLUMN_GAP=100,ROW_GAP=28,MARGIN=36,HEADER=100,TEXT_WIDTH=CARD_WIDTH-36;
   const FONT_FAMILY='Microsoft YaHei, PingFang SC, Arial, sans-serif';
   const MAX_DIMENSION=8192,MAX_PIXELS=16000000;
+  const EDGE_COLOR='#8aada7';
   const xml=value=>Array.from(String(value??'')).filter(char=>{
     const code=char.codePointAt(0);
     return code===9||code===10||code===13||(code>=32&&code<=0xd7ff)||(code>=0xe000&&code<=0xfffd)||code>=0x10000;
@@ -74,7 +75,7 @@
     const description=`已加载 ${count} 个节点${truncated?' · 部分结果':''}`;
     const parts=[`<?xml version="1.0" encoding="UTF-8"?>`,
       `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-labelledby="diagram-title diagram-description">`,
-      '<title id="diagram-title">实体关系脑图</title>',`<desc id="diagram-description">${xml(description)}；脑图路径不表示关系方向</desc>`,
+      '<title id="diagram-title">实体关系脑图</title>',`<desc id="diagram-description">${xml(description)}；箭头指向关系客体</desc>`,
       `<rect width="${width}" height="${height}" fill="#ffffff"/>`,
       `<g font-family="${FONT_FAMILY}">`,
       `<text x="${MARGIN}" y="38" font-size="22" font-weight="700" fill="#173f3d">实体关系脑图</text>`,
@@ -83,7 +84,17 @@
       if(record.parent===null)continue;
       const parent=byId.get(record.parent),x1=parent.x+CARD_WIDTH,y1=parent.y+parent.height/2,x2=record.x,y2=record.y+record.height/2;
       const bend=(x1+x2)/2;
-      parts.push(`<path data-edge-from="${xml(parent.node.id)}" data-edge-to="${xml(record.node.id)}" d="M${x1} ${y1} C${bend} ${y1} ${bend} ${y2} ${x2} ${y2}" fill="none" stroke="#b6cfcc" stroke-width="1.6"/>`);
+      const incoming=record.node.direction==='incoming',directed=incoming||record.node.direction==='outgoing';
+      const from=xml(incoming?record.node.id:parent.node.id),to=xml(incoming?parent.node.id:record.node.id);
+      const edge=`data-edge-from="${from}" data-edge-to="${to}"`;
+      parts.push(`<path ${edge} d="M${x1} ${y1} C${bend} ${y1} ${bend} ${y2} ${x2} ${y2}" fill="none" stroke="${EDGE_COLOR}" stroke-width="1.6"/>`);
+      if(directed){
+        const t=incoming?.02:.98,s=1-t;
+        const x=s**3*x1+3*s*t*bend+t**3*x2,y=y1+t*t*(3-2*t)*(y2-y1);
+        const dx=3*(s*s*(bend-x1)+t*t*(x2-bend)),dy=6*s*t*(y2-y1);
+        const angle=Math.atan2(dy,dx)*180/Math.PI+(incoming?180:0);
+        parts.push(`<polygon points="0,0 -7,-2.8 -5.25,0 -7,2.8" transform="translate(${x} ${y}) rotate(${angle})" fill="${EDGE_COLOR}"/>`);
+      }
     }
     function textLines(lines,x,y,size,lineHeight,color,weight){
       return `<text x="${x}" y="${y}" font-size="${size}" fill="${color}"${weight?' font-weight="600"':''} xml:space="preserve">`+

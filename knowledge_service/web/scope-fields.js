@@ -13,10 +13,40 @@
     return facets.filter(f=>keep.has(f.field)||(!local(f.field).startsWith('applicability.')&&
       (showSystem||!isSystemField(f.field))));
   }
-  const label=field=>({valid_from:'生效时间',valid_until:'失效时间',title:'文档标题'}[local(field)]||local(field));
   const fixedFields=[['id','记录 ID'],['kind','记录种类'],['type','知识类型'],
     ['source_id','原文片段所属文档 ID'],['valid_from','生效时间'],['valid_until','失效时间']];
+  const fixedLabels=new Map(fixedFields);
+  const label=field=>fixedLabels.get(field)||(local(field)==='title'?'文档标题':local(field));
   const retrievalFields=()=>fixedFields.map(([v,l])=>({v,l}));
+  const recordKinds=[['document','文档'],['chunk','原文片段'],['entity','实体'],['relation','关系'],['attribute','属性']];
+  const kindLabels=new Map(recordKinds);
+  const timeFields=new Set(['valid_from','valid_until','recorded_at']);
+  const operatorLabel=op=>({
+    eq:'等于',ne:'不等于',contains:'包含',in:'属于集合',gt:'大于',gte:'大于等于',
+    lt:'小于',lte:'小于等于',exists:'存在',interval:'区间',
+  }[op]||op);
+  function describeFilter(filter,{formatTime}={}){
+    function displayValue(field,value){
+      if(Array.isArray(value))return '['+value.map(item=>displayValue(field,item)).join('、')+']';
+      if(value===null)return '空值';
+      if(value==='')return '空字符串';
+      if(typeof value==='boolean')return value?'是':'否';
+      if(field==='kind')return kindLabels.get(value)||String(value);
+      if(timeFields.has(field)&&typeof value==='string')return formatTime?.(value,value)||value;
+      return typeof value==='object'?JSON.stringify(value):String(value??'未提供值');
+    }
+    function describe(condition){
+      if(!condition||typeof condition!=='object')return '自定义条件';
+      if(Array.isArray(condition.and)&&condition.and.length)return '（'+condition.and.map(describe).join(' 且 ')+'）';
+      if(Array.isArray(condition.or)&&condition.or.length)return '（'+condition.or.map(describe).join(' 或 ')+'）';
+      if(condition.not)return '非 '+describe(condition.not);
+      const {field,op,value}=condition;
+      if(typeof field!=='string'||typeof op!=='string')return '自定义条件';
+      if(op==='exists')return label(field)+(value===false?' 不存在':' 存在');
+      return [label(field),operatorLabel(op),displayValue(field,value)].join(' ');
+    }
+    return describe(filter);
+  }
   function usesPostgresFilters({page,purpose,retrievalMode,knownAt}={}){
     return page==='sources'||page==='records'||
       ((page==='search'||page==='qa')&&(!knownAt||retrievalMode==='keyword'));
@@ -52,7 +82,8 @@
     return ['and','or'].reduce((count,key)=>count+(Array.isArray(filter[key])?
       filter[key].reduce((sum,item)=>sum+countConditions(item),0):0),0)+countConditions(filter.not);
   }
-  const api={visibleFacets,isSystemField,label,countConditions,retrievalFields,usesPostgresFilters,requireRetrievalScope};
+  const api={visibleFacets,isSystemField,label,operatorLabel,recordKinds,describeFilter,
+    countConditions,retrievalFields,usesPostgresFilters,requireRetrievalScope};
   if(typeof module!=='undefined')module.exports=api;
   if(typeof window!=='undefined')window.ScopeFields=api;
 })();

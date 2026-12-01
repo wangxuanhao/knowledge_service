@@ -2,7 +2,7 @@
 import copy
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from knowledge_service.services.evidence import evidence
 
@@ -55,7 +55,7 @@ class ScopedEvidenceTests(unittest.TestCase):
              patch('knowledge_service.services.evidence._resolution_score', return_value=1), \
              patch('knowledge_service.services.evidence._serialize_formal_document', return_value=document):
             result = evidence(self.service, 'project', 'selected', self.scope)
-        resolve.assert_called_once_with(self.repo, 'project', assertion)
+        resolve.assert_called_once_with(ANY, assertion)
         self.assertEqual(result['documents'], [document])
         self.assertEqual(result['support_counts']['accepted'], 1)
         self.assertNotIn('payload', result['assertions'][0])

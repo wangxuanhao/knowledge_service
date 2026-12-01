@@ -5,15 +5,19 @@
 """
 import hashlib
 import json
+import logging
 import os
 import threading
 from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from ..core.logging import project_operation
 from ..core.time import utc_now
 from ..domain.applicability import normalize_applicability, scope_identity
 from ..repository.projection_store import ProjectionLeaseLost
+
+LOG = logging.getLogger(__name__)
 
 
 def encoded(value):
@@ -181,6 +185,7 @@ class Neo4jProjection:
         return {'verified': matched, 'state': 'matched' if matched else 'mismatch', 'checked_at': utc_now(),
                 'local': local_counts, 'remote': remote_counts, 'differences': differences}
 
+    @project_operation(LOG, '同步 Neo4j 图谱')
     def sync(self, project_id, progress=lambda *args: None):
         # 串行化快照与提交，防止旧同步超越新同步。
         with self.lock:
@@ -558,7 +563,7 @@ class Neo4jProjectionAdapter:
                     row = self._record_row(project_id, generation, payload, seq, fence)
                     session.execute_write(self._write_rows, self.namespace,
                                           project_id, generation, [row])
-                elif operation == 'tombstone':
+                elif operation == 'tombstone' and not payload.get('source_context_refresh'):
                     record_id = payload.get('record_id') or payload.get('id')
                     if not record_id:
                         raise ValueError('Neo4j tombstone requires record_id')
@@ -580,7 +585,7 @@ class Neo4jProjectionAdapter:
                         'MATCH (v:KSScopeValue {namespace:$ns,project_id:$pid,generation:$generation}) '
                         'WHERE NOT ()-[:KS_VALUE]->(v) DETACH DELETE v',
                         ns=self.namespace,pid=project_id,generation=generation))
-                elif operation != 'upsert':
+                elif operation not in {'tombstone', 'upsert'}:
                     raise ValueError(f'unsupported projection operation: {operation}')
                 self._consume(session.run(
                     'MATCH (g:KSProjection {namespace:$ns,project_id:$pid,generation:$generation}) '
@@ -717,6 +722,7 @@ class Neo4jProjectionAdapter:
             f'AND (NOT {alias}.valid_from_known OR {alias}.valid_from_epoch_ms <= $valid_epoch_ms) '
             f'AND (NOT {alias}.valid_until_known OR {alias}.valid_until_epoch_ms > $valid_epoch_ms)))')
 
+    @project_operation(LOG, '执行 Neo4j 图谱扩展')
     def expand(self, project_id, seeds, hops, applicability=None, valid_at=None,
                include_unknown=True, known_at=None):
         if not isinstance(hops, int) or not 0 <= hops <= 2:

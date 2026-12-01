@@ -14,7 +14,9 @@ from inspect import isgeneratorfunction
 from uuid import uuid4
 
 from ..core.time import normalize_time
-from ..domain.applicability import normalize_applicability
+from ..domain.applicability import (
+    QUERY_MODES_WITH_UNFILLED, QUERY_MODES_WITH_VALUES, normalize_applicability,
+)
 from ..utils.filters import encode_filter_json, validate_filter
 from .pg_engine import translate
 
@@ -23,11 +25,31 @@ KINDS = {'document', 'entity', 'relation', 'attribute', 'chunk'}
 FIELDS = 'project_id,id,version,version_id,recorded_at,superseded_at,payload'
 
 
+def applicability_predicates(value, alias=''):
+    clauses, params = [], []
+    scope = normalize_applicability(value, query=True)
+    column = f'{alias}.' if alias else ''
+    for dimension, prefix in (('platforms', 'platform'), ('businesses', 'business'), ('audiences', 'audience')):
+        selection = scope[dimension]
+        mode = selection['mode']
+        modes = f'{column}{prefix}_mode'
+        choices = []
+        if mode in QUERY_MODES_WITH_VALUES:
+            choices.extend([f"{modes}='all'",
+                            f"({modes}='specific' AND {column}{prefix}_values && ?::text[])"])
+            params.append(selection['values'])
+        if mode in QUERY_MODES_WITH_UNFILLED:
+            choices.append(f"{modes}='unknown'")
+        if choices:
+            clauses.append('(' + ' OR '.join(choices) + ')')
+    return clauses, params
+
+
 def uses_fact_scope(scope):
     return (scope.get('valid_at') is not None and not scope.get('_reference_mode')
             or scope.get('_platform_match') is not None
-            or any(value['mode'] == 'specific'
-                   for value in normalize_applicability(scope.get('applicability')).values()))
+            or any(value['mode'] not in {'unknown', 'all'}
+                   for value in normalize_applicability(scope.get('applicability'), query=True).values()))
 
 
 def business_scope_snapshot(repository, scope):
@@ -147,12 +169,9 @@ class ScopedReads:
                  f'({alias}.valid_from_known AND {alias}.valid_from_epoch_ms<=?)'),
                 f'(NOT {alias}.valid_until_known OR {alias}.valid_until_epoch_ms>?)'])
             params.extend([epoch, epoch])
-        selected = normalize_applicability(scope.get('applicability'))
-        for dimension, prefix in (('platforms', 'platform'), ('businesses', 'business'), ('audiences', 'audience')):
-            selection = selected[dimension]
-            if selection['mode'] == 'specific':
-                clauses.append(f"({alias}.{prefix}_mode='all' OR ({alias}.{prefix}_mode='specific' AND {alias}.{prefix}_values && ?::text[]))")
-                params.append(selection['values'])
+        applicability, values = applicability_predicates(scope.get('applicability'), alias)
+        clauses.extend(applicability)
+        params.extend(values)
         match = scope.get('_platform_match')
         if match:
             modes = {'all_only': 'all', 'unknown_only': 'unknown', 'specific_only': 'specific'}

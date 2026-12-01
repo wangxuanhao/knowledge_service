@@ -30,6 +30,11 @@
     const time=ms=>{const seconds=Math.floor(ms/1000);return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');};
     return [pages.length?'第 '+pages.join('、')+' 页':'',media?time(media.start_ms)+'–'+time(media.end_ms):''].filter(Boolean).join(' · ');
   }
+  function previewText(text,filename){
+    if(!/\.(mp4|webm)$/i.test(filename))return text;
+    // Saved video drafts can contain FunASR's former event and emotion markers.
+    return text.replace(/[🎼👏😀😭🤧😷❓😊😔😡😰🤢😮][\uFE0E\uFE0F]?/gu,'').trim();
+  }
   const unset=value=>value==null||value===''||value?.mode==='unknown';
   function applyFields(original,fields,mode='overwrite'){
     const result=clone(original||{});
@@ -37,6 +42,9 @@
       if(key==='applicability'){
         result.applicability={...(result.applicability||{})};
         for(const [dimension,scope] of Object.entries(value))if(mode==='overwrite'||unset(result.applicability[dimension]))result.applicability[dimension]=clone(scope);
+      }else if(key==='metadata'){
+        result.metadata={...(result.metadata||{})};
+        for(const [name,entry] of Object.entries(value))if(mode==='overwrite'||unset(result.metadata[name]))result.metadata[name]=clone(entry);
       }else if(mode==='overwrite'||unset(result[key]))result[key]=clone(value);
     }
     return result;
@@ -70,15 +78,17 @@
       xhr.send(form);
     });
   }
-  function createSession({project,request:send=request,upload:sendUpload,onChange=()=>{},sessionId=null}={}){
+  function createSession({project,request:send=request,upload:sendUpload,onChange=()=>{},sessionId=null,defaults={}}={}){
     const base='/api/projects/'+encodeURIComponent(project)+'/preparations';
     let data={id:sessionId,items:[]},creating=null,disposed=false;
+    let writeVersion=0;
     const notify=()=>{if(!disposed)onChange(clone(data));};
     const accept=result=>{if(!disposed){data=result;notify();}return result;};
+    const acceptWrite=result=>{++writeVersion;return accept(result);};
     const ensure=async()=>{
       if(disposed)throw Error('当前上传草稿已切换。');
       if(data.id)return data;
-      if(!creating)creating=send(base,{defaults:{document_time_mode:'auto'}},'POST').then(accept).finally(()=>{creating=null;});
+      if(!creating)creating=send(base,{defaults:{document_time_mode:'auto',...defaults}},'POST').then(accept).finally(()=>{creating=null;});
       return creating;
     };
     const url=async suffix=>base+'/'+encodeURIComponent((await ensure()).id)+suffix;
@@ -88,33 +98,39 @@
       const body={item_ids:ids,...(name==='cancel'?{}:{versions:versions(ids)}),
         ...(['parse','retry','publish'].includes(name)?{idempotency_key:id()}:{}),...extra};
       const result=await send(path,body,'POST');
-      if(!disposed)accept(result.session||result);return result;
+      if(!disposed)acceptWrite(result.session||result);return result;
     }
     return {
       ensure,snapshot:()=>clone(data),
-      async restore(){return accept(await send(await url(''),undefined,'GET'));},
-      async configureSettings(settings,expectedVersion=data.settings_version||0){return accept(await send(await url('/settings'),{settings,expected_version:expectedVersion},'PATCH'));},
+      async restore(){
+        const path=await url(''),version=writeVersion;
+        const result=await send(path,undefined,'GET');
+        // A poll started before a write can still return the pre-write snapshot.
+        return version===writeVersion?accept(result):clone(data);
+      },
+      async configureSettings(settings,expectedVersion=data.settings_version||0){return acceptWrite(await send(await url('/settings'),{settings,expected_version:expectedVersion},'PATCH'));},
       async upload(file,name=file.name,onProgress,key=id()){
         const path=await url('/files');if(disposed)return;
         const form=new FormData();form.append('file',file,name);
         const result=await (sendUpload?sendUpload(path,form,onProgress,key):send(path,form,'POST',{'Idempotency-Key':key}));
-        if(!disposed){const at=data.items.findIndex(i=>i.id===result.id);if(at<0)data.items.push(result);else data.items[at]=result;notify();}
+        if(!disposed){++writeVersion;const at=data.items.findIndex(i=>i.id===result.id);if(at<0)data.items.push(result);else data.items[at]=result;notify();}
         return result;
       },
       async configure(itemId,options,expectedVersion){
         const item=data.items.find(i=>i.id===itemId);
         const result=await send(await url('/items/'+encodeURIComponent(itemId)),{options,expected_version:expectedVersion??item?.metadata_version},'PATCH');
-        if(!disposed){const at=data.items.findIndex(i=>i.id===itemId);if(at>=0)data.items[at]=result;notify();}return result;
+        if(!disposed){++writeVersion;const at=data.items.findIndex(i=>i.id===itemId);if(at>=0)data.items[at]=result;notify();}return result;
       },
       bulk:(ids,fields,mode,expectedVersions)=>action('bulk',ids,{fields,mode:mode==='fill'?'fill_missing':'overwrite',...(expectedVersions?{versions:expectedVersions}:{})}),
       parse:(ids)=>action('parse',ids),retry:ids=>action('retry',ids),cancel:ids=>action('cancel',ids),
       publish:(ids,settings,independentIds=[])=>action('publish',ids,{settings,settings_version:data.settings_version||0,independent_item_ids:independentIds,result_versions:Object.fromEntries(data.items.filter(i=>ids.includes(i.id)).map(i=>[i.id,i.chunk_version]))}),
-      async remove(itemId){return accept(await send(await url('/items/'+encodeURIComponent(itemId)),undefined,'DELETE'));},
+      async remove(itemId){return acceptWrite(await send(await url('/items/'+encodeURIComponent(itemId)),undefined,'DELETE'));},
       async result(itemId){return send(await url('/items/'+encodeURIComponent(itemId)+'/result'),undefined,'GET');},
       async preview(itemId){return send(await url('/items/'+encodeURIComponent(itemId)+'/preview'),undefined,'GET');},
+      async attachmentUrl(itemId,attachmentId){return url('/items/'+encodeURIComponent(itemId)+'/attachments/'+encodeURIComponent(attachmentId));},
       async original(itemId){return url('/items/'+encodeURIComponent(itemId)+'/original');},
       dispose(){disposed=true;data={id:null,items:[]};},
     };
   }
-  return {createSession,progressLabel,sourceLabel,processingCopy,applyFields,uploadRequest,labels,request};
+  return {createSession,progressLabel,sourceLabel,previewText,processingCopy,applyFields,uploadRequest,labels,request};
 });

@@ -62,11 +62,10 @@ def layout_page():
                     assert request.method == 'GET' and query == {'limit': ['20']}
                     route.fulfill(status=503, json={'detail': '服务暂不可用'}) if state['fail'] else route.fulfill(
                         json={'items': [batch] if '/projects/a/' in path else []})
-                elif path == '/api/projects/a/ingest-batches/batch-a' and request.method == 'GET' and not query:
-                    route.fulfill(json=batch)
-                elif path == '/api/projects/a/ingest-batches/batch-a/items':
-                    assert request.method == 'GET' and query == {'limit': ['50'], 'status': ['']}
-                    route.fulfill(json={'items': [state['item']], 'next_cursor': None})
+                elif (path == '/api/projects/a/ingest-batches/batch-a/items' and request.method == 'GET'
+                      and query == {'limit': ['50'], 'status': [''], 'include_batch': ['true'],
+                                    'summary_only': ['true']}):
+                    route.fulfill(json={'batch': batch, 'items': [state['item']], 'next_cursor': None})
                 elif path == '/api/projects/a/ingest-batches/batch-a/cancel':
                     assert request.method == 'POST' and not query and body == {}
                     assert batch['counts'].get('retry_wait') == 1
@@ -86,7 +85,7 @@ def layout_page():
         page.get_by_role('button', name='查看批次详情', exact=True).click()
         page.wait_for_selector('.batch-item')
         assert [call['path'] for call in state['requests']] == [
-            '/api/projects/a/ingest-batches', '/api/projects/a/ingest-batches/batch-a',
+            '/api/projects/a/ingest-batches',
             '/api/projects/a/ingest-batches/batch-a/items']
         try:
             yield page, state

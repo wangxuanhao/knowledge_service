@@ -89,6 +89,21 @@ python -u -m knowledge_service --port 8100
 
 本地推理分为两个依赖入口：`local-export` 用于离线准备和向量对照，包含完整模型框架；`local-onnx` 只需要 ONNX Runtime 与 Tokenizers。已准备的 BGE-M3 在线默认使用轻量运行时，不导入 Torch/Transformers/SentenceTransformers。部署时保留原模型与整个 `onnx-runtime` 目录，初始化会核对源文件和全部制品。普通服务启动只读取制品，不重复导出。
 
+### 日志与流程排查
+
+服务使用中文日志。终端默认显示 `INFO` 及以上级别，UTF-8 文件 `data/log/service.log` 记录调试级别日志，按日轮转并保留最近 30 个轮转文件。每条日志包含时间、级别、模块、文件、函数和行号。
+
+在浏览器开发者工具的「网络」面板找到接口响应头 `X-Request-ID`，然后在日志中搜索 `请求ID=<值>`。请求日志记录路由模板、状态码、开始响应和发送完成的耗时。提交异步任务后，可用同一行的任务 ID、批次 ID、批次条目 ID 或文档 ID 继续追踪后台阶段。按 `项目ID=<值>` 可以查看单个项目的多次操作，分平台检索还会记录适用平台。
+
+| 设置 | 用途 |
+| --- | --- |
+| `KG_LOG_LEVEL=DEBUG` | 在终端显示阶段、进度和外部调用详情 |
+| `KG_LOG_DIR` | 自定义文件日志目录，文件名为 `service.log` |
+| `KG_SLOW_MS=200` | 读路径阶段的成功耗时日志仅显示达到 200 毫秒的记录 |
+| `KG_LOG_SQL=1` | 记录 PostgreSQL 逐语句的类型、耗时、行数和调用位置 |
+
+在工作台浏览器控制台执行 `sessionStorage.setItem('kg_debug_requests', '1')` 可查看当前标签页的接口状态、请求 ID 和首响应耗时。执行 `sessionStorage.removeItem('kg_debug_requests')` 可关闭。新增诊断字段只记录标识符、计数和状态等必要信息，连接串交由脱敏工具处理。
+
 视频 ASR 使用 `asr` 可选依赖。本机已验证 FunASR 1.3.22、Torch / Torchaudio 2.8.0 与 CPU 双线程，运行主机须在 PATH 提供 FFmpeg / ffprobe。部署时复制完整的 `iic/SenseVoiceSmall` 与 `iic/speech_fsmn_vad_zh-cn-16k-common-pytorch` 本地模型目录，分别配置 `KG_VIDEO_ASR_MODEL_ROOT` 与 `KG_VIDEO_ASR_VAD_ROOT`。两份模型使用 Apache-2.0 许可证，复制时保留各自许可证与说明。Worker 禁用网络、模型更新和远程代码，每个任务独立启动并退出释放模型内存，默认超时 600 秒，首次导入模型耗时计入该预算。
 
 ASR 模型统一放在项目目录，不能只保留 `model.pt`；配置、词表和说明须一起复制：

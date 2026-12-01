@@ -3,6 +3,7 @@ import unittest
 from copy import deepcopy
 from types import SimpleNamespace
 
+from knowledge_service.repository import OntologyNotPublished
 from knowledge_service.services.entity_resolution import EntityResolver
 from knowledge_service.services.governance import Governance
 from knowledge_service.services.service import KnowledgeService
@@ -21,6 +22,9 @@ class Repository:
 
     def current_records(self, project, **kwargs):
         return self.rows
+
+    def get_ontology(self, project):
+        raise OntologyNotPublished(project)
 
 
 class Search:
@@ -139,7 +143,10 @@ class EntityMatchingContracts(unittest.TestCase):
 
     def test_service_resolver_uses_the_current_milvus_connection(self):
         first, second = object(), object()
-        service = KnowledgeService(Repository([]), None, first)
+        service = object.__new__(KnowledgeService)
+        service.repository = Repository([])
+        service.encoder = None
+        service.milvus_store = first
         self.assertIs(service.entity_resolver().retrieval.milvus, first)
         service.milvus_store = second
         self.assertIs(service.entity_resolver().retrieval.milvus, second)

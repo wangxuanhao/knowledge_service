@@ -102,6 +102,9 @@ class SingleDocumentPackageReader:
                 else:
                     document = self._primary(entry, read_member, files)
                     document['primary_archive_path'] = files[entry['entry']].filename
+                    if PurePosixPath(entry['entry']).suffix.lower() in {'.md', '.html', '.htm'}:
+                        # PDF attachments remain in the original ZIP and stay out of parsed assets.
+                        used.update(path for path in files if path.lower().endswith('.pdf'))
             except (OSError, SyntaxError) as exc:
                 raise ValueError(f'Invalid package document or image: {exc}') from exc
             unused = [dict(code='unused_package_file', path=path) for path in sorted(files) if path not in used]

@@ -179,6 +179,9 @@ class LiteralClassAttributionTest(TestCase):
 
 
 class LiteralClassServiceAttributionTest(TestCase):
+    def setUp(self):
+        self.enterContext(patch('knowledge_service.services.llm_models.LLMModels', return_value=None))
+
     def explicit_group_result(self, channel, *, later_direct):
         from knowledge_service.services.service import KnowledgeService
         service = KnowledgeService(SimpleNamespace(), SimpleNamespace(identity='unit', semantic=False))

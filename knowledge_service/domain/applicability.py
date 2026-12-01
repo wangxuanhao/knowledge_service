@@ -13,6 +13,8 @@ from ..core.time import normalize_time
 
 DIMENSIONS = ('platforms', 'businesses', 'audiences')
 MODES = frozenset({'specific', 'all', 'unknown'})
+QUERY_MODES_WITH_VALUES = frozenset({'specific', 'specific_or_unknown'})
+QUERY_MODES_WITH_UNFILLED = frozenset({'unknown_only', 'specific_or_unknown'})
 MAX_DIMENSION_VALUES = 64
 MAX_VALUE_CHARACTERS = 128
 MAX_VALUE_UTF8_BYTES = 256
@@ -53,7 +55,7 @@ def _normalized_values(values, dimension):
     return _normalized_vocabulary_values(values, dimension)
 
 
-def normalize_dimension(value, name):
+def normalize_dimension(value, name, *, query=False):
     """Normalize the current mode/values dimension contract."""
     if name not in DIMENSIONS:
         raise ValueError('未知适用范围维度')
@@ -66,17 +68,17 @@ def normalize_dimension(value, name):
     if set(value) - {'mode', 'values'}:
         raise ValueError('适用范围维度包含未知字段')
     mode = value.get('mode')
-    if mode not in MODES:
+    if mode not in MODES and (not query or mode not in QUERY_MODES_WITH_UNFILLED):
         raise ValueError('适用范围 mode 必须为 specific、all 或 unknown')
     values = _normalized_values(value.get('values', []), name)
-    if mode == 'specific' and not values:
-        raise ValueError('specific 适用范围必须包含至少一个值')
-    if mode != 'specific' and values:
-        raise ValueError('all/unknown 适用范围不能包含值')
+    if mode in QUERY_MODES_WITH_VALUES and not values:
+        raise ValueError(f'{mode} 适用范围必须包含至少一个值')
+    if mode not in QUERY_MODES_WITH_VALUES and values:
+        raise ValueError(f'{mode} 适用范围不能包含值')
     return {'mode': mode, 'values': values}
 
 
-def normalize_applicability(value):
+def normalize_applicability(value, *, query=False):
     if hasattr(value, 'model_dump'):
         value = value.model_dump()
     if value is None:
@@ -86,7 +88,7 @@ def normalize_applicability(value):
     if set(value) - set(DIMENSIONS):
         raise ValueError('适用范围包含未知维度')
     return {
-        dimension: normalize_dimension(value.get(dimension), dimension)
+        dimension: normalize_dimension(value.get(dimension), dimension, query=query)
         for dimension in DIMENSIONS
     }
 
@@ -132,9 +134,14 @@ class ScopePredicate:
         actual = normalize_applicability(_record_applicability(record))
         for dimension in DIMENSIONS:
             requested = self.scope[dimension]
-            if requested['mode'] != 'specific':
+            mode = requested['mode']
+            if mode in {'unknown', 'all'}:
                 continue
             candidate = actual[dimension]
+            if candidate['mode'] == 'unknown' and mode in QUERY_MODES_WITH_UNFILLED:
+                continue
+            if mode == 'unknown_only':
+                return False
             if candidate['mode'] == 'all':
                 continue
             if (candidate['mode'] != 'specific' or not
@@ -156,7 +163,7 @@ class ScopePredicate:
 
 def build_scope_predicate(scope=None, valid_at=None, include_unknown=True):
     return ScopePredicate(
-        normalize_applicability(scope),
+        normalize_applicability(scope, query=True),
         normalize_time(valid_at) if valid_at is not None else None,
         include_unknown is not False,
     )

@@ -25,6 +25,78 @@ def _local_point(page, kind):
     }''', kind)
 
 
+def test_local_relayout_keeps_colliding_relation_labels_on_demand(redesign_page):
+    page, errors = redesign_page
+    nodes = [dict(id=f'n{i}', kind='entity', type='Thing', text=f'规则实体{i}') for i in range(15)]
+    edges = [dict(id=f'e{i}', kind='relation', type=f'需要开通跨平台售后服务以处理退货{i}',
+                  subject_id=f'n{i % 2}', object_id=f'n{i+2}', version=1) for i in range(13)]
+    edges.append(dict(id='hub-link', kind='relation', type='覆盖两组售后规则',
+                      subject_id='n0', object_id='n1', version=1))
+    page.route('**/graph-neighborhood', lambda route: route.fulfill(json={'records': nodes + edges}))
+    page.click('[data-tab="search"]')
+    page.evaluate("() => drawGraph('n0', 1)")
+    page.locator('#graph-relayout').click()
+    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    result = page.evaluate('''() => {
+      const edges = wb.chart.getModel().getSeriesByIndex(0).getEdgeData();
+      const labels = Array.from({length: edges.count()}, (_, i) => edges.getItemGraphicEl(i).getTextContent());
+      const visible = labels.filter(label => label && !label.ignore);
+      const boxes = visible.map(label => {
+        const box = label.getBoundingRect().clone();box.applyTransform(label.getComputedTransform());return box;
+      });
+      const overlap = boxes.some((a, i) => boxes.slice(i + 1).some(b =>
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y));
+      return {visible:visible.length,overlap,hidden:labels.findIndex(label => label?.ignore)};
+    }''')
+    assert 0 < result['visible'] < len(edges) and result['hidden'] >= 0, result
+    assert not result['overlap'], result
+    page.evaluate("index => wb.chart.dispatchAction({type:'highlight',seriesIndex:0,dataType:'edge',dataIndex:index})",
+                  result['hidden'])
+    page.wait_for_function('index => !wb.chart.getModel().getSeriesByIndex(0).getEdgeData()'
+                           '.getItemGraphicEl(index).getTextContent().ignore', arg=result['hidden'])
+    assert not errors
+
+
+@pytest.mark.parametrize('reverse_last', [False, True])
+def test_local_parallel_relations_have_distinct_labels_and_hit_targets(redesign_page, reverse_last):
+    page, errors = redesign_page
+    nodes = [dict(id='merchant', kind='entity', type='Thing', text='商家'),
+             dict(id='insurance', kind='entity', type='Thing', text='运费险（升级版）')]
+    labels = ['投保', '需签约', '可解约']
+    edges = [dict(id=f'relation-{index}', kind='relation', type=label, version=1,
+                  subject_id='insurance' if reverse_last and index == 2 else 'merchant',
+                  object_id='merchant' if reverse_last and index == 2 else 'insurance')
+             for index, label in enumerate(labels)]
+    page.route('**/graph-neighborhood', lambda route: route.fulfill(json={'records': nodes + edges}))
+    page.click('[data-tab="search"]')
+    page.evaluate("() => drawGraph('merchant', 1)")
+    page.evaluate('''() => {
+      window.parallelClicks = [];
+      wb.chart.on('click', event => parallelClicks.push(event.data?.id));
+    }''')
+
+    def lines():
+        return page.evaluate('''() => {
+          const data = wb.chart.getModel().getSeriesByIndex(0).getEdgeData();
+          return Array.from({length: data.count()}, (_, i) => {
+            const graphic = data.getItemGraphicEl(i), line = graphic.childAt(0);
+            return {id: data.getId(i), label: graphic.getTextContent().style.text,
+                    point: line.transformCoordToGlobal(...line.pointAt(.5))};
+          });
+        }''')
+
+    drawn = lines()
+    assert [line['label'] for line in drawn] == labels
+    points = {tuple(round(coordinate) for coordinate in line['point']) for line in drawn}
+    assert len(points) == len(edges), 'each relation must use a different curve'
+    for edge in edges:
+        line = next(line for line in lines() if line['id'] == edge['id'])
+        box = page.locator('#graph-canvas').bounding_box()
+        page.mouse.click(box['x'] + line['point'][0], box['y'] + line['point'][1])
+    assert page.evaluate('parallelClicks') == [edge['id'] for edge in edges]
+    assert not errors
+
+
 @pytest.mark.parametrize('zoom', [.5, 1, 2])
 def test_local_graph_nearby_click_opens_the_existing_detail_and_drag_still_pans(redesign_page, zoom):
     page, errors = redesign_page

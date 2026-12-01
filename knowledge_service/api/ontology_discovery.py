@@ -1,4 +1,6 @@
 """HTTP adapter for the governed ontology discovery workflow."""
+from typing import Literal
+
 from fastapi import APIRouter, Query, Request as HttpRequest
 from fastapi.responses import JSONResponse
 from pydantic import Field
@@ -11,7 +13,7 @@ from ..services.ontology_discovery_workflow import (
 from ..services.discovery_vocabulary import (
     GeneratedVocabularyConflict, InvalidBaselineVocabulary,
 )
-from ..services.ontology_intake import DiscoveryRunConflict, OntologyIntake
+from ..services.ontology_intake import DiscoveryRunConflict, OntologyIntake, intake_receipt_response
 
 
 class SelectionRequest(Request):
@@ -23,6 +25,10 @@ class SelectionRequest(Request):
     name: str = Field(default='本轮结构补充', min_length=1, max_length=200)
     confirmed_mappings: dict[str, str] = Field(default_factory=dict)
     infer_hierarchy: bool = False
+
+
+class PreviewSelectionRequest(SelectionRequest):
+    separate_type_keys: list[str] = Field(default_factory=list, max_length=10000)
 
 
 class ConfirmSelectionRequest(SelectionRequest):
@@ -49,14 +55,16 @@ def install(app, service):
                                 run_id=run_id, offset=offset, limit=limit)
 
     @router.post('/selection-preview')
-    def selection_preview(p: str, request: SelectionRequest):
-        return intake.preview(p, request.model_dump())
+    def selection_preview(p: str, request: PreviewSelectionRequest):
+        return intake.preview(p, request.model_dump(), retain_plan=True)
 
     @router.post('/add-selection')
-    def add_selection(p: str, request: ConfirmSelectionRequest, http_request: HttpRequest):
-        return intake.add(p, request.model_dump(), actor=audit_actor(http_request),
-                          actor_identity=audit_identity(http_request)['id'],
-                          compact_response=True)
+    def add_selection(p: str, request: ConfirmSelectionRequest, http_request: HttpRequest,
+                      view: Literal['full', 'receipt'] = 'full'):
+        result = intake.add(p, request.model_dump(), actor=audit_actor(http_request),
+                            actor_identity=audit_identity(http_request)['id'],
+                            compact_response=True)
+        return intake_receipt_response(result) if view == 'receipt' else result
 
     @router.post('/confirm-reuse')
     def confirm_reuse(p: str, request: ConfirmSelectionRequest, http_request: HttpRequest):

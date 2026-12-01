@@ -42,6 +42,15 @@ test('SVG safely escapes XML text and rejects style injection or external conten
   assert.doesNotMatch(result.svg,/minimap|search-highlight|trace-highlight/);
 });
 
+test('SVG arrows follow each relation through incoming and outgoing branches',()=>{
+  const tree=fixture();
+  tree.children[0].direction='incoming';
+  tree.children[0].children[0].direction='outgoing';
+  const {svg}=exporter.buildSvg(tree);
+  assert.match(svg,/<path data-edge-from="child" data-edge-to="root"[^>]*\/><polygon[^>]*rotate\(180\)/);
+  assert.match(svg,/<path data-edge-from="child" data-edge-to="leaf"[^>]*\/><polygon[^>]*rotate\(0\)/);
+});
+
 test('long names and predicates wrap without losing their label meaning',()=>{
   assert.equal(typeof exporter.buildSvg,'function');
   const name='这是需要完整导出的非常长实体名称包含多行中文和ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';

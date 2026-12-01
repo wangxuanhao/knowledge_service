@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from keyword_index_fixture import ready_keyword_index
+from keyword_index_fixture import SEARCH_CAPABILITIES, ready_keyword_index
 from knowledge_service.domain.search_filter_catalog import default_catalog
 from knowledge_service.repository import Repository
 from knowledge_service.repository.scoped_reads import ScopedReads
@@ -30,7 +30,8 @@ def activate_semantic_index(repo, project):
     rebuild = repo.projections.begin_rebuild(
         project, 'milvus', version, 'semantic-quota-fixture',
         lease_guard=sync._rebuild_lease_guard, embedding_model=Encoder.identity, dim=2)
-    state = {**rebuild['state'], 'catalog': default_catalog().to_dict()}
+    state = {**rebuild['state'], 'catalog': default_catalog().to_dict(),
+             'search_capabilities': list(SEARCH_CAPABILITIES)}
     with repo.projections.activation_guard(project, rebuild['claim'], version) as watermark:
         assert watermark == rebuild['snapshot_seq']
         repo.projections.activate_index(rebuild['claim'], version, watermark, state)
@@ -79,6 +80,26 @@ def test_fts_tracks_current_rows_and_can_be_rebuilt(tmp_path):
     assert repo.keyword_candidates(project_id, 'XYZ-009') == []
     assert repo.rebuild_fts(project_id) == 1
     assert [row['id'] for row in repo.keyword_candidates(project_id, 'XYZ-009')] == ['entity-1']
+
+
+def test_fts_keeps_unchanged_index_rows_in_place(tmp_path):
+    repo = Repository(tmp_path / 'fts.sqlite')
+    project_id = repo.create_project('甲')['id']
+    record = {'id': 'entity-1', 'kind': 'entity', 'type': 'Merchant',
+              'text': '商户ABC-001', 'metadata': {'code': 'ABC-001'}}
+    first = repo.put_record(project_id, record)
+    first_tuple = repo._db.execute(
+        'SELECT ctid::text FROM record_fts WHERE project_id=? AND record_id=?',
+        (project_id, first['id'])).fetchone()[0]
+
+    second = repo.put_record(project_id, record, expected_version=first['version'])
+
+    assert second['version'] == first['version'] + 1
+    second_tuple = repo._db.execute(
+        'SELECT ctid::text FROM record_fts WHERE project_id=? AND record_id=?',
+        (project_id, first['id'])).fetchone()[0]
+    assert second_tuple == first_tuple
+    assert [row['version'] for row in repo.keyword_candidates(project_id, 'ABC-001')] == [second['version']]
 
 
 def test_hybrid_requires_milvus_and_explicit_keyword_prefilters(tmp_path, monkeypatch):

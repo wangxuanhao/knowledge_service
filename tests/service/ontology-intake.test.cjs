@@ -154,8 +154,8 @@ function uiFixture(options={}){
   const context={window,current:'p',setTimeout,clearTimeout,console,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},api:async(url,body,method)=>{calls.push({url,body,method});
     if(url.endsWith('/ontology-drafts'))return {items:options.noDraft?[]:options.drafts||[{id:'draft',status:'pending',revision:2,title:'手工草案'}]};
     if(url.includes('/candidates'))return options.readCandidates?options.readCandidates(url):{items:candidates,total:candidates.length,documents:options.documents,expected_ontology_id:options.noOntology?null:'release',published_terms:options.terms||[]};
-    if(url.endsWith('/selection-preview')){if(options.previewRead)await options.previewRead();return {can_add:true,suggestions:[],associated_fact_scope:candidates.filter(item=>body.candidate_ids.includes(item.id)),fact_outcomes:candidates.map(item=>({candidate_id:item.id,outcome:'pending',message:'依赖本轮结构审核通过'})),preview_fingerprint:'fp',source_fingerprint:'src',...options.previewResponse};}
-    if(url.endsWith('/add-selection')&&options.confirmRead)return options.confirmRead(body);
+    if(url.endsWith('/selection-preview')){const response=await options.previewRead?.(body);return {can_add:true,suggestions:[],associated_fact_scope:candidates.filter(item=>body.candidate_ids.includes(item.id)),fact_outcomes:candidates.filter(item=>body.candidate_ids.includes(item.id)).map(item=>({candidate_id:item.id,outcome:'pending',message:'依赖本轮结构审核通过'})),preview_fingerprint:'fp',source_fingerprint:'src',...options.previewResponse,...response};}
+    if(url.endsWith('/add-selection?view=receipt')&&options.confirmRead)return options.confirmRead(body);
     return {};
   }};
   vm.runInNewContext(fs.readFileSync(file,'utf8'),context);
@@ -197,7 +197,7 @@ test('draft destination cards show new versus existing and preview only the expl
   const checkbox=f.all(f.drawers[0].content).find(item=>item.type==='checkbox');checkbox.checked=true;await checkbox.onchange();
   await f.find('预览选中内容（只读）').onclick();
   assert.equal(f.calls.find(call=>call.url.endsWith('/selection-preview')).body.create_new_draft,true);
-  assert.ok(!f.calls.some(call=>call.url.endsWith('/add-selection')||call.method==='POST'&&call.url.endsWith('/ontology-drafts')));
+  assert.ok(!f.calls.some(call=>call.url.endsWith('/add-selection?view=receipt')||call.method==='POST'&&call.url.endsWith('/ontology-drafts')));
   await f.find('返回调整选择').onclick();await radio('existing').onchange();assert.equal(f.ui.state.target,'draft');
 });
 
@@ -317,19 +317,81 @@ test('bulk mapping reports the count and can show adopted and remaining selectio
   assert.equal(f.calls.filter(call=>call.method==='POST').length,0);
 });
 
-test('preview explains both sides of a mapping conflict and opens the exact candidate',async()=>{
+test('preview explains both sides of a mapping conflict and edits the exact candidate in place',async()=>{
   const candidates=[{id:'raw-a',kind:'entity',text:'张三',proposed_type:'客户',document_id:'doc',document_title:'甲资料'},
-    {id:'raw-b',kind:'entity',text:'李四',proposed_type:'客户',document_id:'doc',document_title:'甲资料'}];
+    {id:'raw-b',kind:'entity',text:'李四',proposed_type:'客户',document_id:'doc',document_title:'甲资料',evidence:'李四的来源证据'}];
   const conflict={code:'mapping_conflict',candidate_id:'raw-a',other_candidate_id:'raw-b',target_iri:'urn:Customer',other_target_iri:'urn:Dealer'};
-  const f=uiFixture({candidates,terms:[{iri:'urn:Customer',kind:'class',label:'客户'},{iri:'urn:Dealer',kind:'class',label:'经销商'}],
-    previewResponse:{can_add:false,conflicts:[conflict]}});
-  await f.ui.open({projectId:'p'});await f.find('选择当前列表（2 条）').onclick();await f.find('预览选中内容（只读）').onclick();
+  const f=uiFixture({candidates,terms:[{iri:'urn:Customer',kind:'class',label:'客户'},{iri:'urn:Dealer',kind:'class',label:'经销商'},{iri:'urn:Knows',kind:'relation',label:'认识'}],
+    previewRead:body=>body.confirmed_mappings['raw-a']===body.confirmed_mappings['raw-b']?{preview_fingerprint:'updated'}:{can_add:false,conflicts:[conflict]}});
+  await f.ui.open({projectId:'p'});await f.find('选择当前列表（2 条）').onclick();
+  const host=f.drawers[0].content,chooseMapping=(name,iri)=>{
+    const mapping=f.all(host).find(item=>item['aria-label']==='确认正式术语映射：'+name);
+    mapping.value=iri;return mapping.onchange();
+  };
+  await chooseMapping('张三','urn:Customer');await f.find('李四 · 客户').onclick();await chooseMapping('李四','urn:Dealer');
+  await f.find('预览选中内容（只读）').onclick();
   assert.ok(f.find('同名候选映射不一致'));
   assert.ok(f.find('张三 · 客户 → 客户（实体类）'));
   assert.ok(f.find('李四 · 客户 → 经销商（实体类）'));
   assert.equal(f.find('确认加入草案，等待发布').disabled,true);
   await f.find('查看另一条候选').onclick();
-  assert.equal(f.ui.state.detailId,'raw-b');assert.deepEqual(Array.from(f.ui.state.selected),['raw-a','raw-b']);
+  assert.ok(f.find('李四的来源证据'));assert.ok(f.find('同名候选映射不一致'));
+  const mapping=f.all(host).find(item=>item['aria-label']==='确认正式术语映射：李四');
+  assert.ok(mapping);assert.ok(!mapping.children.some(option=>option.value==='urn:Knows'));
+  await chooseMapping('李四','urn:Customer');
+  assert.equal(f.find('确认加入草案，等待发布').disabled,true);
+  assert.equal(f.calls.filter(call=>call.method==='POST').length,1);
+  await f.find('重新预览本批候选').onclick();
+  assert.equal(f.find('同名候选映射不一致'),undefined);
+  const request=f.calls.at(-1).body;
+  assert.deepEqual(Array.from(request.candidate_ids),['raw-a','raw-b']);
+  assert.deepEqual({...request.confirmed_mappings},{'raw-a':'urn:Customer','raw-b':'urn:Customer'});
+  assert.equal(request.target_draft_id,'draft');
+  assert.equal(f.find('确认加入草案，等待发布').disabled,false);
+});
+
+test('one exclusion applies to every issue for that candidate and survives a failed repreview',async()=>{
+  const candidates=[{id:'a',kind:'entity',text:'其他组织',proposed_type:'组织'},
+    {id:'b',kind:'relation',subject:'甲',object:'乙',proposed_type:'组织'},
+    {id:'c',kind:'relation',subject:'丙',object:'丁',proposed_type:'组织'}];
+  const conflicts=['b','c'].map(candidate_id=>({code:'term_kind_conflict',candidate_id,other_candidate_id:'a',target_label:'组织',definition_source:'selection',existing_kinds:['class']}));
+  let attempts=0;
+  const f=uiFixture({candidates,previewRead:body=>{
+    if(++attempts===2)throw Error('重新预览暂时失败');
+    return body.candidate_ids.includes('a')?{can_add:false,conflicts}:{};
+  }});
+  await f.ui.open({projectId:'p'});await f.find('选择当前列表（3 条）').onclick();await f.find('预览选中内容（只读）').onclick();
+  const issueCards=()=>f.all(f.drawers[0].content).filter(item=>item.className==='oi-issue');
+  const action=(index,text)=>f.all(issueCards()[index]).find(item=>item.textContent===text);
+  assert.ok(action(0,'关系类型「组织」'));
+  assert.ok(action(0,'实体类型「组织」'));
+  await action(0,'保留此关系，暂缓实体候选').onclick();
+  assert.ok(action(1,'已暂缓 · 可恢复'));
+  assert.ok(action(1,'恢复此实体候选'));
+  assert.ok(f.find('本批已选 2 条，已暂缓 1 条。重新预览后更新结果。'));
+  assert.equal(f.calls.filter(call=>call.method==='POST').length,1);
+  await action(1,'恢复此实体候选').onclick();assert.equal(f.ui.state.selected.includes('a'),true);
+  await action(0,'保留此关系，暂缓实体候选').onclick();
+  await f.find('重新预览本批候选').onclick();
+  assert.ok(f.find('重新预览暂时失败'));assert.equal(f.find('确认加入草案，等待发布').disabled,true);
+  assert.equal(issueCards().length,2);
+  await f.find('重新预览本批候选').onclick();
+  assert.deepEqual(Array.from(f.calls.at(-1).body.candidate_ids),['b','c']);
+  assert.equal(f.find('确认加入草案，等待发布').disabled,false);
+});
+
+test('a draft definition conflict offers only candidate actions and keeps evidence available',async()=>{
+  const candidates=[{id:'a',kind:'relation',subject:'甲',object:'乙',proposed_type:'组织',evidence:'甲组织乙'},
+    {id:'b',kind:'entity',text:'机构丙',proposed_type:'机构'}];
+  const conflict={code:'term_kind_conflict',candidate_id:'a',target_label:'组织',definition_source:'draft',existing_kinds:['class']};
+  const f=uiFixture({candidates,previewResponse:{can_add:false,conflicts:[conflict]}});
+  await f.ui.open({projectId:'p'});await f.find('选择当前列表（2 条）').onclick();await f.find('预览选中内容（只读）').onclick();
+  assert.ok(f.find('关系类型「组织」'));assert.ok(f.find('实体类型「组织」'));assert.ok(f.find('目标草案中的定义'));
+  assert.equal(f.find('暂缓此实体候选'),undefined);
+  await f.find('查看关系证据').onclick();assert.ok(f.find('甲组织乙'));
+  await f.find('暂缓此关系候选').onclick();assert.deepEqual(Array.from(f.ui.state.selected),['b']);
+  assert.ok(f.find('恢复此关系候选'));
+  assert.equal(f.calls.filter(call=>call.method==='POST').length,1);
 });
 
 test('preview shows the established and incoming values behind a constraint conflict',async()=>{
@@ -564,6 +626,69 @@ test('preview counts definitions, operations and factual candidates independentl
 
 const documentDirectory=[{document_id:'doc-a',document_title:'资料甲',total:2,pending_count:2,draft_count:0},{document_id:'doc-b',document_title:'资料乙',total:2,pending_count:1,draft_count:1}];
 function directoryResponse(items,extra={}){return {items,total:4,documents:documentDirectory,expected_ontology_id:'release',published_terms:[{iri:'urn:Customer',kind:'class'}],...extra};}
+test('load all reads the remaining candidates in one request for a scope of 845',async()=>{
+  const items=Array.from({length:845},(_,i)=>({id:'candidate-'+i,document_id:'doc',kind:'entity',text:'候选 '+i}));
+  let finish;
+  const f=uiFixture({readCandidates:url=>{
+    const query=new URL(url,'http://fixture.test').searchParams;
+    const offset=Number(query.get('offset')),limit=Number(query.get('limit'));
+    const response=directoryResponse(items.slice(offset,offset+limit),{total:items.length,documents:[{document_id:'doc',document_title:'资料',total:845,pending_count:845}]});
+    return offset?new Promise(resolve=>{finish=()=>resolve(response);}):response;
+  }});
+  await f.ui.open({projectId:'p'});
+  const loading=f.find('加载全部候选').onclick();await Promise.resolve();
+  assert.equal(f.find('加载全部候选').disabled,true);
+  assert.equal(f.find('正在加载候选（100 / 845）').role,'status');
+  finish();await loading;
+  const reads=f.calls.filter(call=>call.url.includes('/candidates'));
+  assert.equal(reads.length,2);
+  assert.match(reads[1].url,/offset=100&limit=745/);
+  assert.equal(f.ui.state.items.length,845);
+  assert.deepEqual(Array.from(f.ui.state.selected),[]);
+  assert.ok(f.find('已加载全部候选'));
+  assert.ok(!f.calls.some(call=>call.method==='POST'));
+});
+
+test('load all retries from the last completed page and keeps the request scope',async()=>{
+  const items=Array.from({length:1150},(_,i)=>({id:'candidate-'+i,document_id:'doc',kind:'entity'}));
+  let fail=true;
+  const {controller:c,calls}=fixture({readCandidates:path=>{
+    const query=new URL(path,'http://fixture.test').searchParams;
+    const offset=Number(query.get('offset')),limit=Number(query.get('limit'));
+    if(offset===1100&&fail){fail=false;throw Error('读取中断');}
+    return directoryResponse(items.slice(offset,offset+limit),{total:items.length,scope_note:'范围已核对'});
+  }});
+  await c.open({batchId:'batch',runId:'run'});
+  c.select('candidate-0',true);
+  await assert.rejects(c.loadAll(),/读取中断/);
+  assert.equal(c.state.busy,false);
+  assert.equal(c.state.offset,1100);
+  await c.loadAll();
+  assert.equal(c.state.items.length,1150);
+  assert.deepEqual(c.state.selected,['candidate-0']);
+  assert.deepEqual(calls.slice(1).map(call=>call.path),[
+    '/candidates?offset=100&limit=1000&batch_id=batch&run_id=run',
+    '/candidates?offset=1100&limit=50&batch_id=batch&run_id=run',
+    '/candidates?offset=1100&limit=50&batch_id=batch&run_id=run',
+  ]);
+});
+
+test('load all stops before another request when the drawer closes or project changes',async()=>{
+  for(const change of ['close','project']){
+    let finish;
+    const {controller:c,context,calls}=fixture({readCandidates:path=>path.includes('offset=0')
+      ?directoryResponse([{id:'a',kind:'entity'}],{total:1200})
+      :new Promise(resolve=>{finish=resolve;})});
+    await c.open();
+    const loading=c.loadAll();
+    if(change==='close')c.close();else context.project='q';
+    finish(directoryResponse([{id:'other',kind:'entity'}],{total:1200}));
+    await loading;
+    assert.deepEqual(c.state.items.map(item=>item.id),['a']);
+    assert.equal(calls.length,2);
+  }
+});
+
 test('document reads retain exact task scope, deduplicate global overlap and restore lazy selections',async()=>{
   const a={id:'a',document_id:'doc-a',kind:'entity'},b={id:'b',document_id:'doc-b',kind:'entity'};
   const {controller:c,calls}=fixture({readCandidates:path=>directoryResponse(path.includes('document_id=doc-b')?[b]:path.includes('offset=0')?[a]:[b],{scope_note:'范围已核对'})});

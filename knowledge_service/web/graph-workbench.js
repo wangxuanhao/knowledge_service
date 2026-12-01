@@ -90,11 +90,56 @@
     if(path)for(const id of path.nodes)if(candidates.has(id))visible.add(id);
     if(data.some(node=>node.label?.show!==visible.has(node.id)))chart.setOption({series:[{data:data.map(node=>({...node,label:{...node.label,show:visible.has(node.id)}}))}]});
   }
+  function screenBox(element){
+    const box=element.getBoundingRect().clone(),transform=element.getComputedTransform();
+    if(transform)box.applyTransform(transform);
+    return box;
+  }
+  function cullEdgeLabels(){
+    const {chart}=state,series=chart.getModel().getSeriesByIndex(0);
+    if(!series?.option.edgeLabel?.show)return;
+    const {clientWidth:width,clientHeight:height}=chart.getDom();
+    if(!width||!height)return;
+    const occupied=[],nodes=series.getData(),edges=series.getEdgeData(),labels=[];
+    nodes.each(i=>{
+      const symbol=nodes.getItemGraphicEl(i)?.getSymbolPath();
+      if(!symbol)return;
+      occupied.push(screenBox(symbol));
+      const text=symbol.getTextContent();
+      if(text&&!text.ignore)occupied.push(screenBox(text));
+    });
+    edges.each(i=>{
+      const line=edges.getItemGraphicEl(i),text=line?.getTextContent();
+      if(!text?.style.text)return;
+      const hidden=text.ignore;
+      if(hidden){
+        // ECharts skips positioning ignored text. Measure it with the current curve and camera.
+        text.ignore=false;line.markRedraw();line.beforeUpdate();
+      }
+      labels.push({id:edges.getId(i),box:screenBox(text)});
+      text.ignore=hidden;
+    });
+    const preferred=new Set(path?.steps.map(step=>step.edge.id)||state.focus?.edgeIds);
+    labels.sort((a,b)=>Number(preferred.has(b.id))-Number(preferred.has(a.id))||a.box.width*a.box.height-b.box.width*b.box.height);
+    const shown=new Set();
+    for(const {id,box} of labels){
+      const {x,y,width:w,height:h}=box;
+      if(x<2||y<2||x+w>width-2||y+h>height-2)continue;
+      if(occupied.some(b=>x<b.x+b.width+3&&x+w+3>b.x&&y<b.y+b.height+3&&y+h+3>b.y))continue;
+      occupied.push(box);shown.add(id);
+    }
+    const links=series.option.links;
+    if(links.some(link=>(link.label?.show!==false)!==shown.has(link.id))){
+      chart.setOption({series:[{links:links.map(link=>({...link,label:{...link.label,show:shown.has(link.id)?undefined:false}}))}]});
+    }
+  }
   function queueCull(delay=0){
     if(cullFrame)cancelAnimationFrame(cullFrame);cullFrame=0;
     if(cullTimer)clearTimeout(cullTimer);cullTimer=0;
     const current=state,serial=generation;if(!current)return;
-    const schedule=()=>{cullTimer=0;cullFrame=requestAnimationFrame(()=>{cullFrame=0;if(state===current&&serial===generation)cullNames();});};
+    const schedule=()=>{cullTimer=0;cullFrame=requestAnimationFrame(()=>{
+      cullFrame=0;if(state===current&&serial===generation){cullNames();cullEdgeLabels();}
+    });};
     if(delay)cullTimer=setTimeout(schedule,delay);else schedule();
   }
   function preserveTransform(nodes,chart){
@@ -224,10 +269,10 @@
       state.chart.setOption({series:[{data,links:state.styles.links,
         ...bounds(data,state.chart.getWidth(),state.chart.getHeight()),center:null,zoom:1,
         emphasis:{focus:'adjacency'}}]});
-      state.highlighted=false;capture();clearPath('已重新布局，知识内容未修改。');
+      state.highlighted=false;capture();clearPath('已按画布尺寸重新布局。');
       queueCull();
     });
-    relayout.id='graph-relayout';relayout.title='重新排列节点；只改变本次浏览布局';$('graph-reset-view').after(relayout);
+    relayout.id='graph-relayout';relayout.title='按关系和画布尺寸重新排列节点';$('graph-reset-view').after(relayout);
   }
   function mount(chart,graph,project,inspect,scope,options={}){
     clearWheel();
@@ -349,6 +394,15 @@
     if(path||state.focus)highlight();
     queueCull();
   }
+  function setEdgeLabels(show){
+    if(!state)return;
+    const {chart,graph}=state;
+    chart.setOption({series:[{edgeLabel:{show:show&&graph.nodes.length<=20},emphasis:{edgeLabel:{show}},select:{edgeLabel:{show}}}]});
+    if(show){queueCull();return;}
+    // Drop cached emphasis text so hovering cannot revive labels while the setting is off.
+    const edges=chart.getModel().getSeriesByIndex(0).getEdgeData();
+    edges.each(i=>edges.getItemGraphicEl(i)?.removeTextContent());
+  }
   function reveal(){
     if(!state)return;
     if(revealFrame)cancelAnimationFrame(revealFrame);
@@ -396,5 +450,5 @@
     chart.dispatchAction({type:'highlight',seriesIndex:0,dataType:'edge',dataIndex:state.graph.edges.indexOf(edge)});queueCull();return true;
   }
   function clear(){window.GraphExplorer?.clear();generation++;clearWheel();if(revealFrame)cancelAnimationFrame(revealFrame);revealFrame=0;if(cullFrame)cancelAnimationFrame(cullFrame);cullFrame=0;if(cullTimer)clearTimeout(cullTimer);cullTimer=0;state?.chart.__maintenanceResetGesture?.();state=null;path=null;scopeStamp='';session.clear();if(host){host.open=false;syncTools();host.remove();host=null;}toggle?.remove();toggle=null;$('graph-relayout')?.remove();}
-  window.GraphWorkbench={positions,viewport,bounds,mount,fit,zoom,setLabels,setFocus,showExactPath,locate,focusRecord,reveal,selection,canClick:()=>session.canClick(),clear};
+  window.GraphWorkbench={positions,viewport,bounds,mount,fit,zoom,setLabels,setEdgeLabels,setFocus,showExactPath,locate,focusRecord,reveal,selection,canClick:()=>session.canClick(),clear};
 })();

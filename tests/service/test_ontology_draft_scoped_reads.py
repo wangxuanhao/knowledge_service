@@ -102,10 +102,16 @@ def fixture():
 def service_class(extra=None):
     namespace = {'Ontology': lambda turtle: SimpleNamespace(summary=lambda: {'turtle': turtle}),
                  '_semantic_operation': lambda row: row,
-                 'apply_operations': lambda turtle, rows, verify=True: turtle + ':' + ','.join(
-                     row['id'] for row in rows),
                  'PENDING_STATES': {'pending'}, 'FINAL_STATES': {'accepted', 'rejected'},
                  '_STATUS_LABEL': {}, '_STATUS_COPY': {}, **(extra or {})}
+
+    def replay_operations(turtle, rows, *, verify=True):
+        replayed = turtle + ':' + ','.join(row['id'] for row in rows)
+        ontology = namespace['Ontology'](replayed)
+        ontology.graph = SimpleNamespace(serialize=lambda **kwargs: replayed)
+        return ontology
+
+    namespace['replay_operations'] = replay_operations
     return load_class('knowledge_service/services/ontology_drafts.py', 'OntologyDrafts',
                       namespace, {'_history', '_effective_operations', '_effective_from_history',
                                   '_active_operations', '_active_from_history',
@@ -153,7 +159,7 @@ class ScopedDraftReadTests(unittest.TestCase):
     def test_stage_uses_one_derived_state_per_call_without_caching_across_calls(self):
         service = service_class()()
         draft = {'id': 'd', 'status': 'pending', 'revision': 4}
-        service.store = SimpleNamespace(list=lambda project: [draft])
+        service.store = SimpleNamespace(stage_inputs=lambda project, draft_id: (1, 1, draft))
         calls = {'rebase': 0, 'phase': 0}
         current = {'rebase': None, 'phase': 'editing'}
 
@@ -166,7 +172,7 @@ class ScopedDraftReadTests(unittest.TestCase):
             return current['phase']
 
         service.needs_rebase, service.pending_phase = rebase, phase
-        service._active_operations = lambda *args: []
+        service._history = lambda *args, **kwargs: ([], [])
         result = service.stage_state('p', 'd')
         self.assertEqual(calls, {'rebase': 1, 'phase': 1})
         self.assertEqual(result['next_action']['kind'], 'design')
@@ -215,7 +221,7 @@ class ScopedDraftReadTests(unittest.TestCase):
         service._overlay_dependency_issues = lambda *args: ([], [])
         service._extend_unique = lambda target, values: target.extend(values)
         service._source_snapshot = sources
-        service.quality_engine = SimpleNamespace(check=quality)
+        service._prepare_quality_engine = lambda: SimpleNamespace(check=quality)
         service.repository = SimpleNamespace(current_records=read)
         service.validation_rule_version = 'test-rule'
         report, fingerprint, _ = service._compute_validation(

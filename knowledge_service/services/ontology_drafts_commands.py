@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+import logging
 
+from ..core.logging import log_operation
 from .ontology_drafts_core import (
     EDITABLE_STATES, _status_guard, _canonical_json, _fingerprint, _semantic_operation,
 )
@@ -26,7 +28,7 @@ from rdflib.plugins.serializers.turtle import TurtleSerializer
 import json
 from .llm_runtime import llm_operation
 
-
+LOG = logging.getLogger(__name__)
 
 _TURTLE_ACTIONS = {'turtle', 'replace_turtle', 'diff_turtle', 'import_turtle'}
 
@@ -189,14 +191,15 @@ class DraftCommandMixin:
     @llm_operation
     def discover_parents(self, project_id, draft_id, expected_revision):
         """Append fresh hierarchy suggestions without replacing existing draft edits."""
-        from collections import Counter
         from . import hierarchy_suggestion
 
-        draft = self.store.get(project_id, draft_id)
-        self._assert_revision(draft, expected_revision)
-        _status_guard(draft, EDITABLE_STATES, '发现父类')
-        self._check_current(project_id, draft, expected_revision)
-        turtle, _ = self._ontology_for_draft(project_id, draft)
+        with self.repository.read_snapshot():
+            draft = self.store.get(project_id, draft_id)
+            self._assert_revision(draft, expected_revision)
+            _status_guard(draft, EDITABLE_STATES, '发现父类')
+            self._check_current(project_id, draft, expected_revision)
+            history_rows = self._history(project_id, draft_id)
+            turtle, _ = self._ontology_for_draft(project_id, draft, history=history_rows[0])
         ontology = Ontology(turtle)
         classes = [item for item in ontology.summary()['classes'] if item.get('active') is not False]
         labels = [str(item.get('label_zh') or item.get('label') or item.get('name')
@@ -206,10 +209,13 @@ class DraftCommandMixin:
                    else f"{label} [class {index + 1}: {item['id']}]"): URIRef(item['id'])
                   for index, (label, item) in enumerate(zip(labels, classes))}
         if len(lookup) < 2:
-            return {'draft': self.get(project_id, draft_id), 'added_count': 0, 'skipped_count': 0}
+            return {'draft': self._preview(project_id, draft, overlay_turtle=turtle,
+                                           history_rows=history_rows),
+                    'added_count': 0, 'skipped_count': 0}
         try:
-            raw = hierarchy_suggestion.suggest_hierarchy(
-                list(lookup), request_name=draft.get('title') or '', refresh=True)
+            with log_operation(LOG, '父类发现模型调用'):
+                raw = hierarchy_suggestion.suggest_hierarchy(
+                    list(lookup), request_name=draft.get('title') or '', refresh=True)
         except hierarchy_suggestion.HierarchySuggestionsUnavailable:
             raise
         except Exception as exc:
@@ -217,7 +223,8 @@ class DraftCommandMixin:
                 '父类发现模型请求失败，请稍后重试') from exc
         suggestions = hierarchy_suggestion.parse_suggestions(raw, list(lookup))
         graph = ontology.graph
-        added = skipped = 0
+        additions = []
+        skipped = 0
         for child_name, parents in suggestions.items():
             child = lookup[child_name]
             for parent_name in parents:
@@ -227,18 +234,41 @@ class DraftCommandMixin:
                     skipped += 1
                     continue
                 graph.add((child, RDFS.subClassOf, parent))
-                added += 1
-        # No database transaction is held across the model request. A concurrent
-        # edit or publication must reject the stale result, including no-op runs.
-        fresh = self.store.get(project_id, draft_id)
-        self._assert_revision(fresh, expected_revision)
-        _status_guard(fresh, EDITABLE_STATES, '发现父类')
-        self._check_current(project_id, fresh, expected_revision)
-        updated = (self.command(project_id, draft_id, expected_revision, {
-            'action': 'diff_turtle', 'edited_turtle': graph.serialize(format='turtle'),
-            'reason': '根据当前结构重新发现父类，待人工审核',
-        }) if added else self.get(project_id, draft_id))
-        return {'draft': updated, 'added_count': added, 'skipped_count': skipped}
+                additions.append((str(child), str(parent)))
+        updated = self._append_discovered_parents(
+            project_id, draft, expected_revision, turtle, additions, history_rows)
+        return {'draft': updated, 'added_count': len(additions), 'skipped_count': skipped}
+
+    def _append_discovered_parents(self, project_id, draft, expected_revision,
+                                   turtle, additions, history_rows):
+        draft_id = draft['id']
+        compiled = []
+        if additions:
+            # Preserve the Turtle compiler's child/parent ordering so each
+            # operation sees the same predecessors when computing its impact.
+            raw = [{'action': 'add_parent', 'target_iri': child, 'after': {'value': parent}}
+                   for child, parent in sorted(additions)]
+            replay = _TurtleOperationReplay(turtle, rebuild=True)
+            compiled = self._rebuild_operations(
+                project_id, draft, raw, replay.ontology,
+                {'reason': '根据当前结构重新发现父类，待人工审核'}, _strict_replay=replay)
+            turtle = replay.ontology.graph.serialize(format='turtle')
+
+        # Model inference and graph compilation run outside the write unit.
+        # Recheck the inputs even when the model yields no new edges.
+        with self.repository.unit_of_work():
+            fresh = self.store.get(project_id, draft_id)
+            self._assert_revision(fresh, expected_revision)
+            _status_guard(fresh, EDITABLE_STATES, '发现父类')
+            self._check_current(project_id, fresh, expected_revision)
+            if compiled:
+                history, decisions = history_rows
+                saved = self.store.append_operations(project_id, draft_id, compiled)
+                history_rows = ([*history, *saved], decisions)
+                fresh = self._cas(project_id, draft_id, expected_revision, {
+                    'validation_report': None, 'validation_fingerprint': None,
+                    'submitted_at': None})
+        return self._preview(project_id, fresh, overlay_turtle=turtle, history_rows=history_rows)
 
     @staticmethod
     def _operation_args(command):
@@ -357,25 +387,30 @@ class DraftCommandMixin:
         return raw
 
     def _rebuild_operations(self, project_id, draft, operations, ontology, command,
-                            *, _intake_records=None, _intake_in_place=False):
+                            *, _intake_record_impacts=None, _intake_replay=None,
+                            _strict_replay=None):
         evidence = self._authoritative_evidence(draft, command)
         confidence = command.get('confidence')
         rebuilt = []
         turtle_command = command.get('action') in _TURTLE_ACTIONS
-        initial = None if _intake_in_place else ontology.graph.serialize(format='turtle')
-        replay = _TurtleOperationReplay(initial, rebuild=True) if turtle_command and operations else None
+        initial = (None if _intake_replay is not None or _strict_replay is not None
+                   else ontology.graph.serialize(format='turtle'))
+        replay = _strict_replay
+        if replay is None and turtle_command and operations:
+            replay = _TurtleOperationReplay(initial, rebuild=True)
         record_impacts = (_TurtleRecordImpacts(self.repository.current_records(project_id))
                           if replay is not None else None)
         working = (replay.ontology if replay is not None else
-                   ontology if _intake_in_place else Ontology(initial))
+                   ontology if _intake_replay is not None else Ontology(initial))
         for raw in operations:
             action = raw['action']
             target = raw['target_iri']
             impact_context = {'ontology': working}
-            if _intake_records is not None:
-                impact_context['records'] = _intake_records
-            if _intake_in_place:
+            if _intake_record_impacts is not None:
+                impact_context['_record_impacts'] = _intake_record_impacts
+            if _intake_replay is not None:
                 impact_context['_turtle_order'] = True
+                impact_context['_named_turtle_order'] = _intake_replay.named
             if replay is not None:
                 impact_context['_record_impacts'] = record_impacts
                 impact_context['_named_turtle_order'] = replay.named
@@ -408,13 +443,15 @@ class DraftCommandMixin:
                 item['risk'] = 'medium'
                 item['fingerprint'] = operation_fingerprint(item)
             rebuilt.append(item)
-            if _intake_in_place:
-                _apply_operations(working, [item])
+            if _intake_replay is not None:
+                _intake_replay.apply(item, in_place=True)
                 continue
             if replay is not None:
                 try:
                     replay.apply(item)
                 except ValueError:
+                    if _strict_replay is not None:
+                        raise
                     continue
                 working = replay.ontology
                 continue
@@ -436,12 +473,13 @@ class DraftCommandMixin:
                or any(key in command for key in ('supersedes_operation_id', 'operation_id'))
                for command in commands):
             raise ValueError('intake suggestions must be additive atomic commands')
-        # Preserve caller ownership even if a later command fails. All following
-        # commands and definition checks reuse this single mutable working graph.
-        working = Ontology(ontology.graph.serialize(format='turtle'))
-        records = self.repository.current_records(project_id)
+        # Validate the starting graph once and use local checks for safe atoms.
+        # The caller's graph remains independent if any command fails.
+        replay = _TurtleOperationReplay(ontology.graph.serialize(format='turtle'))
+        record_impacts = _TurtleRecordImpacts(self.repository.current_records(project_id))
         compiled = []
         for command in commands:
+            working = replay.ontology
             # Recursive Turtle emission assigns fresh blank-node identities on
             # the legacy path. Preserve that path only for impacts that expose
             # incoming blank nodes (e.g. SHACL paths or OWL union list cells).
@@ -449,17 +487,18 @@ class DraftCommandMixin:
                 working.graph.subjects(None, URIRef(command['target_iri'])))
             built = self._compile_command(
                 project_id, draft, command, working,
-                _intake_records=records, _intake_in_place=in_place)
+                _intake_record_impacts=record_impacts,
+                _intake_replay=replay if in_place else None)
             if not in_place:
-                working = Ontology(apply_operations(
+                replay = _TurtleOperationReplay(apply_operations(
                     working.graph.serialize(format='turtle'), built))
             compiled.extend(built)
         # Also validate empty selections and retain a whole-graph boundary check.
-        _apply_operations(working, [])
+        _apply_operations(replay.ontology, [])
         return compiled
 
     def _compile_command(self, project_id, draft, command, ontology,
-                         *, _intake_records=None, _intake_in_place=False):
+                         *, _intake_record_impacts=None, _intake_replay=None):
         if not isinstance(command, dict):
             raise ValueError('command must be an object')
         action = command.get('action')
@@ -550,8 +589,8 @@ class DraftCommandMixin:
         return self._rebuild_operations(project_id, draft, [{
             'action': action, 'target_iri': target,
             'before': before, 'after': after,
-        }], ontology, command, _intake_records=_intake_records,
-            _intake_in_place=_intake_in_place)
+        }], ontology, command, _intake_record_impacts=_intake_record_impacts,
+            _intake_replay=_intake_replay)
 
     def _impact(self, project_id, target_iri, *, ontology=None, records=None,
                 _turtle_order=False, _named_turtle_order=False, _record_impacts=None):
@@ -620,14 +659,15 @@ class DraftCommandMixin:
             _status_guard(draft, EDITABLE_STATES, '修改本体',
                           '先在设计阶段点「提交审核」把变更集合冻结，再逐项审核。')
             self._check_current(project_id, draft, expected_revision)
-            base_turtle, effective = self._ontology_for_draft(project_id, draft)
-            ontology = Ontology(base_turtle)
+            history, decisions = self._history(project_id, draft_id)
+            effective = self._active_from_history(history)
+            base_turtle = self._base_turtle(project_id, draft['base_ontology_id'])
+            ontology = Ontology(self._apply_active_overlay(base_turtle, effective))
             action = command.get('action') if isinstance(command, dict) else None
             supersedes = command.get(
                 'supersedes_operation_id', command.get('operation_id'))
             if action == 'withdraw_operation':
-                current = {row['id']: row for row in self._effective_operations(
-                    project_id, draft_id)}
+                current = {row['id']: row for row in self._effective_from_history(history)}
                 withdrawn = current.get(supersedes)
                 if withdrawn is None:
                     raise ValueError('withdrawn operation is not current')
@@ -653,8 +693,7 @@ class DraftCommandMixin:
                                   if (row.get('validation') or {}).get('rebase_status') != 'conflict'
                                   and not (row.get('validation') or {}).get('errors')]
                         ontology = Ontology(apply_operations(
-                            self._base_turtle(project_id, draft['base_ontology_id']),
-                            map(_semantic_operation, prefix)))
+                            base_turtle, map(_semantic_operation, prefix)))
                 compiled = self._compile_command(
                     project_id, draft, command, ontology)
             if supersedes:
@@ -677,20 +716,17 @@ class DraftCommandMixin:
             else:
                 candidate_operations.extend(compiled)
 
-            working = self._base_turtle(project_id, draft['base_ontology_id'])
-            replay = (_TurtleOperationReplay(working)
-                      if action in _TURTLE_ACTIONS and candidate_operations else None)
+            replay = _TurtleOperationReplay(base_turtle) if candidate_operations else None
             compiled_ids = {id(operation) for operation in compiled}
             for operation in candidate_operations:
                 validation = operation.get('validation') or {}
                 if validation.get('errors') or validation.get('withdrawn'):
                     continue
                 try:
-                    semantic = _semantic_operation(operation)
-                    if replay is not None:
-                        replay.apply(semantic)
-                    else:
-                        working = apply_operations(working, [semantic])
+                    # Failure in a previously stored atom aborts the request,
+                    # so only new atoms need a replay that can discard the edit.
+                    replay.apply(_semantic_operation(operation),
+                                 in_place=id(operation) not in compiled_ids)
                 except ValueError as exc:
                     if id(operation) not in compiled_ids:
                         raise
@@ -706,12 +742,12 @@ class DraftCommandMixin:
                     operation['fingerprint'] = operation_fingerprint(operation)
             if replay is not None:
                 replay.finish()
-            self.store.append_operations(project_id, draft_id, compiled)
+            saved = self.store.append_operations(project_id, draft_id, compiled)
             # 改了变更集合 = 这一轮的提交失效：请求回到「还没提交」，
             # 必须重新提交并校验（旧决定也会因为 operation_fingerprint 变化而失效）。
             updated = self._cas(project_id, draft_id, expected_revision, {
                 'validation_report': None, 'validation_fingerprint': None,
                 'submitted_at': None})
-        return self._preview(project_id, updated)
+        return self._preview(project_id, updated, history_rows=([*history, *saved], decisions))
 
     # -------------------------------------------------------------- validation

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from knowledge_service.repository import Repository
 from knowledge_service.services.formal_writes import FormalFactWriter, _Planner, canonical_attribute_key
+from knowledge_service.services.ontology import Ontology
 from knowledge_service.services.service import KnowledgeService
 
 
@@ -149,7 +150,8 @@ class WriteSnapshotReuseTests(unittest.TestCase):
         before = copy.deepcopy(dict(state))
         changed = {**old, 'value': 2}
         planner = _Planner(state, 'manual_write', [], {'attribute': 1},
-                           {'records': [changed], 'suppress_auto_assertions': True})
+                           {'records': [changed], 'suppress_auto_assertions': True},
+                           ontology=Ontology(ONTOLOGY))
         actions, _, _ = planner.build()
         self.assertTrue(any(action['kind'] == 'fact_key_retire' for action in actions))
         action = next(item for item in actions if item['kind'] == 'record_put')

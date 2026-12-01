@@ -43,6 +43,7 @@ def check_publication_delivery(width, output=None):
             fixtureCalls.push({url,body,method});url=url.replace('?view=review','').replace('&view=review','');
             if(url.endsWith('/ontologies'))return {versions:saved?[...priorVersions,fixtureVersion]:[]};
             if(url.endsWith('/publish-readiness'))return {ready:true,revision:6,validation_fingerprint:'fp',approval_counts:{approved:188},items:[]};
+            if(url.endsWith('/discover-parents'))return new Promise(resolve=>window.finishParents=()=>resolve({added_count:0,draft:fixtureDraft}));
             if(url.endsWith('/publish'))return new Promise(resolve=>window.finishPublish=()=>{saved=true;fixtureDraft={...fixtureDraft,status:'accepted',revision:7,published_ontology_id:'v1'};resolve(structuredClone(fixtureVersion));});
             if(saved&&(url.endsWith('/ontology')||url.endsWith('/ontology-drafts'))){if(waitSync)await new Promise(resolve=>syncResolvers.push(resolve));if(failSync)throw Error('模拟页面同步读取失败');}
             if(url.endsWith('/ontology'))return fixtureVersion;
@@ -62,9 +63,25 @@ def check_publication_delivery(width, output=None):
         }''')
         controls=page.locator('#om-workspace-controls')
         controls.locator('.om-pub-note').fill('确认本轮定义与知识')
+        publish=controls.get_by_role('button',name=re.compile('^发布'))
+        page.evaluate('() => { void OntologyModel.discoverParents(); }')
+        page.wait_for_function("typeof window.finishParents==='function'")
+        assert publish.is_disabled()
+        assert '正在发现父类' in publish.get_attribute('title')
+        publish.dispatch_event('click')
+        message = page.evaluate("""() => OntologyModel.sendCommand({action:'add_parent'})
+            .then(() => null, error => error.message)""")
+        assert '正在发现父类' in message
+        assert page.evaluate("fixtureCalls.filter(c=>c.method==='POST').length")==1
+        page.evaluate('finishParents()')
+        page.wait_for_function('!OntologyModel.S.discoveringParents')
+        page.evaluate("fixtureCalls=fixtureCalls.filter(c=>!c.url.includes('/discover-parents'))")
         controls.get_by_role('button',name=re.compile('^发布')).click()
         page.wait_for_function('typeof window.finishPublish===\'function\'')
         assert page.locator('#om-actions-host').get_attribute('aria-busy')=='true'
+        assert page.locator('#om-discover-parents').is_disabled()
+        page.evaluate('OntologyModel.discoverParents()')
+        assert not page.evaluate("fixtureCalls.some(call => call.url.includes('/discover-parents'))")
         page.evaluate('finishPublish()')
         banner=page.locator('#om-publication-feedback')
         banner.get_by_text('已发布为 v1 · 正式版本已生效',exact=True).wait_for()
@@ -72,6 +89,7 @@ def check_publication_delivery(width, output=None):
         assert '2026' in banner.inner_text() and '118' in banner.inner_text()
         assert page.evaluate('OntologyModel.S.draft===null && OntologyModel.S.ontologyId===\'v1\'')
         assert page.locator('#om-actions-host').get_attribute('aria-busy')=='false'
+        assert page.locator('#om-discover-parents').is_enabled()
         assert page.evaluate("fixtureCalls.filter(c=>c.method==='POST').length")==1
         assert not page.evaluate("fixtureCalls.some(c=>c.method==='GET'&&/ontology-drafts\\/draft(?:\\?|$)/.test(c.url)&&!c.url.includes('readiness'))")
         if output:

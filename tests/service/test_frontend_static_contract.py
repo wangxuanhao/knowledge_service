@@ -210,7 +210,7 @@ def test_document_upload_workspace_contract():
                    '@media(max-width:850px)', ':focus-visible'):
         assert marker in css, marker
     assert '/assets/workbench.css?v=split-previews-20261110-1' in html
-    assert '/assets/ingest-mode.js?v=display-time-20261123-1' in html
+    assert '/assets/ingest-mode.js?v=applicability-unfilled-20261126-1' in html
     assert 'max_batch_items' in js and 'max_batch_bytes' in js
     assert re.search(r'/assets/workbench\.js\?v=[\w.-]+', html)
 
@@ -404,16 +404,13 @@ def test_hierarchy_view_is_renamed_and_fitted_to_the_band_frame():
     assert '层级树' in model, '视图页签必须叫「层级树」'
     assert '分层视图' not in model, '旧名「分层视图」必须彻底消失'
     # 摆位与缩放分开：preset 不 fit，改成按层带外框自己算 zoom/pan
-    assert 'fit: false' in canvas
-    assert 'function fitBox(box, pad)' in canvas
-    assert 'function drawBands(bands)' in canvas
-    # drawBands 必须把层带外框交回去当居中判据：左边界含 NODE_W/2 + BAND_PAD、
-    # 宽度含两侧 BAND_PAD（曾经只从 -BAND_PAD 起，最左列的左半边露在带外，
-    # 右边缘又被容器切掉，"居中"永远差一截）。
-    assert 'return { x1: -NODE_W / 2 - BAND_PAD' in canvas, \
-        'drawBands 必须把层带外框交回去当居中判据'
-    # 层号标签画在带内侧：以前在带外左侧会把外框撑偏，"居中"永远差一截
-    assert 'lx: mx + 4' in canvas, '层号标签必须画在层带内侧左上角（随带左/顶缘走）'
+    assert re.search(r"layout\(\{name:'preset', positions, fit:\s*false", canvas)
+    assert 'drawBands(rows);\n    fitHierarchyOverview();' in canvas
+    assert 'Math.min(...visible.map(band => band.mx))' in canvas
+    assert 'Math.max(...visible.map(band => band.mx + band.w))' in canvas
+    assert 'Math.min(...positions.map(p => p.x)) - NODE_W / 2 - BAND_PAD' in canvas
+    assert 'Math.max(...positions.map(p => p.x)) + NODE_W / 2 + BAND_PAD - b.mx' in canvas
+    assert "b.label?.setAttribute('x', (b.mx + BAND_PAD).toFixed(1))" in canvas
 
 
 def test_canvas_has_a_create_entry_because_without_it_parent_cannot_be_added():

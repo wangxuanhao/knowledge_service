@@ -46,7 +46,8 @@ function setup({documents=[documentRow('one'),documentRow('two','failed')],write
   const make=(tag,id,parent=document.body)=>{const node=document.createElement(tag);node.id=id;parent.append(node);return node;};
   const page=make('section','tab-sources'),panel=make('div','sources-panel',page),layout=make('div','sources-layout',panel);layout.className='source-layout';
   const list=make('div','source-list',layout),article=make('article','source-article',layout),title=make('h3','source-title',article),body=make('pre','source-body',article);
-  const refresh=make('button','load-sources',panel),upload=make('button','upload-source',panel),project=make('select','project');
+  const actions=make('div','source-actions',panel);actions.className='source-actions-row';
+  const refresh=make('button','load-sources',actions),upload=make('button','upload-source',actions),project=make('select','project');
   const requests=[],sourceRequests=[],fetches=[],revoked=[],drawers=[],navigation=[],external=[];let scopeRevision=0,scopeValue={filters:null};
   const WorkspaceDrawers=require('../../../knowledge_service/web/workspace-drawers.js').createManager(document),createDrawer=WorkspaceDrawers.create;
   WorkspaceDrawers.create=options=>{const drawer=createDrawer(options);drawer.options=options;drawers.push(drawer);return drawer;};

@@ -41,6 +41,15 @@ test('specified local dates convert to UTC deterministically and reject normaliz
   assert.throws(()=>temporal.capture({mode:'all',knownAt:'bad date'}),/系统/);
 });
 
+test('condition pickers share strict conversion between local inputs and stored timestamps',()=>{
+  const script=`const t=require(process.argv[1]);
+    const instant=t.parseLocalInput('2026-11-26T15:20:00.123','失效时间');
+    process.stdout.write(JSON.stringify([instant,t.formatLocalInput(instant)]));`;
+  const result=JSON.parse(execFileSync(process.execPath,['-e',script,file],{env:{...process.env,TZ:'Asia/Shanghai'}}));
+  assert.deepEqual(result,['2026-11-26T07:20:00.123Z','2026-11-26T15:20:00.123']);
+  assert.throws(()=>temporal.parseLocalInput('2026-02-30T12:00','失效时间'),/失效时间/);
+});
+
 test('restoring a frozen current point never silently refreshes it',()=>{
   assert.equal(typeof temporal.restore,'function');
   const scope={valid_at:'2026-10-28T01:02:03.456Z',known_at:'2024-01-01T00:30:00.000Z',include_unknown:false};
@@ -93,6 +102,23 @@ function editor(){
   vm.runInNewContext(read('workspace-context-ui.js'),environment);
   return {get,store,context,apply:()=>bridge.apply(),restore:()=>bridge.restore(),reset:()=>bridge.reset(),page:value=>{page=value;bridge.restore();}};
 }
+
+test('applied filter chips show the selected fields and remove only the clicked condition',()=>{
+  const e=editor();
+  const expires={field:'valid_until',op:'lte',value:'2026-11-26T08:30:00Z'};
+  const alternatives={or:[{field:'metadata.region',op:'eq',value:'华北'},{field:'metadata.region',op:'eq',value:'华东'}]};
+  e.store.edit('p','search',{filters:{and:[expires,alternatives]}});
+  e.store.apply('p','search');
+  e.restore();
+  const chips=()=>e.get('applied-scope-chips').children;
+  assert.deepEqual(chips().map(node=>node.textContent),[
+    '失效时间 小于等于 2026年11月26日 16:30:00 ×','且','（region 等于 华北 或 region 等于 华东） ×',
+  ]);
+  chips()[0].onclick();
+  assert.deepEqual(e.store.read('p','search').filters,{and:[alternatives]});
+  chips()[0].onclick();
+  assert.equal(e.store.read('p','search').filters,null);
+});
 
 test('shared editor preserves combined scope on invalid dates, restores, copies and resets all pages',()=>{
   const e=editor(),original={valid_at:'2024-02-01T00:00:00.000Z',known_at:'2025-01-01T00:00:00.000Z',include_unknown:false,

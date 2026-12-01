@@ -3,12 +3,24 @@
 Previews are pure reads. A confirmed selection and its receipt share the draft
 CAS transaction; immutable discovery runs provide the request identity ledger.
 """
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections import OrderedDict
 from copy import deepcopy
+from dataclasses import dataclass
 import hashlib
+import hmac
+import json
+import logging
+from threading import Lock
+from time import monotonic
+import os
+import secrets
 
+from httpx import HTTPError
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
-from rdflib.namespace import OWL
+from rdflib.namespace import OWL, SKOS
 
+from .intake_vocabulary import IntakeVocabulary, suggest_type_equivalences
 from .ontology import Ontology
 from .ontology_discovery import (
     _candidates, _iri, _materialize_candidates, _materialized_candidate_ids,
@@ -19,9 +31,43 @@ from .ontology_drafts_core import (
     ValidationFailed, _fingerprint, _status_guard,
 )
 from .ontology_operations import canonical_turtle_diff
+from ..core.logging import log_operation
+from ..domain.ontology_names import canonical_name
 from ..repository.discovery_run_store import DiscoveryRunConflict
 from ..repository.page_reads import PageReads
 from ..utils.attributes import primitive_datatype
+
+
+LOG = logging.getLogger(__name__)
+_PROCESS_PREVIEW_KEY = secrets.token_bytes(32)
+
+
+def _sign_preview(token, key):
+    return hmac.new(key, b'ontology-intake-preview\0' + token.encode(), hashlib.sha256).hexdigest()
+
+
+def _preview_fingerprint(digest, equivalences, key):
+    encoded = json.dumps(equivalences, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    token = digest + '.' + urlsafe_b64encode(encoded.encode('utf-8')).decode('ascii')
+    return token + '.' + _sign_preview(token, key)
+
+
+def _preview_equivalences(fingerprint, key):
+    """Replay the preview's model decisions without another external call."""
+    if '.' not in fingerprint:
+        return {}
+    try:
+        token, _, signature = fingerprint.rpartition('.')
+        if len(token) > 1_000_000 or not hmac.compare_digest(_sign_preview(token, key), signature):
+            raise ValueError
+        _, _, encoded = token.partition('.')
+        result = json.loads(urlsafe_b64decode(encoded))
+        if (not isinstance(result, dict) or len(result) > 10_000
+                or not all(isinstance(value, str) for value in result.values())):
+            raise ValueError
+        return result
+    except (ValueError, TypeError) as exc:
+        raise ValidationChanged('类型归并预览已变化，请重新预览') from exc
 
 
 def materialized_records(repository, project_id):
@@ -29,8 +75,8 @@ def materialized_records(repository, project_id):
     records = [x for x in repository.current_records(project_id,
                kinds=['entity', 'relation', 'attribute']) if not x.get('metadata', {}).get('_deleted')]
     by_record = {}
-    for assertion in repository.list_assertions(project_id):
-        if assertion['status'] == 'accepted' and assertion.get('canonical_record_id'):
+    for assertion in repository.list_assertions(project_id, status='accepted'):
+        if assertion.get('canonical_record_id'):
             by_record.setdefault(assertion['canonical_record_id'], []).append(assertion['id'])
     return [{**record, 'metadata': {**{k: v for k, v in record.get('metadata', {}).items()
                 if k not in {'discovery_candidate_id', 'discovery_candidate_ids'}},
@@ -80,6 +126,27 @@ def prepare_intake_facts(repository, project_id, records, candidates, *, publica
 
 KINDS = {'entity': 'class', 'relation': 'relation', 'attribute': 'attribute'}
 
+
+@dataclass
+class _SelectionInputs:
+    mappings: dict
+    overlay: str
+    draft_operations: list
+    records: list
+    materialized_candidate_ids: set
+
+
+@dataclass
+class _IntakeSelection:
+    baseline: str
+    draft: dict | None
+    overlay: str
+    draft_operations: list
+    page_inputs: dict
+    candidates_by_id: dict
+    candidates: list
+
+
 # Immutable discovery runs keep the response only so an idempotent retry can
 # return the original receipt. The live response also carries the full draft
 # (including every effective operation) and the whole candidate snapshot; both
@@ -90,6 +157,18 @@ _REPLAY_RESULT_DROP = frozenset({'associated_fact_scope'})
 _REPLAY_DRAFT_KEYS = ('id', 'project_id', 'status', 'revision', 'title',
                       'base_ontology_id', 'published_ontology_id', 'source_kind',
                       'created_at', 'updated_at', 'submitted_at', 'validated_at')
+_PREVIEW_CACHE_LIMIT = 4
+_PREVIEW_TTL_SECONDS = 300
+_PREVIEW_CACHE_MAX_CANDIDATES = 2000
+
+
+def intake_receipt_response(result):
+    """Project the same small draft receipt on first confirmation and replay."""
+    draft = result['draft']
+    return {
+        'draft': {key: draft[key] for key in _REPLAY_DRAFT_KEYS if key in draft},
+        'receipt': result['receipt'],
+    }
 
 
 def _replay_result(result):
@@ -248,10 +327,12 @@ def published_terms(turtle):
 
 def assert_intake_sources(repository, project_id, context):
     """Assertions can be withdrawn independently of their source document JSON."""
+    ids = intake_run_ids(context)
+    by_id = repository.intake_source_snapshots(project_id, ids)
     runs, missing_run = [], None
-    for run_id in intake_run_ids(context):
+    for run_id in ids:
         try:
-            runs.append((run_id, repository.get_discovery_run(project_id, run_id)))
+            runs.append((run_id, by_id[run_id]))
         except KeyError as exc:
             # A later missing run must not hide an earlier stale snapshot.
             missing_run = exc
@@ -279,6 +360,7 @@ def assert_intake_sources(repository, project_id, context):
                 raise StaleSource('关联候选断言已发生变化', details={'candidate_id': expected['id']})
     if missing_run is not None:
         raise missing_run
+    return [run for _, run in runs]
 
 
 def close_intake_runs(repository, project_id, context):
@@ -298,6 +380,40 @@ class OntologyIntake:
         self.service = service
         self.repository = service.data
         self.drafts = service.ontology_drafts(publish=True)
+        self._preview_key = os.getenv('KG_JWT_SECRET', '').encode() or _PROCESS_PREVIEW_KEY
+        self._preview_cache = OrderedDict()
+        self._preview_cache_lock = Lock()
+
+    @staticmethod
+    def _preview_cache_identity(p, request, result):
+        return (
+            p, result.get('source_fingerprint'), result.get('preview_fingerprint'),
+            tuple(request['candidate_ids']), request.get('expected_ontology_id'),
+            request.get('target_draft_id'), request.get('expected_revision'),
+            request.get('create_new_draft', False), request.get('name'),
+            tuple(sorted((request.get('confirmed_mappings') or {}).items())),
+            request.get('infer_hierarchy', False),
+        )
+
+    def _remember_preview(self, key, state, prepared):
+        with self._preview_cache_lock:
+            self._preview_cache[key] = (monotonic() + _PREVIEW_TTL_SECONDS, state, prepared)
+            self._preview_cache.move_to_end(key)
+            if len(self._preview_cache) > _PREVIEW_CACHE_LIMIT:
+                self._preview_cache.popitem(last=False)
+
+    def _recall_preview(self, p, request):
+        key = self._preview_cache_identity(p, request, request)
+        with self._preview_cache_lock:
+            entry = self._preview_cache.get(key)
+            if entry is None:
+                return None
+            expires, state, prepared = entry
+            if expires <= monotonic():
+                del self._preview_cache[key]
+                return None
+        current = PageReads(self.repository).intake_dependency_signature(p, request.get('target_draft_id'))
+        return prepared if current == state else None
 
     def inventory(self, p, *, document_id=None, batch_id=None, run_id=None, offset=0, limit=100):
         with self.repository.read_snapshot():
@@ -385,23 +501,23 @@ class OntologyIntake:
                     'expected_ontology_id': parent['id'] if parent else None,
                     'scope_note': scope_note}
 
-    def _plan(self, p, request):
+    def _selection(self, p, request):
         self.repository.get_project(p)
         ids = request['candidate_ids']
-        if not ids or len(ids) != len(set(ids)):
+        selected_ids = set(ids)
+        if not ids or len(ids) != len(selected_ids):
             raise ValueError('请选择不重复的候选 ID')
-        versions = self.repository.list_ontologies(p)
-        parent = versions[-1] if versions else None
-        parent_id = parent['id'] if parent else None
+        parent_id = self.repository.current_ontology_id(p)
         if request.get('expected_ontology_id') != parent_id:
             raise StaleBase('正式本体发布已变化，请重新预览')
-        baseline = parent['turtle'] if parent else ''
+        baseline = self.repository.get_ontology(p, parent_id)['turtle'] if parent_id else ''
         target_id = request.get('target_draft_id')
         new_draft = request.get('create_new_draft', False)
         if target_id and new_draft:
             raise ValueError('请选择现有草案或另建草案，不能同时选择')
         draft = None
         overlay = baseline
+        target_operations = []
         if target_id:
             draft = self.drafts.store.get(p, target_id)
             self.drafts._assert_revision(draft, request.get('expected_revision'))
@@ -409,31 +525,47 @@ class OntologyIntake:
             self.drafts._check_current(p, draft, draft['revision'])
             if draft['base_ontology_id'] != parent_id:
                 raise StaleBase('所选草案不是基于当前正式发布，不能直接加入新候选')
-            overlay, _ = self.drafts._ontology_for_draft(p, draft)
+            overlay, target_operations = self.drafts._ontology_for_draft(p, draft)
         elif request.get('expected_revision') is not None:
             raise ValueError('预期修订必须与目标草案一同提交')
-        inputs = PageReads(self.repository).discovery_inputs(p)
+        inputs = PageReads(self.repository).discovery_selection_inputs(p, ids)
         by_id = {x['id']: x for x in _candidates(inputs['documents'], inputs['assertions'])
                  if x.get('kind') in KINDS}
-        if missing := set(ids) - set(by_id):
+        if missing := selected_ids - set(by_id):
             raise StaleSource('所选候选已不存在', details={'candidate_ids': sorted(missing)})
         selected = [by_id[x] for x in sorted(ids)]
         mappings = request.get('confirmed_mappings') or {}
         if request.get('infer_hierarchy'):
             raise ValueError('选择加入采用确定性结构建议；父类发现请在草案中显式发起')
-        if set(mappings) - set(ids):
+        if set(mappings) - selected_ids:
             raise ValueError('确认映射只能引用本次所选候选')
+        return _IntakeSelection(baseline, draft, overlay, target_operations, inputs, by_id, selected)
+
+    def _plan(self, p, request, *, compared_candidates=None):
+        selection = self._selection(p, request)
+        baseline, draft, overlay = selection.baseline, selection.draft, selection.overlay
+        selected, by_id = selection.candidates, selection.candidates_by_id
+        if compared_candidates is not None and _fingerprint(selected) != compared_candidates:
+            raise StaleSource('类型归并期间所选候选已变化，请重新预览')
+        ids = request['candidate_ids']
+        selected_ids = set(ids)
+        parent_id = request.get('expected_ontology_id')
+        target_id = request.get('target_draft_id')
+        new_draft = request.get('create_new_draft', False)
+        mappings = request.get('confirmed_mappings') or {}
+        equivalences = request.get('type_equivalences') or {}
         terms = published_terms(baseline)
         formal = {x['iri']: x for x in terms}
         overlay_ontology = Ontology(overlay)
         graph = Graph().parse(data=overlay, format='turtle')
+        vocabulary = IntakeVocabulary(selected, graph, mappings)
+        vocabulary.validate(equivalences)
         original = set(graph)
         bindings, conflicts, dependencies = [], [], []
+        normalized_types = {}
         already_bound = set()
-        for run in self.repository.list_intake_runs(p):
-            if run['status'] != 'draft_created':
-                continue
-            overlap = set(run.get('accepted_candidate_ids') or []) & set(ids)
+        for run in self.repository.overlapping_intake_bindings(p, ids):
+            overlap = set(run.get('accepted_candidate_ids') or []) & selected_ids
             if not overlap:
                 continue
             if run.get('unified_draft_id') == target_id:
@@ -443,7 +575,7 @@ class OntologyIntake:
                     'code': 'candidate_bound_to_other_draft',
                     'message': '所选候选已关联另一份待处理草案，请先处理原绑定',
                     'draft_id': run.get('unified_draft_id')})
-        if set(ids) <= already_bound:
+        if selected_ids <= already_bound:
             conflicts.append({'candidate_id': sorted(ids)[0], 'code': 'candidate_already_bound',
                 'message': '本次所选候选均已加入目标草案，可继续编辑现有变更，无需重复加入',
                 'draft_id': target_id})
@@ -451,7 +583,7 @@ class OntologyIntake:
         mapping_candidates = {}
         definition_candidates = {}
         datatypes = {}
-        visible_candidates = _materialized_candidate_ids(inputs['materialized'])
+        visible_candidates = _materialized_candidate_ids(selection.page_inputs['materialized'])
         for candidate in selected:
             kind = KINDS[candidate['kind']]
             label = str(candidate.get('proposed_type') or '').strip()
@@ -476,13 +608,23 @@ class OntologyIntake:
                     continue
                 binding_kind = 'existing'
             else:
+                raw_label = label
+                possible = vocabulary.resolve(kind, label, equivalences)
+                if len(possible) > 1:
+                    conflicts.append({'candidate_id': candidate['id'], 'code': 'ambiguous_type_name',
+                        'message': '此类型名或别名指向多个已有定义，请先核对术语映射',
+                        'target_label': label})
+                    continue
+                term = possible[0] if possible else {}
+                label = term.get('label', label)
+                known_iri = term.get('iri')
                 matches = [x for x in terms if x['kind'] == kind and
-                           (x['label'] == label or x['iri'] == candidate.get('iri'))]
+                           (x['label'] == label or x['iri'] in (known_iri, candidate.get('iri')))]
                 if matches:
                     conflicts.append({'candidate_id': candidate['id'], 'code': 'mapping_confirmation_required',
                         'message': '请核对并明确确认正式术语映射', 'suggested_iri': matches[0]['iri']})
                     continue
-                iri = str(_iri(f'urn:knowledge:ontology:{p}:', label))
+                iri = known_iri or str(_iri(f'urn:knowledge:ontology:{p}:', label))
                 binding_kind = 'proposed'
                 node = URIRef(iri)
                 other_kinds = [k for k, rdf in RDF_KINDS.items()
@@ -498,7 +640,7 @@ class OntologyIntake:
                                                             'published' if iri in formal or not target_id else 'draft'),
                                       'existing_kinds': other_kinds})
                     continue
-                if (node, RDF.type, RDF_KINDS[kind]) not in graph:
+                if not known_iri and (node, RDF.type, RDF_KINDS[kind]) not in graph:
                     graph.add((node, RDF.type, RDF_KINDS[kind]))
                     graph.add((node, RDFS.label, Literal(label, lang='zh')))
                     graph.add((node, RDFS.comment, Literal(f'由所选资料候选提出的{label}；发布前核对适用范围。', lang='zh')))
@@ -507,17 +649,29 @@ class OntologyIntake:
                     conflicts.append({'candidate_id': candidate['id'], 'code': 'draft_term_retired',
                                       'message': '目标定义已停用，需明确恢复后再加入', 'target_iri': iri,
                                       'target_label': str(graph.value(node, RDFS.label) or label)})
+                if label != raw_label:
+                    normalized = normalized_types.setdefault((kind, iri), {
+                        'kind': kind, 'target_iri': iri, 'label': label, 'aliases': set(),
+                        'separable_keys': set()})
+                    normalized['aliases'].add(raw_label)
+                    source_key = kind + ':' + canonical_name(raw_label)
+                    if source_key in equivalences:
+                        normalized['separable_keys'].update((source_key, equivalences[source_key]))
+                    if (canonical_name(label) != canonical_name(raw_label)
+                            and not any(str(value) == raw_label for value in graph.objects(node, SKOS.altLabel))):
+                        graph.add((node, SKOS.altLabel, Literal(raw_label, lang='zh')))
             group = map_groups[MAPPING_GROUPS[candidate['kind']]]
             mapping_name = candidate['proposed_type']
-            mapping_key = (kind, mapping_name)
-            if mapping_name in group and group[mapping_name] != iri:
+            mapping_key = (kind, canonical_name(mapping_name))
+            previous_mapping = mapping_candidates.get(mapping_key)
+            if previous_mapping and previous_mapping[1] != iri:
                 conflicts.append({'candidate_id': candidate['id'], 'code': 'mapping_conflict',
                                   'message': '同名候选在本次确认中映射至不同身份',
                                   'target_iri': iri, 'target_label': label,
-                                  'other_candidate_id': mapping_candidates[mapping_key],
-                                  'other_target_iri': group[mapping_name], 'other_target_label': label})
+                                  'other_candidate_id': previous_mapping[0],
+                                  'other_target_iri': previous_mapping[1], 'other_target_label': label})
             group[mapping_name] = iri
-            mapping_candidates[mapping_key] = candidate['id']
+            mapping_candidates[mapping_key] = (candidate['id'], iri)
             bindings.append({'candidate_id': candidate['id'], 'target_iri': iri,
                 'target_kind': kind, 'binding_kind': binding_kind,
                 'required_operation_ids': [], 'optional_operation_ids': []})
@@ -528,7 +682,7 @@ class OntologyIntake:
                 reference = {key: related.get(key) for key in ('id', 'kind', 'text', 'proposed_type', 'document_id', 'document_title')} if related else None
                 issue = {'candidate_id': endpoint or '', 'required_by': candidate['id'],
                          'endpoint_role': role, 'related_candidate': reference}
-                if not endpoint or endpoint not in ids or by_id.get(endpoint, {}).get('kind') != 'entity':
+                if not endpoint or endpoint not in selected_ids or by_id.get(endpoint, {}).get('kind') != 'entity':
                     dependencies.append({**issue, 'code': 'dependency_missing', 'message': '请明确选择同批关联实体候选'})
                 elif by_id[endpoint].get('document_version_id') != candidate.get('document_version_id'):
                     dependencies.append({**issue, 'code': 'dependency_source_mismatch',
@@ -563,7 +717,7 @@ class OntologyIntake:
         # Only append new triples; all pre-existing manual structure survives.
         assert original <= set(graph)
         desired = graph.serialize(format='turtle')
-        operations = canonical_turtle_diff(overlay, desired, published=parent is not None,
+        operations = canonical_turtle_diff(overlay, desired, published=parent_id is not None,
                                            base_ontology_id=parent_id)
         suggestions = [{**{key: op.get(key) for key in ('action', 'target_iri', 'before', 'after')},
                         'fingerprint': _fingerprint({key: op.get(key) for key in ('action', 'target_iri', 'before', 'after')})}
@@ -572,11 +726,11 @@ class OntologyIntake:
         reusable = [x for x in bindings if x['binding_kind'] == 'existing']
         existing = materialized_records(self.repository, p)
         processed = _materialized_candidate_ids(existing)
-        relevant = [x for x in existing if _materialized_candidate_ids([x]) & set(ids)]
+        relevant = [x for x in existing if _materialized_candidate_ids([x]) & selected_ids]
         fact_context = relevant
         binding_by_id = {x['candidate_id']: x for x in bindings}
         for record in relevant:
-            for candidate_id in _materialized_candidate_ids([record]) & set(ids):
+            for candidate_id in _materialized_candidate_ids([record]) & selected_ids:
                 binding = binding_by_id.get(candidate_id)
                 if binding and record.get('type') != binding['target_iri']:
                     conflicts.append({'candidate_id': candidate_id, 'code': 'materialized_mapping_changed',
@@ -626,27 +780,62 @@ class OntologyIntake:
         target = {'draft_id': target_id, 'revision': draft['revision'] if draft else None,
                   'base_ontology_id': parent_id, 'create_new_draft': new_draft}
         source_hash = _fingerprint({'project_id': p, 'candidates': selected,
-            'baseline': _fingerprint(baseline), 'mappings': mappings})
+            'baseline': _fingerprint(baseline), 'mappings': mappings,
+            **({'type_equivalences': equivalences} if equivalences else {})})
         fingerprint = _fingerprint({'source': source_hash, 'target': target,
             'name': request.get('name'), 'suggestions': suggestions,
             'fact_context': sorted((x['id'], x.get('version_id')) for x in fact_context),
             'fact_outcomes': fact_outcomes,
-            'target_operations': [x['fingerprint'] for x in self.drafts._active_operations(p, target_id)] if target_id else []})
+            'target_operations': [x['fingerprint'] for x in selection.draft_operations]})
         warnings = [{'code': 'draft_terms_unpublished', 'message': '加入草案不等于正式发布；关联事实仅在获批结构下处理'}] if proposed else []
         result = {'target': target, 'candidate_ids': sorted(ids), 'suggestions': suggestions,
             'associated_fact_scope': selected, 'new': proposed, 'reused': reusable,
+            'normalized_types': [{**item, 'aliases': sorted(item['aliases']),
+                                  'separable_keys': sorted(item['separable_keys'])}
+                                 for _, item in sorted(normalized_types.items())],
             'fact_outcomes': fact_outcomes,
             'conflicts': conflicts, 'warnings': warnings, 'missing_dependencies': dependencies,
-            'source_fingerprint': source_hash, 'preview_fingerprint': fingerprint,
+            'source_fingerprint': source_hash,
+            'preview_fingerprint': (_preview_fingerprint(fingerprint, equivalences, self._preview_key)
+                                    if target_id or new_draft else fingerprint),
             'can_add': bool((target_id or (proposed and new_draft)) and not conflicts and not dependencies),
             'can_confirm_reuse': bool(reusable and not proposed and not conflicts and not dependencies
                                       and not target_id and not new_draft)}
-        return result, draft, map_groups
+        return result, draft, _SelectionInputs(map_groups, overlay, selection.draft_operations, existing, processed)
 
-    def preview(self, p, request):
-        with self.repository.read_snapshot():
-            result, _, _ = self._plan(p, request)
-            return result
+    def preview(self, p, request, *, retain_plan=False):
+        compared_candidates = None
+        draft_target = request.get('create_new_draft') or request.get('target_draft_id')
+        if draft_target:
+            model = self.service.llm_models.resolve()
+            if model.configured:
+                with self.repository.read_snapshot():
+                    selection = self._selection(p, request)
+                    compared_candidates = _fingerprint(selection.candidates)
+                    vocabulary = IntakeVocabulary(selection.candidates, Ontology(selection.overlay).graph,
+                                                  request.get('confirmed_mappings'))
+                try:
+                    with log_operation(LOG, '候选术语模型归并'):
+                        equivalences = suggest_type_equivalences(model, vocabulary)
+                except (HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+                    LOG.warning('草案候选类型语义归并失败 · %s', type(exc).__name__)
+                    raise ValueError('类型语义归并未完成，请重试预览或缩小所选范围。') from exc
+                separate = set(request.get('separate_type_keys') or ())
+                equivalences = {source: target for source, target in equivalences.items()
+                                if source not in separate and target not in separate}
+                request = {**request, 'type_equivalences': equivalences}
+        state = None
+        with log_operation(LOG, '候选预览本地计算'), self.repository.read_snapshot():
+            prepared = self._plan(p, request, compared_candidates=compared_candidates)
+            result = prepared[0]
+            if retain_plan and result['can_add'] and len(request['candidate_ids']) <= _PREVIEW_CACHE_MAX_CANDIDATES:
+                state = PageReads(self.repository).intake_dependency_signature(p, request.get('target_draft_id'))
+        if state is not None:
+            self._remember_preview(self._preview_cache_identity(p, request, result), state, prepared)
+        if compared_candidates is None and draft_target:
+            result['warnings'].append({'code': 'semantic_normalization_unavailable',
+                'message': '默认模型未配置，本次仅核对同名和已有别名；请在确认前核对近义类型。'})
+        return result
 
     @staticmethod
     def _request_identity(p, request, actor, intent, actor_identity=None):
@@ -668,16 +857,21 @@ class OntologyIntake:
         return deepcopy(run['intake_result'])
 
     def _frozen_plan(self, p, request):
-        result, draft, mappings = self._plan(p, request)
+        equivalences = _preview_equivalences(request.get('preview_fingerprint') or '', self._preview_key)
+        if prepared := self._recall_preview(p, request):
+            return prepared
+        result, draft, inputs = self._plan(p, {**request, 'type_equivalences': equivalences})
         if request.get('source_fingerprint') != result['source_fingerprint']:
             raise StaleSource('所选来源已变化，请重新预览')
         if request.get('preview_fingerprint') != result['preview_fingerprint']:
             raise ValidationChanged('加入预演已变化，请重新预览')
-        return result, draft, mappings
+        return result, draft, inputs
 
-    def _run(self, p, run_id, request_hash, result, mappings, bindings, receipt, response, *, draft_id=None):
+    def _run(self, p, run_id, request_hash, result, mappings, bindings, receipt, response, *,
+             draft_id=None, frozen_sources=None, processed=None):
         candidates = result['associated_fact_scope']
-        frozen_sources = self.drafts._refresh_source_context(p, source_context(candidates))['documents']
+        if frozen_sources is None:
+            frozen_sources = self.drafts._refresh_source_context(p, source_context(candidates))['documents']
         assertion_ids = [candidate['assertion_id'] for candidate in candidates if candidate.get('assertion_id')]
         by_id = self.repository.get_assertions(p, assertion_ids) if assertion_ids else {}
         assertions = []
@@ -685,7 +879,8 @@ class OntologyIntake:
             if candidate.get('assertion_id'):
                 assertion = by_id[candidate['assertion_id']]
                 assertions.append({'id': assertion['id'], 'fingerprint': _fingerprint(assertion)})
-        processed = _materialized_candidate_ids(materialized_records(self.repository, p))
+        if processed is None:
+            processed = _materialized_candidate_ids(materialized_records(self.repository, p))
         return {'id': run_id, 'project_id': p,
             'source_fingerprint': result['source_fingerprint'],
             'base_ontology_id': result['target']['base_ontology_id'],
@@ -699,10 +894,11 @@ class OntologyIntake:
 
     def add(self, p, request, *, actor, actor_identity=None, compact_response=False):
         run_id, request_hash = self._request_identity(p, request, actor, 'add', actor_identity)
-        with self.repository.intake_transaction():
+        with log_operation(LOG, '候选确认事务'), self.repository.intake_transaction():
             if replay := self._replay(p, run_id, request_hash):
                 return replay
-            result, draft, mappings = self._frozen_plan(p, request)
+            with log_operation(LOG, '候选确认复核预览'):
+                result, draft, inputs = self._frozen_plan(p, request)
             if not result['can_add']:
                 raise ValidationFailed('所选候选尚不能加入草案', details=result)
             selection = request.get('selected_suggestion_fingerprints')
@@ -721,6 +917,7 @@ class OntologyIntake:
             for reference in new_context['documents']:
                 old = references.get(reference['document_id'])
                 if old:
+                    reference = {**reference}
                     reference['candidate_ids'] = sorted(set(old.get('candidate_ids') or []) | set(reference['candidate_ids']))
                     for key in ('candidate_fingerprints', 'candidate_statuses'):
                         reference[key] = {**old.get(key, {}), **reference.get(key, {})}
@@ -729,7 +926,7 @@ class OntologyIntake:
             context.setdefault('intake_bindings', []).append({'discovery_run_id': run_id,
                 'selected_candidate_ids': result['candidate_ids'], 'request_id': run_id,
                 'source_fingerprint': result['source_fingerprint'], 'actor': actor})
-            working, previous = self.drafts._ontology_for_draft(p, draft)
+            working, previous = inputs.overlay, inputs.draft_operations
             # The draft guards every accumulated source, but new operations are
             # attributed only to this explicitly confirmed selection.
             source_draft = {**draft, 'source_kind': 'discovery', 'source_context': new_context}
@@ -744,6 +941,11 @@ class OntologyIntake:
             candidates_by_id = {candidate['id']: candidate
                                 for candidate in result['associated_fact_scope']}
             authoritative = self.drafts._authoritative_evidence(source_draft, {})
+            evidence_order = {reference: position for position, reference in enumerate(authoritative)}
+            document_evidence = {}
+            for reference in authoritative:
+                if reference.startswith('document-version:'):
+                    document_evidence.setdefault(reference.split(':', 2)[1], []).append(reference)
 
             def scoped_evidence(candidate_ids):
                 keep = {f'candidate:{candidate_id}' for candidate_id in candidate_ids}
@@ -751,34 +953,34 @@ class OntologyIntake:
                              for candidate_id in candidate_ids
                              if candidate_id in candidates_by_id
                              and candidates_by_id[candidate_id].get('document_id')}
-                return [reference for reference in authoritative
-                        if reference in keep or (
-                            isinstance(reference, str)
-                            and reference.startswith('document-version:')
-                            and reference.split(':', 2)[1] in documents)]
+                keep.intersection_update(evidence_order)
+                for document_id in documents:
+                    keep.update(document_evidence.get(document_id, ()))
+                return sorted(keep, key=evidence_order.__getitem__)
 
             commands = []
+            scoped_by_target = {target: scoped_evidence(ids) for target, ids in bindings_by_target.items()}
             for suggestion in suggestions:
                 command = {**suggestion, 'reason': '明确选择资料候选加入本轮修改'}
-                candidate_ids = bindings_by_target.get(suggestion.get('target_iri'))
-                if candidate_ids:
-                    evidence_refs = scoped_evidence(candidate_ids)
-                    if evidence_refs:
-                        command['evidence_refs'] = evidence_refs
+                if evidence_refs := scoped_by_target.get(suggestion.get('target_iri')):
+                    command['evidence_refs'] = evidence_refs
                 commands.append(command)
-            compiled = self.drafts._compile_intake_commands(p, source_draft, commands, Ontology(working))
-            saved = self.drafts.store.append_operations(p, draft['id'], compiled)
-            all_operations = [*previous, *saved]
+            with log_operation(LOG, '候选确认编译草案操作'):
+                compiled = self.drafts._compile_intake_commands(p, source_draft, commands, Ontology(working))
+            with log_operation(LOG, '候选确认批量保存操作'):
+                saved = self.drafts.store.append_operations(p, draft['id'], compiled)
+            operations_by_target = {(row['target_iri'], row['action']): row['id']
+                                    for row in [*previous, *saved]}
             bindings = deepcopy([*result['new'], *result['reused']])
             for binding in bindings:
                 if binding['binding_kind'] == 'existing':
                     continue
                 actions = {'create_term', 'set_datatype'} if binding['target_kind'] == 'attribute' else {'create_term'}
                 for action in actions:
-                    matches = [x for x in all_operations if x['target_iri'] == binding['target_iri'] and x['action'] == action]
-                    if not matches:
+                    operation_id = operations_by_target.get((binding['target_iri'], action))
+                    if operation_id is None:
                         raise ValidationFailed('所选建议缺少关联事实必需的结构操作', details={'candidate_id': binding['candidate_id'], 'action': action})
-                    binding['required_operation_ids'].append(matches[-1]['id'])
+                    binding['required_operation_ids'].append(operation_id)
             updated = self.drafts._cas(p, draft['id'], draft['revision'], {
                 'source_context': context, 'validation_report': None,
                 'validation_fingerprint': None, 'validated_at': None, 'submitted_at': None})
@@ -791,14 +993,16 @@ class OntologyIntake:
                 current = {**updated, 'draft': updated, 'operations': saved}
             else:
                 current = self.drafts._preview(p, updated)
+            created_targets = {row['target_iri'] for row in saved if row['action'] == 'create_term'}
             receipt = {'request_id': run_id, 'draft_id': draft['id'], 'revision': updated['revision'],
                 'run_id': run_id, 'structure': {'added': len(saved), 'reused': sum(
-                    not any(x['target_iri'] == b['target_iri'] and x['action'] == 'create_term' for x in saved)
-                    for b in bindings)},
+                    b['target_iri'] not in created_targets for b in bindings)},
                 'facts': {'selected': len(bindings), 'pending': len(bindings)},
                 'index': {'status': 'not_requested'}}
             response = {**result, 'suggestions': suggestions, 'draft': current, 'receipt': receipt}
-            run = self._run(p, run_id, request_hash, result, mappings, bindings, receipt, response, draft_id=draft['id'])
+            run = self._run(p, run_id, request_hash, result, inputs.mappings, bindings, receipt, response,
+                            draft_id=draft['id'], frozen_sources=new_context['documents'],
+                            processed=inputs.materialized_candidate_ids)
             self.repository.create_discovery_run(p, run)
             return response
 
@@ -807,14 +1011,14 @@ class OntologyIntake:
         with self.repository.intake_transaction():
             if replay := self._replay(p, run_id, request_hash):
                 return replay
-            result, draft, mappings = self._frozen_plan(p, request)
+            result, draft, inputs = self._frozen_plan(p, request)
             if draft is not None or request.get('create_new_draft') or not result['can_confirm_reuse']:
                 raise ValidationFailed('只复用正式术语的确认不能建立或使用结构草案', details=result)
             parent_id = request['expected_ontology_id']
             parent = self.repository.get_ontology(p, parent_id)
-            existing = materialized_records(self.repository, p)
-            processed = _materialized_candidate_ids(existing)
-            source = {'id': run_id, 'candidate_snapshot': result['associated_fact_scope'], 'mappings': mappings}
+            existing = inputs.records
+            processed = inputs.materialized_candidate_ids
+            source = {'id': run_id, 'candidate_snapshot': result['associated_fact_scope'], 'mappings': inputs.mappings}
             proposed, skipped = _materialize_candidates(p, source, parent_id, repository=self.repository)
             proposed = _reuse_materialized_records(proposed, existing, processed)
             accepted = proposed
@@ -846,7 +1050,7 @@ class OntologyIntake:
                 'index': {'task_id': job_id, 'status': 'pending'}, 'validation': validation,
                 'skipped_candidates': skipped}
             response = {**result, 'receipt': receipt}
-            run = self._run(p, run_id, request_hash, result, mappings, result['reused'], receipt, response)
+            run = self._run(p, run_id, request_hash, result, inputs.mappings, result['reused'], receipt, response)
             self.repository.create_discovery_run(p, run)
             self.repository.transition_discovery_run(p, run_id, 'ready_to_finalize', 'finalized_no_change',
                 candidate_outcomes=[{'candidate_id': x, 'status': 'materialized' if x in materialized else 'skipped',

@@ -9,10 +9,11 @@ from uuid import uuid4
 
 from fastapi import APIRouter
 
+from ..core.logging import failure_location, log_context, log_operation
 from ..models import ProjectCreate, ProjectUpdate
 from ..services.ontology import Ontology
 
-LOG = logging.getLogger('knowledge_service')
+LOG = logging.getLogger(__name__)
 
 
 def _cleanup_project_projections(app, service, repository, project_id):
@@ -42,7 +43,8 @@ def _cleanup_project_projections(app, service, repository, project_id):
                     project_id, target, owner, token, exc)
             except Exception:
                 LOG.exception('记录项目 %s 的 %s 清理失败状态时出错', project_id, target)
-            LOG.warning('项目删除后清理 %s 投影失败，已保留重试事件: %s', target, exc)
+            LOG.warning('项目删除后清理 %s 投影失败，已保留重试事件 · %s',
+                        target, failure_location(exc))
             continue
         try:
             repository.ack_projection_cleanup(
@@ -69,11 +71,14 @@ def install(app, service):
         mode = request.ontology_mode or 'ontology'
         metadata = {**request.metadata, 'ontology_mode': mode}
         p = repository.create_project(request.name, metadata)
-        if request.use_default_ontology and mode == 'ontology':
-            turtle = (Path(__file__).resolve().parents[1] / 'resources/default_ontology.ttl').read_text(encoding='utf-8')
-            repository.bootstrap_ontology(
-                p['id'], turtle, Ontology(turtle).summary(),
-                {'actor': 'api:projects'})
+        with log_context(project_id=p['id']):
+            LOG.info('已创建项目 · 本体模式=%s', mode)
+            if request.use_default_ontology and mode == 'ontology':
+                with log_operation(LOG, '安装项目默认本体'):
+                    turtle = (Path(__file__).resolve().parents[1] / 'resources/default_ontology.ttl').read_text(encoding='utf-8')
+                    repository.bootstrap_ontology(
+                        p['id'], turtle, Ontology(turtle).summary(),
+                        {'actor': 'api:projects'})
         return p
 
     @router.get('/api/projects/{project_id}')

@@ -7,6 +7,7 @@ from math import ceil
 import pytest
 
 from knowledge_service.repository import OntologyPublicationConflict, Repository
+from knowledge_service.services.ontology_drafts import OntologyDrafts
 from knowledge_service.services.ontology_drafts_core import StaleSource, _fingerprint
 from knowledge_service.services.ontology_intake import OntologyIntake, assert_intake_sources
 from test_assertions import _assertion
@@ -129,6 +130,22 @@ def _check_guard(repo, project, context, guard):
         return assert_intake_sources(repo, project, context)
     return repo._recheck_ontology_publish_source(project, {
         'id': 'draft-1', 'source_kind': 'manual', 'source_context': context})
+
+
+def test_draft_source_snapshot_fetches_only_integrity_fields_in_one_read(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'draft-source-read')
+    project = repo.create_project('source check')['id']
+    assertions = _seed_assertions(repo, project, 1)
+    _, context = _guard_runs(repo, project, assertions)
+    statements = _observe_sql(repo, monkeypatch)
+
+    assert OntologyDrafts(repo)._source_snapshot(project, {'source_context': context}) == []
+
+    run_reads = [sql for sql, _ in statements if 'FROM ARTIFACTS' in sql]
+    assert len(run_reads) == 1
+    assert 'ASSERTION_SNAPSHOTS' in run_reads[0]
+    assert 'SOURCE_DOCUMENTS' in run_reads[0]
+    assert not run_reads[0].startswith('SELECT PAYLOAD FROM')
 
 
 @pytest.mark.parametrize('guard', ['service', 'publication'])

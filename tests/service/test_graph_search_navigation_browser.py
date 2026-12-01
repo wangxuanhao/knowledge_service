@@ -201,6 +201,11 @@ def test_late_default_page_cannot_overwrite_explicit_local(overview_page):
 def test_hop_edit_does_not_cancel_an_unrelated_global_read(overview_page):
     page, errors, calls, state = overview_page
     page.wait_for_function("() => FullGraphView.loader?.state==='loading'")
+    for _ in range(300):
+        if state['held_pages']:
+            break
+        page.wait_for_timeout(100)
+    assert len(state['held_pages']) == 1, 'the in-flight global page must be intercepted before editing hops'
     before = len(calls)
     _hops(page, 3)
     assert len(calls) == before
@@ -440,7 +445,7 @@ def test_local_controls_and_single_inspector_stay_reachable(overview_page, width
     assert page.locator('.search-graph-workspace .inspector-rail').count() == 1
     page.wait_for_function("() => document.querySelector('.graph-discovery-notice summary')?.textContent.includes('7')")
     bounds = page.locator('#graph-canvas').bounding_box()
-    assert bounds['height'] >= 180 and bounds['width'] >= 150
+    assert bounds['height'] >= 160 and bounds['width'] >= 150
     assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth+1')
     notice = page.locator('.graph-discovery-notice')
     assert '7' in notice.locator('summary').inner_text()

@@ -12,7 +12,9 @@ import re
 from typing import NamedTuple
 
 from ..core.time import normalize_time
-from ..domain.applicability import normalize_applicability
+from ..domain.applicability import (
+    QUERY_MODES_WITH_UNFILLED, QUERY_MODES_WITH_VALUES, normalize_applicability,
+)
 from ..domain.search_filter_catalog import (
     DOUBLE_BOUND, INT64_MAX, INT64_MIN, TOP_LEVEL_FIELDS, FilterCatalog,
     checked_double, exact_decimal,
@@ -272,7 +274,7 @@ def compile_scope(project_id, scope, catalog, *, kinds=None, platform_match=None
     if set(scope) - allowed:
         raise ValueError('不支持的在线检索范围字段: ' + ', '.join(sorted(set(scope) - allowed)))
     compiler = _Compiler(catalog)
-    selection = normalize_applicability(scope.get('applicability'))
+    selection = normalize_applicability(scope.get('applicability'), query=True)
     selected_kinds = scope.get('kinds') if kinds is None else kinds
     if selected_kinds is not None and (not isinstance(selected_kinds, (list, tuple)) or any(
             kind not in {'entity', 'relation', 'chunk', 'document', 'attribute'} for kind in selected_kinds)):
@@ -304,11 +306,16 @@ def compile_scope(project_id, scope, catalog, *, kinds=None, platform_match=None
         parts.append('ontology_id is null')
     for dimension, name in (('platforms', 'platform'), ('businesses', 'business'), ('audiences', 'audience')):
         requested = selection[dimension]
-        if requested['mode'] == 'specific':
+        choices = []
+        if requested['mode'] in QUERY_MODES_WITH_VALUES:
             values = compiler.param(requested['values'])
-            parts.append(f'({name}_mode == {compiler.param("all")} or '
-                         f'({name}_mode == {compiler.param("specific")} and '
-                         f'array_contains_any({name}_values, {values})))')
+            choices.extend([f'{name}_mode == {compiler.param("all")}',
+                            f'({name}_mode == {compiler.param("specific")} and '
+                            f'array_contains_any({name}_values, {values}))'])
+        if requested['mode'] in QUERY_MODES_WITH_UNFILLED:
+            choices.append(f'{name}_mode == {compiler.param("unknown")}')
+        if choices:
+            parts.append('(' + ' or '.join(choices) + ')')
         if dimension == 'platforms' and match is not None:
             parts.append(name + '_mode == ' + compiler.param(modes[match]))
     if valid is not None:

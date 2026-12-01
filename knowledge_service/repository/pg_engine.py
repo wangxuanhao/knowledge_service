@@ -33,11 +33,22 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
+import os
 import re
 import threading
+from time import perf_counter
 from typing import Any, Iterable, Mapping, Sequence
 
 import psycopg
+
+from ..core.logging import failure_location
+
+LOG = logging.getLogger(__name__)
+_SQL_VERBS = frozenset({
+    'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'WITH', 'BEGIN', 'COMMIT', 'ROLLBACK',
+    'SAVEPOINT', 'RELEASE', 'SET', 'CREATE', 'ALTER', 'DROP', 'TRUNCATE',
+})
 
 #: 一旦出现在 SQL 里就说明有地方漏改 —— 逐条列出以便直接定位。
 _SQLITE_LEFTOVERS = (
@@ -188,6 +199,27 @@ class SqliteishConnection:
             finally:
                 self._transaction_depth -= 1
 
+    @contextmanager
+    def _statement_log(self, sql):
+        detail = os.environ.get('KG_LOG_SQL') == '1' and LOG.isEnabledFor(logging.DEBUG)
+        started = perf_counter()
+        result = {}
+        try:
+            yield result
+        except psycopg.Error as exc:
+            LOG.warning('PostgreSQL 语句失败 · SQLSTATE=%s 耗时=%.1f ms · %s',
+                        exc.sqlstate or '-', (perf_counter() - started) * 1000,
+                        failure_location(exc), stacklevel=4)
+            raise
+        else:
+            if detail:
+                parts = sql.split(None, 1)
+                verb = parts[0].upper() if parts else ''
+                LOG.debug('PostgreSQL 语句完成 · 类型=%s 行数=%s 耗时=%.1f ms',
+                          verb if verb in _SQL_VERBS else '其他', result.get('rows', '-'),
+                          (perf_counter() - started) * 1000,
+                          stacklevel=4)
+
     def _configure_connection(self, connection):
         from .connection import _register_type_adapters
 
@@ -258,18 +290,20 @@ class SqliteishConnection:
                 reader.close()
 
     # ── sqlite3 兼容面 ────────────────────────────────────────────────────
-    def execute(self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()):
-        with self._operation_lock:
+    def execute(self, sql: str, params: Sequence[Any] | Mapping[str, Any] = (), *, binary=False):
+        with self._statement_log(sql) as result, self._operation_lock:
             self._ensure_connection()
-            cur = self._conn.cursor()
+            cur = self._conn.cursor(binary=True) if binary else self._conn.cursor()
             cur.execute(translate(sql), params or ())
+            result['rows'] = getattr(cur, 'rowcount', '-')
             return cur
 
     def executemany(self, sql: str, seq: Iterable[Sequence[Any]]):
-        with self._operation_lock:
+        with self._statement_log(sql) as result, self._operation_lock:
             self._ensure_connection()
             cur = self._conn.cursor()
             cur.executemany(translate(sql), seq)
+            result['rows'] = getattr(cur, 'rowcount', '-')
             return cur
 
     def executescript(self, script: str):

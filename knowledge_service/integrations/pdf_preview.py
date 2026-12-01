@@ -4,7 +4,9 @@ PDFium has process-global native state. Never share it with Docling's worker
 threads: only the isolated child imports pypdfium2 or opens a PDF document.
 """
 import base64
+from collections import OrderedDict
 from contextlib import closing
+from hashlib import sha256
 import io
 import json
 import math
@@ -20,6 +22,11 @@ MAX_EDGE = 1800
 MAX_PIXELS = 3_000_000
 TIMEOUT_SECONDS = 12
 _RENDER_SLOTS = threading.BoundedSemaphore(2)
+_PAGE_CACHE_LIMIT = 32 * 1024 * 1024
+_PAGE_CACHE_ENTRIES = 64
+_PAGE_CACHE = OrderedDict()
+_PAGE_CACHE_BYTES = 0
+_PAGE_CACHE_LOCK = threading.Lock()
 
 
 class PDFPreviewError(ValueError):
@@ -37,6 +44,36 @@ def render_pdf_page(data: bytes, page_number: int = 1) -> dict:
         raise PDFPreviewError('pdf_too_large', 'PDF 超过 25 MB 页面预览上限，请下载原件查看', 413)
     if not data.lstrip().startswith(b'%PDF-'):
         raise PDFPreviewError('invalid_pdf', 'PDF 原件无效或无法读取')
+    # Callers authorize and load the current original before rendering. Reuse
+    # successful rasters only for identical bytes and return a fresh mapping.
+    key = (sha256(data).digest(), page_number)
+    with _PAGE_CACHE_LOCK:
+        cached = _PAGE_CACHE.get(key)
+        if cached is not None:
+            _PAGE_CACHE.move_to_end(key)
+            return cached.copy()
+    page = _render_pdf_page(data, page_number)
+    _cache_page(key, page)
+    return page
+
+
+def _cache_page(key, page):
+    global _PAGE_CACHE_BYTES
+    size = len(page['image_base64'])
+    if size > _PAGE_CACHE_LIMIT:
+        return
+    with _PAGE_CACHE_LOCK:
+        if key in _PAGE_CACHE:
+            _PAGE_CACHE.move_to_end(key)
+            return
+        _PAGE_CACHE[key] = page.copy()
+        _PAGE_CACHE_BYTES += size
+        while len(_PAGE_CACHE) > _PAGE_CACHE_ENTRIES or _PAGE_CACHE_BYTES > _PAGE_CACHE_LIMIT:
+            _, evicted = _PAGE_CACHE.popitem(last=False)
+            _PAGE_CACHE_BYTES -= len(evicted['image_base64'])
+
+
+def _render_pdf_page(data, page_number):
     if not _RENDER_SLOTS.acquire(timeout=.1):
         raise PDFPreviewError('pdf_preview_busy', 'PDF 页面预览繁忙，请稍后重试', 503)
     try:

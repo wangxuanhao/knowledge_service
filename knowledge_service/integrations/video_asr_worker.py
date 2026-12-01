@@ -2,8 +2,17 @@
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
+
+
+_MODEL_TAG = re.compile(r'<\|[A-Za-z][A-Za-z0-9_]*\|>')
+
+
+def plain_transcription(text):
+    """Remove SenseVoice metadata tags while retaining the spoken text."""
+    return _MODEL_TAG.sub('', text).strip()
 
 
 def _deny_network(*args, **kwargs):
@@ -23,7 +32,6 @@ def main(request_path):
         import numpy as np
         import soundfile as sf
         from funasr import AutoModel
-        from funasr.utils.postprocess_utils import rich_transcription_postprocess
         common = dict(device='cpu', ncpu=2, disable_update=True, disable_pbar=True, trust_remote_code=False, log_level='ERROR')
         audio, rate = sf.read(request['audio'], dtype='float32')
         vad = AutoModel(model=request['vad_root'], max_single_segment_time=30000, **common)
@@ -41,7 +49,7 @@ def main(request_path):
             sample = np.ascontiguousarray(audio[int(start*rate/1000):int(end*rate/1000)])
             raw = model.generate(input=sample, fs=rate, language=request['language'], use_itn=True,
                                  ban_emo_unk=True, batch_size_s=30)
-            text = rich_transcription_postprocess(raw[0].get('text', '')) if raw else ''
+            text = plain_transcription(raw[0].get('text', '')) if raw else ''
             normalized = ' '.join(text.split())
             if normalized:
                 segments.append(dict(start_ms=start, end_ms=end, text=text, normalized_text=normalized))

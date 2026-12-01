@@ -164,20 +164,25 @@ class Explorer:
         adj=defaultdict(list)
         for edge in result['records']:
             if edge['kind']!='relation':continue
-            adj[edge['subject_id']].append((edge['object_id'],edge.get('type') or edge['text']))
-            adj[edge['object_id']].append((edge['subject_id'],edge.get('type') or edge['text']))
+            subject, object_id = edge['subject_id'], edge['object_id']
+            predicate = edge.get('type') or edge['text']
+            adj[subject].append((object_id, predicate, 'outgoing'))
+            adj[object_id].append((subject, predicate, 'incoming'))
         count=[0];tree_truncated=[False]
         def branch(node,level,path):
             count[0]+=1
             item={'id':node,'text':nodes[node]['text'],'type':nodes[node].get('type'),'children':[]}
             if level==0 or node in path:return item
-            children=[(target,predicate) for target,predicate in adj[node] if target not in path|{node}]
+            ancestors = path | {node}
+            children = [edge for edge in adj[node] if edge[0] not in ancestors]
             if len(children)>40:tree_truncated[0]=True
-            for target,predicate in children[:40]:
+            for target, predicate, direction in children[:40]:
                 if count[0]>=500:
                     tree_truncated[0]=True
                     break
-                child=branch(target,level-1,path|{node});child['predicate']=predicate;item['children'].append(child)
+                child = branch(target, level - 1, ancestors)
+                child.update(predicate=predicate, direction=direction)
+                item['children'].append(child)
             return item
         tree=branch(root_id,depth,set())
         return {'tree':tree,'bounded':True,

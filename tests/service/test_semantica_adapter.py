@@ -110,6 +110,8 @@ def test_open_discovery_uses_domain_specific_entity_types(monkeypatch):
     assert candidates[0]['proposed_type']!='CONCEPT'
     assert candidates[0]['metadata']['extraction_method']=='llm_open_typed'
     assert 'DOMAIN-SPECIFIC' in captured['prompt']
+    assert 'Include each identifiable participant in a substantive business fact' in captured['prompt']
+    assert 'even when named by a generic business role' in captured['prompt']
 
 
 def test_open_discovery_matches_relations_by_text_when_types_differ(monkeypatch):
@@ -294,7 +296,12 @@ def test_open_fact_prompt_contains_normalized_reserved_names(monkeypatch):
     assert '"classify_relations_and_attributes": true' in captured['prompt']
     assert '"include_attributes": false' in captured['prompt']
     assert 'Omit scalar attributes when INCLUDE_ATTRIBUTES is false' in captured['prompt']
-    assert 'Do not aim for exhaustive coverage' in captured['prompt']
+    assert 'Review every substantive clause and list or table entry' in captured['prompt']
+    assert 'Keep distinct supported relations' in captured['prompt']
+    assert 'Copy evidence that includes any condition' in captured['prompt']
+    assert 'Entity co-occurrence alone is insufficient' in captured['prompt']
+    assert 'If the consequence has no entity endpoint' in captured['prompt']
+    assert '注册即接受结算规则' in captured['prompt']
 
 
 def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypatch):
@@ -310,10 +317,12 @@ def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypa
         @prefix ex: <https://test/> .
         @prefix owl: <http://www.w3.org/2002/07/owl#> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-        ex:Merchant a owl:Class ; rdfs:label "商户"@zh ; rdfs:comment "经营门店的主体" .
+        @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+        ex:Merchant a owl:Class ; rdfs:label "商户"@zh ; skos:altLabel "店家"@zh ; rdfs:comment "经营门店的主体" .
         ex:Service a owl:Class ; rdfs:label "服务"@zh .
         ex:Retired a owl:Class ; owl:deprecated true .
-        ex:offers a owl:ObjectProperty ; rdfs:label "提供"@zh ; rdfs:domain ex:Merchant ; rdfs:range ex:Service .
+        ex:offers a owl:ObjectProperty ; rdfs:label "提供"@zh ; skos:altLabel "供应"@zh ;
+            rdfs:domain ex:Merchant ; rdfs:range ex:Service .
         ex:limit a owl:DatatypeProperty ; rdfs:label "次数上限"@zh .
     ''')
     source = '甲商铺提供上门维修，核销凭证是售后审核凭据。'
@@ -323,10 +332,10 @@ def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypa
         def generate_typed(self, prompt, schema, **kwargs):
             prompts.append((prompt, json.loads(prompt.split('INPUT_JSON:\n', 1)[1])))
             if schema is mod._OpenEntities:
-                return schema(entities=[dict(text='甲商铺', type='Merchant'), dict(text='甲商铺', type='商户'),
+                return schema(entities=[dict(text='甲商铺', type='店家'), dict(text='甲商铺', type='商户'),
                                         dict(text='上门维修', type='服务'), dict(text='核销凭证', type='审核凭据')])
             fact = dict(subject='甲商铺', object='上门维修', fact_kind='relation', evidence='甲商铺提供上门维修')
-            return schema(facts=[dict(fact, predicate='offers'), dict(fact, predicate='提供')])
+            return schema(facts=[dict(fact, predicate='供应'), dict(fact, predicate='提供')])
 
     monkeypatch.setattr(providers, 'create_provider', lambda *a, **k: FakeProvider())
     result = mod.SemanticaExtractor().discover(
@@ -339,11 +348,11 @@ def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypa
     assert entity_data['source_document'] == source
     assert 'reuse its exact name' in entity_prompt
     assert entity_data['published_class_guidance'][0] == {
-        'name': '商户', 'aliases': ['Merchant'], 'description': '经营门店的主体'}
+        'name': '商户', 'aliases': ['Merchant', '店家'], 'description': '经营门店的主体'}
     assert all(item['name'] != 'Retired' for item in entity_data['published_class_guidance'])
     fact_prompt, fact_data = prompts[1]
     assert fact_data['published_relation_guidance'][0] == {
-        'name': '提供', 'aliases': ['offers'], 'domain': ['商户'], 'range': ['服务']}
+        'name': '提供', 'aliases': ['offers', '供应'], 'domain': ['商户'], 'range': ['服务']}
     assert not fact_data['published_attribute_guidance']
     assert 'compatible published predicate' in fact_prompt
 
@@ -412,6 +421,9 @@ def test_guided_relations_map_temporal_fields_into_metadata(monkeypatch):
     assert 'temporal_source_text' in captured['prompt']
     assert 'valid_from' in captured['prompt']
     assert 'Use only an allowed relation type' in captured['prompt']
+    assert 'Review every substantive clause and list or table entry' in captured['prompt']
+    assert 'Keep distinct supported relations' in captured['prompt']
+    assert 'Copy evidence that includes any condition' in captured['prompt']
 
 
 def test_extracted_validity_promotes_iso_and_guards_phrases_and_intervals():

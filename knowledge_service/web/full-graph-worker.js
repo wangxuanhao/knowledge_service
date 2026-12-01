@@ -1,5 +1,5 @@
 'use strict';
-importScripts('full-graph.js?v=workspace-layout-20261124-3');
+importScripts('full-graph.js?v=clear-graph-layout-20261126-1');
 
 self.onmessage=event=>{
   const {id,ids}=event.data,positions=new Float32Array(ids.length*2);

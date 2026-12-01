@@ -25,9 +25,12 @@
   const displayInputTime=value=>displayTime(new Date(value).getTime());
   const applicabilityOf=value=>value?.applicability||value?.metadata?.applicability||{};
   const dimensionValues=value=>value?.mode==='specific'?value.values:[];
+  const includesUnfilled=value=>['unknown_only','specific_or_unknown'].includes(value?.mode);
+  const selectionLabels=value=>[...(value?.values||[]),...(includesUnfilled(value)?['未填写']:[])];
   const dimensionText=(label,value)=>{
     if(value?.mode==='all')return label+'：全部适用';
-    if(value?.mode==='specific')return label+'：'+dimensionValues(value).join('、');
+    const labels=selectionLabels(value);
+    if(labels.length)return label+'：'+labels.join('、');
     return label+'：暂不确定';
   };
   const describe=value=>{
@@ -82,13 +85,15 @@
       '时间区间按左闭右开 [生效, 失效) 解释。';
   };
   window.ApplicabilityUI={
-    splitList,describe,dimensionValues,
+    splitList,describe,dimensionValues,includesUnfilled,selectionLabels,
     readQueryScope(){
-      const selected=name=>Array.from(field('query-'+name)?.querySelectorAll?.('input:checked')||[],input=>input.value);
-      const platforms=selected('platforms'),businesses=selected('businesses'),audiences=selected('audiences');
-      const dimension=values=>({mode:values.length?'specific':'unknown',values});
-      return platforms.length||businesses.length||audiences.length?{applicability:{
-        platforms:dimension(platforms),businesses:dimension(businesses),audiences:dimension(audiences)}}:{};
+      const applicability=Object.fromEntries(['platforms','businesses','audiences'].map(name=>{
+        const checked=Array.from(field('query-'+name)?.querySelectorAll?.('input:checked')||[],input=>input.value);
+        const values=checked.filter(Boolean),unfilled=checked.includes('');
+        const mode=values.length?(unfilled?'specific_or_unknown':'specific'):(unfilled?'unknown_only':'unknown');
+        return [name,{mode,values}];
+      }));
+      return Object.values(applicability).some(dimension=>dimension.mode!=='unknown')?{applicability}:{};
     },
   };
 

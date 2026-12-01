@@ -5,6 +5,7 @@ submit/_run seam remains for old in-process diagnostic consumers only.
 SSE is local to an instance; persisted receipts remain the shared truth.
 """
 from concurrent.futures import ThreadPoolExecutor
+import logging
 import queue as queue_lib
 import threading
 import time
@@ -14,8 +15,11 @@ from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from ..core.time import utc_now
+from ..core.logging import copy_log_context, failure_location, log_context
 from ..repository.task_store import TaskStore
 from ..utils.diagnostics import redact
+
+LOG = logging.getLogger(__name__)
 
 
 def concise(value,limit=1200):
@@ -37,10 +41,7 @@ class Jobs:
         self.worker_count = workers
         # 发布-订阅：job_id -> [Queue,...]；跨线程传递进度事件
         self._subscribers={}
-        for job in self.repo.list_artifacts('job'):
-            if job['status'] in ('queued','running') and 'payload' not in job:
-                job.update(status='interrupted',updated_at=utc_now(),error='服务在完成前重启；重试前请检查收据')
-                self.repo.save_artifact('job',job)
+
     def start(self):
         with self.lock:
             if self.workers or not self.handlers or self.stopped.is_set():
@@ -58,6 +59,8 @@ class Jobs:
                    payload=payload, status='queued', progress=0, logs=['已排队'],
                    created_at=utc_now(), attempts=0)
         self.repo.save_artifact('job', job)
+        with log_context(task_id=job['id'], project_id=project_id, task_kind=kind):
+            LOG.info('后台任务已排队')
         self.start()
         return job
 
@@ -77,6 +80,8 @@ class Jobs:
             created_at=utc_now(), attempts=0)
         result = self.repo.projections.enqueue_index_job(job, automatic=automatic)
         if result is not None:
+            with log_context(task_id=job['id'], project_id=project_id, task_kind=job['kind']):
+                LOG.info('索引任务已排队 · 自动提交=%s', automatic)
             self.start()
         return result
 
@@ -93,11 +98,17 @@ class Jobs:
                 if getattr(self.repo, 'closed', False):
                     return
                 # A transient DB failure must not terminate a queue consumer.
-                traceback.print_exc()
+                LOG.exception('领取或执行后台任务失败，稍后重试')
             self.stopped.wait(1)
 
     def _run_durable(self, task):
+        with log_context(task_id=task['id'], project_id=task.get('project_id'),
+                         task_kind=task['kind']):
+            return self._execute_durable(task)
+
+    def _execute_durable(self, task):
         started = time.monotonic()
+        LOG.info('开始执行后台任务 · 尝试次数=%s', task.get('attempts', '-'))
         heartbeat_stop = threading.Event()
         lost = threading.Event()
 
@@ -118,6 +129,8 @@ class Jobs:
                      'elapsed_seconds': round(time.monotonic() - started, 1)})
             self._publish(task['id'], 'progress', {
                 'stage': redact(stage), 'percent': task['progress']})
+            LOG.debug('任务进度 · 阶段=%s 进度=%s%% 已运行=%.1f ms', redact(stage),
+                      task['progress'], (time.monotonic() - started) * 1000)
 
         def heartbeat():
             while not heartbeat_stop.wait(min(self.heartbeat_seconds, 30)):
@@ -126,6 +139,7 @@ class Jobs:
                         {'status': 'failed', 'error': '任务执行超过 3600 秒，需重试',
                          'error_type': 'TaskTimeout'})
                     lost.set()
+                    LOG.warning('任务执行超时 · 耗时=%.1f ms', (time.monotonic() - started) * 1000)
                     return
                 lease = (datetime.now(timezone.utc) + timedelta(seconds=180)).isoformat(
                     timespec='microseconds').replace('+00:00', 'Z')
@@ -133,8 +147,11 @@ class Jobs:
                         {'lease_until': lease, 'heartbeat_at': utc_now()}) is None:
                     lost.set()
                     return
+                LOG.debug('任务仍在执行 · 阶段=%s 进度=%s%% 已运行=%.1f ms',
+                          redact(task.get('stage', '-')), task.get('progress', '-'),
+                          (time.monotonic() - started) * 1000)
 
-        monitor = threading.Thread(target=heartbeat, daemon=True)
+        monitor = threading.Thread(target=copy_log_context().run, args=(heartbeat,), daemon=True)
         monitor.start()
         try:
             progress('开始执行', 5)
@@ -160,7 +177,7 @@ class Jobs:
 
             # Blocking integrations cannot monopolize a consumer slot forever.
             # Cancellation is cooperative at their next progress checkpoint.
-            threading.Thread(target=execute, daemon=True,
+            threading.Thread(target=copy_log_context().run, args=(execute,), daemon=True,
                              name='knowledge-task-' + task['id']).start()
             while True:
                 if lost.is_set() or self.stopped.is_set():
@@ -181,7 +198,10 @@ class Jobs:
             persist({'status': 'completed', 'result': result, 'progress': 100,
                      'completed_at': utc_now()})
             self._publish(task['id'], 'completed', {'status': 'completed', 'progress': 100})
+            LOG.info('后台任务完成 · 耗时=%.1f ms', (time.monotonic() - started) * 1000)
         except Exception as exc:
+            LOG.warning('后台任务失败 · 耗时=%.1f ms · %s',
+                        (time.monotonic() - started) * 1000, failure_location(exc))
             if not lost.is_set():
                 self.repo.update_task('job', task, {
                     'status': 'failed', 'error': concise(exc),
@@ -189,6 +209,9 @@ class Jobs:
                 self._publish(task['id'], 'failed', {'status': 'failed', 'error': concise(exc)})
         finally:
             heartbeat_stop.set()
+            if lost.is_set() or self.stopped.is_set():
+                LOG.info('后台任务停止或失去租约 · 耗时=%.1f ms',
+                         (time.monotonic() - started) * 1000)
 
     # ------------------------------------------------------------- 发布-订阅
     def subscribe(self,job_id):
@@ -222,7 +245,9 @@ class Jobs:
             if len(pending)>=100: raise RuntimeError('任务队列已满')
             job=dict(id=str(uuid4()),kind=kind,project_id=project_id,status='queued',progress=0,logs=['已排队'],created_at=utc_now())
             self.repo.save_artifact('job',job)
-            self.executor.submit(self._run,job,fn)
+            with log_context(task_id=job['id'], project_id=project_id, task_kind=kind):
+                LOG.info('进程内任务已排队')
+                self.executor.submit(copy_log_context().run,self._run,job,fn)
             return dict(job)
 
     def _run(self,job,fn):
@@ -234,7 +259,7 @@ class Jobs:
             line=f'[{utc_now()}] +{time.monotonic()-started:.1f}s {redact(message)}'
             job['logs'].append(line)
             job['logs']=job['logs'][-2000:]
-            print(f"[task:{job_id}] {line}",flush=True)
+            LOG.debug('进程内任务进度 · %s', line)
         def progress(stage,percent=None):
             with self.lock:
                 append(stage)
@@ -255,7 +280,8 @@ class Jobs:
                     job.update(heartbeat_at=utc_now(),elapsed_seconds=round(time.monotonic()-started,1),worker_stack=locations)
                     append('仍在等待当前步骤（非完成进度） · '+job.get('stage','')+' · 执行位置 '+ ' → '.join(locations))
                     self.repo.save_artifact('job',job)
-        monitor=threading.Thread(target=heartbeat,name='knowledge-job-heartbeat',daemon=True)
+        monitor=threading.Thread(target=copy_log_context().run,args=(heartbeat,),
+                                 name='knowledge-job-heartbeat',daemon=True)
         try:
             job['status']='running';progress('开始执行',5)
             monitor.start()
@@ -266,6 +292,8 @@ class Jobs:
             self._publish(job_id,'completed',{
                 'status':'completed','progress':100,'updated_at':utc_now()})
         except Exception as exc:
+            LOG.warning('进程内任务失败 · 耗时=%.1f ms · %s',
+                        (time.monotonic()-started)*1000, failure_location(exc))
             with self.lock:
                 job.update(status='failed',error=concise(exc),failed_stage=job.get('stage'),error_type=type(exc).__name__,
                            failure_stack=[f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(exc.__traceback__)])

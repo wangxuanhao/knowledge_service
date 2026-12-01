@@ -32,10 +32,33 @@
 ``trust_env=False`` 会一并关闭对 ``SSL_CERT_FILE`` / ``.netrc`` 的读取；
 本项目的外部调用只依赖 certifi 的系统证书库，不受影响。
 """
+import logging
 import os
+from time import perf_counter
 
 import httpx
 from .llm_config import bound_llm_config
+from .logging import failure_location
+
+LOG = logging.getLogger(__name__)
+
+
+class _LoggedClient(httpx.Client):
+    def send(self, request, *, stream=False, **kwargs):
+        started = perf_counter()
+        method, host = request.method, request.url.host
+        LOG.debug('外部 HTTP 调用开始 · 方法=%s 主机=%s', method, host)
+        try:
+            response = super().send(request, stream=stream, **kwargs)
+        except httpx.HTTPError as exc:
+            LOG.warning('外部 HTTP 调用失败 · 方法=%s 主机=%s 耗时=%.1f ms · %s',
+                        method, host, (perf_counter() - started) * 1000, failure_location(exc))
+            raise
+        level = logging.WARNING if response.is_error else logging.DEBUG
+        LOG.log(level, '外部 HTTP %s · 方法=%s 主机=%s 状态码=%d 耗时=%.1f ms',
+                '响应头已返回' if stream else '响应已读取', method, host, response.status_code,
+                (perf_counter() - started) * 1000)
+        return response
 
 
 def outbound_proxy():
@@ -51,6 +74,4 @@ def external_client(timeout, **kwargs):
     """
     config = bound_llm_config()
     proxy = kwargs.pop('proxy', config.proxy if config is not None else outbound_proxy())
-    if proxy:
-        return httpx.Client(timeout=timeout, proxy=proxy, trust_env=False, **kwargs)
-    return httpx.Client(timeout=timeout, trust_env=False, **kwargs)
+    return _LoggedClient(timeout=timeout, proxy=proxy or None, trust_env=False, **kwargs)

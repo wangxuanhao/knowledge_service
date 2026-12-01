@@ -1,0 +1,81 @@
+.document-preview-header,
+.document-preview-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.document-preview-header { justify-content: space-between; }
+.document-preview-header :is(h2,h3) {
+  flex: 1 1 10rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.document-preview-actions { margin-inline-start: auto; }
+.document-preview-actions > span:empty { display: none; }
+.document-preview-actions a {
+  color: var(--ks-accent,#216952);
+  font-size: 12px;
+  text-underline-offset: 3px;
+}
+.document-preview-download[hidden], .source-video-state[hidden] { display: none; }
+
+.document-preview-video,
+:is(.source-rich-content,.preview-document) video {
+  display: block;
+  box-sizing: border-box;
+  inline-size: 100%;
+  max-inline-size: 34rem;
+  block-size: auto;
+  max-block-size: min(46dvh,330px);
+  aspect-ratio: 16 / 9;
+  margin-block: 12px;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #192522;
+}
+.document-preview-video,
+.source-standalone-video video {
+  max-inline-size: 48rem;
+  max-block-size: min(60dvh,480px);
+  margin-inline: auto;
+}
+:is(.document-preview-video,.source-rich-content video,.preview-document video)[hidden] { display: none; }
+:is(.document-preview-video,.source-rich-content video,.preview-document video):fullscreen {
+  inline-size: 100%;
+  block-size: 100%;
+  max-inline-size: none;
+  max-block-size: none;
+  margin: 0;
+  border-radius: 0;
+}
+.source-video-state {
+  display: block;
+  margin-block: 8px;
+  color: var(--ks-muted,#647875);
+  font-size: 13px;
+}
+.source-video-state[data-error] { color: var(--ui-danger,#a83939); }
+.document-preview-image, .preview-document img {
+  display: block;
+  max-inline-size: 100%;
+  block-size: auto;
+}
+.document-preview-image {
+  max-block-size: 65dvh;
+  margin: 12px auto;
+  object-fit: contain;
+}
+
+.preview-document {
+  box-sizing: border-box;
+  padding: 14px 16px;
+  margin: 0;
+  color: #23423a;
+  background: #fff;
+  font: 14px/1.75 system-ui,sans-serif;
+  overflow-wrap: anywhere;
+}
+.preview-document pre { white-space: pre-wrap; }
+.preview-document table { display: block; max-inline-size: 100%; overflow-x: auto; }
+.preview-document > :first-child { margin-block-start: 0; }

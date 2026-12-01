@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 import json
 from threading import Thread
+from time import perf_counter
 from urllib.parse import urlsplit
 
 import pytest
@@ -86,14 +87,37 @@ def test_published_parent_ingested_facts_graph_and_ledger(tmp_path, monkeypatch)
         stack.callback(browser.close)
         page = browser.new_page(viewport={'width':1440,'height':960})
         errors = []
+        timings = {}
+        revision_statuses = []
         page.on('pageerror', lambda exc: errors.append(str(exc)))
+        routed_requests = []
+
         def forward(route):
             req=route.request; url=urlsplit(req.url)
+            started = perf_counter()
             response=client.request(req.method,url.path+('?' + url.query if url.query else ''),content=req.post_data,headers={'Content-Type':'application/json'})
+            routed_requests.append({'method': req.method, 'path': url.path,
+                                    'elapsed_ms': round(1000 * (perf_counter() - started), 1)})
+            if req.method == 'PUT':
+                revision_statuses.append(response.status_code)
             route.fulfill(status=response.status_code,body=response.content,content_type=response.headers.get('content-type','application/json'))
         page.route('**/api/**',forward)
+        started = perf_counter()
         page.goto(f'http://127.0.0.1:{server.server_port}/')
         page.wait_for_function("() => FullGraphView.loader?.state==='complete'")
+        timings['open_full_graph_ms'] = round(1000 * (perf_counter() - started), 1)
+        initial_requests = routed_requests.copy()
+        load_details = page.evaluate("""() => {
+            const navigation = performance.getEntriesByType('navigation')[0];
+            const assets = performance.getEntriesByType('resource')
+                .filter(entry => new URL(entry.name).pathname.startsWith('/assets/'));
+            return {
+                dom_content_loaded_ms: Math.round(navigation.domContentLoadedEventEnd),
+                window_load_ms: Math.round(navigation.loadEventEnd),
+                asset_count: assets.length,
+                last_asset_response_ms: Math.round(Math.max(0, ...assets.map(entry => entry.responseEnd))),
+            };
+        }""")
         assert page.evaluate('() => [FullGraphView.renderer.dataset.nodeCount, FullGraphView.renderer.dataset.edgeCount]')==[2,1]
         page.evaluate('row=>window.focusLedgerRecord(row)', {'id':edge['id'],'kind':'relation'})
         tr=page.locator('table.ledger-relation tr[data-record-id="'+edge['id']+'"]')
@@ -105,10 +129,39 @@ def test_published_parent_ingested_facts_graph_and_ledger(tmp_path, monkeypatch)
         page.locator('#graph-detail [data-action="ledger"]').click()
         tr.locator('[data-ledger-entity="'+owner['id']+'"]').click()
         page.locator('table.ledger-entity tr.ledger-row-located[data-record-id="'+owner['id']+'"]').wait_for()
+
+        # Save through the shipped editor, then verify that both the current
+        # API and the painted graph follow the revision while frozen evidence
+        # and the prior record version are still readable.
+        page.click('[data-tab="search"]')
+        page.locator('[data-fg-mode="full"]').click()
+        page.wait_for_function("() => FullGraphView.mode==='full' && FullGraphView.loader?.state==='complete'")
+        assert page.evaluate('id => FullGraphView.renderer.locate(id)', owner['id'])
+        page.wait_for_function('''id => document.querySelector('#graph-detail')?.dataset.recordId === id''',
+                               arg=owner['id'])
+        page.locator('#graph-detail [data-action="edit"]').click()
+        field = page.get_by_label('实体名称', exact=True)
+        assert field.input_value() == 'Corner Shop'
+        field.fill('Corner Shop revised')
+        started = perf_counter()
+        page.click('#save-structured-record')
+        page.wait_for_function('''() => document.querySelector(
+            '#record-dialog-message')?.textContent.includes('已保存')''')
+        assert revision_statuses == [200]
+        timings['save_record_feedback_ms'] = round(1000 * (perf_counter() - started), 1)
+        current = checked(client.get(base+'/records/'+owner['id']))
+        assert current['text'] == 'Corner Shop revised' and current['version'] == owner['version'] + 1
+        page.wait_for_function('''id => FullGraphView.renderer.dataset.records.some(
+            row => row.id === id && row.text === 'Corner Shop revised')''', arg=owner['id'])
+        timings['save_to_graph_update_ms'] = round(1000 * (perf_counter() - started), 1)
+        frozen = app.state.service.repository.get_record_version(pid, owner['version_id'])
+        assert frozen['text'] == 'Corner Shop'
+        assert checked(client.post(value_url+'/sources', json=read))['sources'] == [source]
         assert not errors
         (tmp_path/'graph-receipt.json').write_text(json.dumps({
             'project_id':pid, 'ontology_id':release['id'], 'record_id':edge['id'],
             'subject_id':edge['subject_id'], 'object_id':edge['object_id'],
             'attribute_id':attr['id'], 'value':attr['value'], 'type':attr['type'],
-            'version_id':attr['version_id'], 'source':source,
+            'version_id':attr['version_id'], 'source':source, 'timings':timings,
+            'initial_page': {**load_details, 'api_requests': initial_requests},
         }, indent=2, ensure_ascii=False), encoding='utf-8')

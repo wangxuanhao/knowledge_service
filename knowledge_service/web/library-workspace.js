@@ -124,16 +124,19 @@
       next.textContent=currentState.step===0?'下一步：资料与处理方式':'下一步：确认处理';
       if(currentState.step===2)updateSummary();shell.body.scrollTop=0;
     }
-    function open(mode,{trigger,progress=false}={}){
+    let uploadMaterial='platform_rule';
+    function open(mode,{trigger,progress=false,materialCategory}={}){
       try{
         const view=state.open(mode,project());
         mode=view.mode;
+        if(mode==='upload'&&materialCategory)uploadMaterial=materialCategory;
+        else if(mode==='upload'&&!progress)uploadMaterial='platform_rule';
         sections.upload.hidden=mode!=='upload';sections.batches.hidden=mode!=='batches';sections.structured.hidden=mode!=='structured';
         for(const [key,b] of Object.entries(tabs))b.setAttribute('aria-pressed',String(key===mode));
-        title.textContent=progress?'解析进度':{upload:'添加文件',batches:'处理批次',structured:'结构化记录导入'}[mode];
+        title.textContent=progress?'解析进度':{upload:uploadMaterial==='regulatory'?'上传监管依据':'添加文件',batches:'处理批次',structured:'结构化记录导入'}[mode];
         context.textContent='当前项目：'+(get('project').selectedOptions?.[0]?.textContent||view.project);
         notice.textContent='';clearTimeout(noticeTimer);host.classList.remove('hidden');shell.open({trigger});if(mode==='upload')setStep(view.step);
-        if(preparation){if(mode==='upload')void preparation.open({progress});else preparation.close();}
+        if(preparation){if(mode==='upload')void preparation.open({progress,materialCategory:uploadMaterial});else preparation.close();}
         root.IngestBatches?.visibilityChanged();
         if(mode==='upload'){void root.IngestBatches?.loadCapabilities();void root.loadApplicabilityVocabulary?.();void root.IngestOntology?.refresh();}
         if(mode==='batches')root.IngestBatches?.loadRecent();return true;
@@ -149,7 +152,7 @@
     const controls=get('tab-sources').querySelector('.panel > .row');
     const batchesButton=button('处理批次',()=>open('batches',{trigger:batchesButton}));
     controls.append(batchesButton);
-    get('upload-source').onclick=()=>open(undefined,{trigger:get('upload-source')});
+    get('upload-source').onclick=()=>open('upload',{trigger:get('upload-source'),materialCategory:root.SourcesView?.materialCategory?.()});
     if(root.MutationObserver)new root.MutationObserver(()=>{
       if(!shell.dialog.open)return;
       const source=get('status'),text=source.textContent.trim();
@@ -164,12 +167,15 @@
       sections.upload.prepend(preparationHost);
       const slot=get('ingest-mode-slot');
       preparation=root.PreparationView.mount(preparationHost,{project,modeSlot:slot,advanced,
-        settings(){const p=project(),mode=get('extraction-mode').value;return {...readParseSettings(),...root.IngestOntology.settings(p,mode),extraction_mode:mode};},
+        settings(){
+          if(uploadMaterial==='regulatory')return {...readParseSettings(),chunk_strategy:'regulatory',extraction_mode:'documents'};
+          const p=project(),mode=get('extraction-mode').value;return {...readParseSettings(),...root.IngestOntology.settings(p,mode),extraction_mode:mode};
+        },
         onPublished(result){
           const view=state.snapshot();
           if(result.batch_id&&view.active&&view.mode==='upload')openBatch({projectId:view.project,batchId:result.batch_id});
         }});
-      const parsingButton=button('解析进度',()=>open('upload',{trigger:parsingButton,progress:true}),'secondary admin-only');
+    const parsingButton=button('解析进度',()=>open('upload',{trigger:parsingButton,progress:true,materialCategory:root.SourcesView?.materialCategory?.()}),'secondary admin-only');
       controls.append(parsingButton);
       panel.hidden=true;
       // 拖放只在"添加文件"抽屉内生效：资料库页面级的全屏拖放提示、自动切换页签

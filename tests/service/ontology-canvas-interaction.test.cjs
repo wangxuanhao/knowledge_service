@@ -185,6 +185,25 @@ test('a flat ontology starts with readable classes spread across the hierarchy c
   assert.ok(f.cy.nodes().some(node => node.renderedPosition('y') < 130 && node.renderedPosition('y') > 0));
 });
 
+test('sparse inheritance keeps connected classes together above independent classes', t => {
+  const graph = {
+    nodes: Array.from({length:94}, (_, i) => ({id:`n${i}`, label:`Class ${i}`})),
+    edges: [{id:'inherit', kind:'inherit', source:'n0', target:'n93'}],
+  };
+  const f = fixture('hierarchy', graph, {styleEnabled:true, measuredViewport:true});
+  t.after(()=>f.canvas.destroy());
+  const parent = f.cy.$id('n0'), child = f.cy.$id('n93');
+  assert.equal(parent.position('x'),child.position('x'));
+  assert.ok(parent.position('y') < child.position('y'));
+  assert.ok(f.cy.nodes().difference(parent.union(child)).every(node=>node.position('y') > child.position('y')));
+  assert.ok(f.cy.zoom() >= .8, 'independent classes must not shrink the inheritance on initial open');
+  const all = node => [node, ...node.children.flatMap(all)];
+  const labels = all(f.host).filter(el=>el.tag==='text').map(el=>el.textContent);
+  assert.deepEqual(labels,['第 1 层（根类）','第 2 层','未参与继承的类 · 92']);
+  f.button('适应画布').listeners.click();
+  assertWholeGraphVisible(f);
+});
+
 test('an inspector covering almost the entire graph keeps focus centered for when it closes',async t=>{
   const measuredElement=tag=>({...element(tag),getBoundingClientRect(){return {left:0,right:950,width:950};}});
   const f=fixture('graph',undefined,{styleEnabled:true,measuredViewport:true,globals:{document:{

@@ -31,11 +31,10 @@
 
   const NS = 'http://www.w3.org/2000/svg';
 
-  // 分层带布局常量：搬 ontology-design.js 的口径（卡片尺寸/间距/每带张数只有一处出处）。
-  const NODE_W = 196, NODE_H = 162, GAP_X = 48, GAP_Y = 78, MAX_PER_ROW = 4;
+  const NODE_W = 196, NODE_H = 162, GAP_X = 48;
   const MIN_ZOOM = 0.25, MAX_ZOOM = 3;
   // 层带相对卡片区左右各外扩这么多；fit 时要连它一起算，否则"层级树"会偏（见 fitBox）。
-  const BAND_PAD = 14, BAND_FIT_PAD = 24;
+  const BAND_PAD = 12, BAND_HEADING = 19, BAND_FIT_PAD = 24;
 
   // 工具条按钮的说明文案（集中一处：锁定态要能**换回**原文案，而不是越改越乱）
   const BAR_TITLES = {
@@ -59,7 +58,7 @@
     ready: false, host: null, ctx: null, cy: null, stage: null, svg: null, ro: null,
     onResize: null, view: 'graph', sig: '', graph: null, selected: null,
     mode: '', linkFrom: null, pending: null, saving: null, bands: [], els: {}, didFit: false,
-    layoutView: null, layoutFlat: false, dragged: false, display: 'cards', suspended: false,
+    layoutView: null, layoutFlat: false, hierarchyColumns: 1, dragged: false, display: 'cards', suspended: false,
     pendingFit: false, pendingLayout: false, fitFrame: null,
     bandLayer: null, bandByNode: new Map(), dirtyBands: new Set(), bandFrame: null,
     bandTransform: '', bandZoom: null,
@@ -417,55 +416,77 @@
     cy.pan({ x: (width - gridWidth) / 2, y: 67 });
   }
 
-  // 分层带布局：同深度同一横带；带内按父类所在列排序（子类跟在父类下方）；
-  // 每带最多 MAX_PER_ROW 张，超了换下一带（同层，位置在下，标「（续）」）。
-  function layoutHierarchy() {
-    const cy = M.cy;
-    const graph = M.graph || { nodes: [], edges: [] };
+  function hierarchyRows() {
+    const graph = M.graph;
     const depth = computeDepths(graph);
-    const rows = new Map();
-    for (const n of graph.nodes) {
-      const d = depth.get(n.id) || 0;
-      if (!rows.has(d)) rows.set(d, []);
-      rows.get(d).push(n);
+    const connected = new Set(), parents = new Map();
+    for (const {kind, source, target} of graph.edges) {
+      if (kind !== 'inherit' || !depth.has(source) || !depth.has(target)) continue;
+      connected.add(source);
+      connected.add(target);
+      if (!parents.has(target)) parents.set(target, []);
+      parents.get(target).push(source);
     }
+    const levels = new Map(), independent = [];
+    for (const node of graph.nodes) {
+      if (!connected.has(node.id)) {
+        independent.push(node);
+        continue;
+      }
+      const level = depth.get(node.id);
+      if (!levels.has(level)) levels.set(level, []);
+      levels.get(level).push(node);
+    }
+    const columns = M.hierarchyColumns;
+    const rows = [];
+    function addRows(nodes, heading, standalone = false) {
+      for (let start = 0; start < nodes.length; start += columns) {
+        rows.push({ids: nodes.slice(start, start + columns).map(node => node.id),
+          heading: start === 0 ? heading : '', standalone});
+      }
+    }
+    const compareLabels = (a, b) => String(a.label || a.id).localeCompare(String(b.label || b.id), 'zh-CN');
     const rank = new Map();
-    const order = [...rows.keys()].sort((a, b) => a - b);
-    let cursor = 0;
-    const positions = {};
-    const bands = [];
+    const parentRank = node => Math.min(Infinity, ...(parents.get(node.id) || []).map(id => rank.get(id) ?? Infinity));
+    for (const [level, nodes] of [...levels].sort(([a], [b]) => a - b)) {
+      nodes.sort((a, b) => (parentRank(a) - parentRank(b)) || compareLabels(a, b));
+      addRows(nodes, `第 ${level + 1} 层${level === 0 ? '（根类）' : ''}`);
+      for (const node of nodes) rank.set(node.id, rank.size);
+    }
+    addRows(independent.sort(compareLabels), `未参与继承的类 · ${independent.length}`, true);
+    return rows;
+  }
 
-    const parentRank = nd => {
-      const vs = graph.edges.filter(e => e.kind === 'inherit' && e.target === nd.id)
-        .map(e => rank.get(e.source)).filter(v => v !== undefined);
-      return vs.length ? Math.min(...vs) : Number.MAX_SAFE_INTEGER;
-    };
-
-    order.forEach(depthKey => {
-      const row = rows.get(depthKey);
-      row.sort((a, b) => (parentRank(a) - parentRank(b)) ||
-        String(a.label || '').localeCompare(String(b.label || ''), 'zh-CN'));
-      row.forEach((nd, index) => {
-        const column = index % MAX_PER_ROW;
-        const y = cursor * (NODE_H + GAP_Y);
-        if (column === 0) {
-          const cols = Math.min(MAX_PER_ROW, row.length - index);
-          // shade：隔层交替上色（按深度序号奇偶），既分得清层又不至于整屏色块。
-          bands.push({ depth: depthKey, y, cols, ids: row.slice(index, index + MAX_PER_ROW).map(n => n.id), cont: index > 0, shade: order.indexOf(depthKey) % 2 === 0 });
-        }
-        positions[nd.id] = { x: column * (NODE_W + GAP_X), y };
-        rank.set(nd.id, cursor * MAX_PER_ROW + column);
-        if (column === MAX_PER_ROW - 1 || index === row.length - 1) cursor += 1;
+  function layoutHierarchy() {
+    M.hierarchyColumns = Math.max(1, Math.min(6, Math.floor(
+      (M.stage.clientWidth - BAND_FIT_PAD * 2 + GAP_X) / (NODE_W + GAP_X))));
+    const rows = hierarchyRows();
+    const positions = Object.create(null);
+    let top = 0;
+    for (const row of rows) {
+      const height = Math.max(74, ...row.ids.map(id => M.cy.getElementById(id).data('cardHeight')));
+      if (row.heading) top += BAND_HEADING;
+      row.ids.forEach((id, index) => {
+        positions[id] = {x: (index - (row.ids.length - 1) / 2) * (NODE_W + GAP_X), y: top + height / 2};
       });
-    });
+      top += height + (row.standalone ? 28 : 52);
+    }
+    M.cy.layout({name:'preset', positions, fit:false, animate:false}).run();
+    drawBands(rows);
+    fitHierarchyOverview();
+  }
 
-    // 不要用预设布局的 fit：它拟合的只是**节点**外接框，而层带是更宽的一圈 SVG 覆盖层
-    // （左右各多 BAND_PAD）—— fit 不知道它存在，实测右边缘 966 > 容器 902，
-    // 表现为"层级树不居中、右边被切掉"。所以先摆位，再按**层带外框**自己算缩放与平移。
-    cy.layout({ name: 'preset', positions, fit: false, animate: false }).run();
-    const frame = drawBands(bands);
-    if (!frame || !fitBox(frame, BAND_FIT_PAD)) fitAll();
-    syncBands();
+  function fitHierarchyOverview() {
+    // The initial view shows the inheritance and the start of the independent grid.
+    // The explicit Fit action still brings every class into view.
+    const firstIndependent = M.bands.findIndex(band => band.standalone);
+    const visible = firstIndependent < 0 ? M.bands : M.bands.slice(0, firstIndependent + 1);
+    if (!visible.length || !fitBox({
+      x1: Math.min(...visible.map(band => band.mx)),
+      y1: Math.min(...visible.map(band => band.my)),
+      x2: Math.max(...visible.map(band => band.mx + band.w)),
+      y2: Math.max(...visible.map(band => band.my + band.h)),
+    })) fitAll();
   }
 
   function runLayout() {
@@ -491,71 +512,39 @@
   // 结构刷新只更新层级归属；每条带的实际范围由成员节点当前位置决定。
   function refreshHierarchyBands() {
     if (M.layoutFlat) return;
-    const depth = computeDepths(M.graph);
-    const rows = new Map();
-    for (const n of M.graph.nodes) {
-      const d = depth.get(n.id) || 0;
-      if (!rows.has(d)) rows.set(d, []);
-      rows.get(d).push(n.id);
-    }
-    const bands = [];
-    [...rows.keys()].sort((a, b) => a - b).forEach((d, index) => {
-      const ids = rows.get(d);
-      for (let i = 0; i < ids.length; i += MAX_PER_ROW) {
-        const members = ids.slice(i, i + MAX_PER_ROW);
-        bands.push({ depth: d, y: 0, cols: members.length, ids: members, cont: i > 0, shade: index % 2 === 0 });
-      }
-    });
-    drawBands(bands);
+    drawBands(hierarchyRows());
   }
 
   // ---- 层带覆盖层（HTML/SVG，叠在 Cytoscape 画布之上，pointer-events:none） -----
   // 为什么不用 compound 节点：Cytoscape 的父子节点坐标是相对父级的，套层带要再折算；
   // 这里用绝对覆盖层，按 pan/zoom 直接映射模型坐标，简单且不依赖核心渲染。
   // 返回所有带的**外接框**（模型坐标）：层级树的居中判据就是这个框，不是节点框。
-  function drawBands(bands) {
+  function drawBands(rows) {
     const svg = M.svg;
-    if (!svg) return null;
+    if (!svg) return;
     clearBands();
-    if (!bands.length) return null;
+    if (!rows.length) return;
     const layer = svgEl('g');
     svg.appendChild(layer);
     M.bandLayer = layer;
-    const maxCols = bands.reduce((m, b) => Math.max(m, b.cols), 1);
-    const contentW = (maxCols - 1) * (NODE_W + GAP_X) + NODE_W;
-    let top = Infinity, bottom = -Infinity;
-    for (const b of bands) {
+    for (const {ids, heading, standalone} of rows) {
       const rect = svgEl('rect');
-      rect.setAttribute('class', 'om-canvas-band' + (b.shade ? ' is-shade' : ''));
-      rect.setAttribute('rx', '14');
+      rect.setAttribute('class', 'om-canvas-band' + (standalone ? ' is-independent' : ''));
+      rect.setAttribute('rx', '9');
       rect.setAttribute('vector-effect', 'non-scaling-stroke');
-      const label = svgEl('text');
-      label.setAttribute('class', 'om-canvas-band-label');
-      label.textContent = `第 ${b.depth + 1} 层${b.depth === 0 ? '（根类）' : ''}${b.cont ? '（续）' : ''}`;
       layer.appendChild(rect);
-      layer.appendChild(label);
-      // 层带上下也要对称：节点中心在 b.y、卡片高 NODE_H → 范围 [b.y-21, b.y+21]，
-      // 层带 = 卡片范围上下各外扩 BAND_PAD（[b.y-35, b.y+35]）。原来 my=b.y-16、h=NODE_H+32
-      // 是 [b.y-16, b.y+58]——上只留 5px、下空出 37px，框在节点下方空一大截，看着"不对应"。
-      const my = b.y - NODE_H / 2 - BAND_PAD, h = NODE_H + BAND_PAD * 2;
-      // 层带横向必须从**第一列卡片的左边缘**起（中心在 0 的卡片左缘是 -NODE_W/2），
-      // 再向两侧外扩 BAND_PAD。原来从 -BAND_PAD 起，最左一列节点的左半边整段露在框外，
-      // 且整个框相对卡片右偏 NODE_W/2，fit 后节点整体偏左——层级树"节点不在框里"由此而来。
-      const mx = -NODE_W / 2 - BAND_PAD;
-      const band = {
-        el: rect, label, ids: b.ids || [],
-        mx, my, w: contentW + BAND_PAD * 2, h,
-        lx: mx + 4, ly: my + 4,   // 层号标签画在带**内侧**左上角（随带左/顶缘走）
-      };
+      const label = heading ? svgEl('text') : null;
+      if (label) {
+        label.setAttribute('class', 'om-canvas-band-label');
+        label.textContent = heading;
+        layer.appendChild(label);
+      }
+      const band = {el:rect, label, ids, standalone};
       M.bands.push(band);
       for (const id of band.ids) M.bandByNode.set(id, band);
       M.dirtyBands.add(band);
-      top = Math.min(top, my);
-      bottom = Math.max(bottom, my + h);
     }
     syncBands();
-    return { x1: -NODE_W / 2 - BAND_PAD, y1: top,
-             x2: -NODE_W / 2 - BAND_PAD + contentW + BAND_PAD * 2, y2: bottom };
   }
 
   function clearBands() {
@@ -588,20 +577,20 @@
     if (!cy || !M.bandLayer) return;
     const zoom = cy.zoom(), pan = cy.pan();
     for (const b of M.dirtyBands) {
-      const positions = b.ids.map(id => cy.getElementById(id)).filter(n => n.length).map(n => n.position());
+      const positions = b.ids.map(id => cy.getElementById(id)).filter(n => n.length)
+        .map(n => ({...n.position(), halfHeight:n.data('nodeHeight') / 2}));
       if (positions.length) {
         b.mx = Math.min(...positions.map(p => p.x)) - NODE_W / 2 - BAND_PAD;
-        b.my = Math.min(...positions.map(p => p.y)) - NODE_H / 2 - BAND_PAD;
+        b.my = Math.min(...positions.map(p => p.y - p.halfHeight)) - BAND_PAD - (b.label ? BAND_HEADING : 0);
         b.w = Math.max(...positions.map(p => p.x)) + NODE_W / 2 + BAND_PAD - b.mx;
-        b.h = Math.max(...positions.map(p => p.y)) + NODE_H / 2 + BAND_PAD - b.my;
-        b.lx = b.mx + 4; b.ly = b.my + 4;
+        b.h = Math.max(...positions.map(p => p.y + p.halfHeight)) + BAND_PAD - b.my;
       }
       b.el.setAttribute('x', b.mx.toFixed(1));
       b.el.setAttribute('y', b.my.toFixed(1));
       b.el.setAttribute('width', b.w.toFixed(1));
       b.el.setAttribute('height', b.h.toFixed(1));
-      b.label.setAttribute('x', b.lx.toFixed(1));
-      b.label.setAttribute('y', b.ly.toFixed(1));
+      b.label?.setAttribute('x', (b.mx + BAND_PAD).toFixed(1));
+      b.label?.setAttribute('y', (b.my + 17).toFixed(1));
     }
     M.dirtyBands.clear();
     const transform = `translate(${pan.x} ${pan.y}) scale(${zoom})`;
@@ -611,7 +600,9 @@
     }
     if (zoom !== M.bandZoom) {
       // Inline style must override the stylesheet's 11px before group scaling.
-      for (const b of M.bands) b.label.style.fontSize = (Math.max(8, Math.min(14, 11 * zoom)) / zoom) + 'px';
+      for (const b of M.bands) {
+        if (b.label) b.label.style.fontSize = (Math.max(8, Math.min(14, 11 * zoom)) / zoom) + 'px';
+      }
       M.bandZoom = zoom;
     }
   }
@@ -646,6 +637,7 @@
     M.cy.resize();
     updateBar();
     if(M.pendingLayout||M.layoutView!==M.view||M.layoutFlat)runLayout();
+    else if(M.view==='hierarchy')fitHierarchyOverview();
     else fitAll();
     M.pendingFit = false;
     M.didFit = true;
@@ -663,17 +655,17 @@
   // 把**一块矩形区域**（层带外框）缩放到容器里并居中，返回是否成功。
   // 为什么不用 cy.fit()：它只吃元素集合，吃不了矩形；而且卡片之外还有更宽的层带，
   // 用节点框去 fit 就必然偏。这里直接算 zoom/pan：
-  //   zoom = min(可用宽/框宽, 可用高/框高)（夹在 MIN_ZOOM..MAX_ZOOM 之间）
-  //   pan  = 让框的中心落在容器中心
-  function fitBox(box, pad) {
+  //   只在需要时缩小卡片，并避开顶部控件和底部工具条。
+  function fitBox(box) {
     const cy = M.cy; if (!cy || !box) return false;
     const el = cy.container(); if (!el) return false;
     const w = el.clientWidth || 0, h = el.clientHeight || 0;
     if (!w || !h) return false;     // 容器还没量到尺寸：让调用方回落到 fitAll
     const bw = Math.max(1, box.x2 - box.x1), bh = Math.max(1, box.y2 - box.y1);
-    const zoom = setFitZoom(Math.min((w - pad * 2) / bw, (h - pad * 2) / bh));
+    const top = 52, bottom = Math.max(72, (M.els.bar?.offsetHeight || 0) + 16);
+    const zoom = setFitZoom(Math.min(1, (w - BAND_FIT_PAD * 2) / bw, (h - top - bottom) / bh));
     cy.pan({ x: (w - bw * zoom) / 2 - box.x1 * zoom,
-             y: (h - bh * zoom) / 2 - box.y1 * zoom });
+             y: top + (h - top - bottom - bh * zoom) / 2 - box.y1 * zoom });
     return true;
   }
 

@@ -770,12 +770,16 @@ class _Planner:
                                     publication_ontology=self.publication_ontology)
         touched={action['record']['id'] for action in self.actions
                  if action['kind']=='record_put' and action['record'].get('kind')=='entity'}
+        replayed=set()
         new_bindings=set()
         for action in self.actions:
             kind=action['kind']
-            if kind=='assertion_accept' and action['mode']!='replay':
-                touched.add(action['canonical_record_id'])
-                new_bindings.add(action['assertion']['id'])
+            if kind=='assertion_accept':
+                if action['mode']=='replay':
+                    replayed.add(action['canonical_record_id'])
+                else:
+                    touched.add(action['canonical_record_id'])
+                    new_bindings.add(action['assertion']['id'])
             elif kind=='assertion_transition' and action['status']=='accepted':
                 touched.add(action['canonical_record_id']);new_bindings.add(action['id'])
             elif kind=='assertion_move' and action['status_after']=='accepted':
@@ -820,12 +824,17 @@ class _Planner:
                     effective['metadata']['identity_keys']=keys
                 sources.append((assertion,source))
             normalized={**effective,'type':canonical_type}
+            # Historical accepts can precede key learning. A replay updates the
+            # canonical record only if the accepted sources supply a missing key.
+            revise_identity = record_id in touched or (
+                record_id in replayed
+                and effective['metadata'].get('identity_keys') != target.get('metadata', {}).get('identity_keys'))
             for assertion,source in sources:
                 if not compatible_identity(source,normalized,policy):
                     raise ValueError('实体断言身份策略、唯一键或业务时间/适用范围不兼容')
-                if record_id in touched and source_boundary(source)!=source_boundary(normalized):
+                if revise_identity and source_boundary(source)!=source_boundary(normalized):
                     self.identity_gate_bindings.append([assertion['id'],record_id])
-            if record_id in touched:
+            if revise_identity:
                 if policy.declared:
                     effective['type']=canonical_type
                     effective['metadata'].update({

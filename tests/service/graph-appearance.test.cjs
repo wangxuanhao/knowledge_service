@@ -17,8 +17,9 @@ function appearance(){
 test('both renderers share readable small-graph node and relation treatment',()=>{
   const {subject}=appearance();
   assert.equal(subject.tokens.nodeOpacity,1);
-  assert.equal(subject.tokens.edgeOpacity,.35);
-  assert.equal(subject.tokens.edgeWidth,1);
+  assert.equal(subject.tokens.edgeOpacity,.55);
+  assert.equal(subject.tokens.edgeWidth,1.2);
+  assert.deepEqual(Array.from(subject.tokens.edgeArrowSize),[5,8]);
   assert.equal(subject.tokens.selectedEdgeWidth,2);
 });
 

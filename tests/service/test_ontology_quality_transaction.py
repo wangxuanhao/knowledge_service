@@ -1,14 +1,19 @@
 """Validation must use a prepared engine but still check the transaction's data."""
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 from psycopg.pq import TransactionStatus
 
+from knowledge_service.api import create_app
+from knowledge_service.integrations.embeddings import HashingEncoder
 from knowledge_service.repository import Repository
 from knowledge_service.services import ontology_drafts as drafts_module
 from knowledge_service.services.ontology_drafts import (
     OntologyDrafts, RevisionConflict, ValidationChanged,
 )
+from knowledge_service.services.ontology_vocabulary import RevisionGraph
 from ontology_seed import seed_ontology
 
 
@@ -40,11 +45,63 @@ def fixture_engine():
 drafts_module_adapter = drafts_module.SemanticaOntologyQuality
 
 
+@pytest.mark.parametrize('entry', ['canvas', 'validation'])
+def test_draft_replay_parses_the_base_once(tmp_path, monkeypatch, entry):
+    repo = Repository(tmp_path / 'single-parse')
+    service, project, _, draft = draft_fixture(repo)
+    original = RevisionGraph.parse
+    parsed = []
+
+    def parse(graph, *args, **kwargs):
+        parsed.append(kwargs.get('data'))
+        return original(graph, *args, **kwargs)
+
+    monkeypatch.setattr(RevisionGraph, 'parse', parse)
+    if entry == 'canvas':
+        preview = service.get(project, draft['id'], canvas=True)
+        assert preview['ontology']['classes'][0]['label'] == 'Thing'
+    else:
+        report, _, turtle = service._compute_validation(
+            project, draft, quality_engine=fixture_engine())
+        assert report['conforms']
+        assert '"Thing"@en' in turtle
+    assert parsed == [BASE]
+
+
+def test_app_preloads_quality_engine_without_blocking_health_or_reloading(
+        tmp_path, monkeypatch):
+    app = create_app(tmp_path / 'quality-startup', HashingEncoder())
+    entered = Event()
+    release = Event()
+    attempts = []
+    engine = fixture_engine()
+
+    def construct():
+        attempts.append(True)
+        entered.set()
+        assert release.wait(15)
+        return engine
+
+    monkeypatch.setattr(drafts_module, 'SemanticaOntologyQuality', construct)
+    try:
+        with TestClient(app) as client:
+            assert entered.wait(4), 'Lifespan did not start the quality engine preload'
+            assert client.get('/livez').status_code == 200
+            release.set()
+            service = app.state.ontology_drafts
+            assert service._prepare_quality_engine() is engine
+            with service.read_view() as reader:
+                assert reader._prepare_quality_engine() is engine
+    finally:
+        release.set()
+    assert attempts == [True]
+
+
 @pytest.mark.parametrize(('action', 'check_states'), [
     ('submit', [TransactionStatus.INTRANS]),
     ('validate', [TransactionStatus.INTRANS]),
-    ('decide', [TransactionStatus.IDLE, TransactionStatus.INTRANS]),
-    ('definition', [TransactionStatus.INTRANS] * 3),
+    ('decide', [TransactionStatus.INTRANS]),
+    ('definition', [TransactionStatus.INTRANS]),
 ])
 def test_engine_initializes_once_outside_and_checks_in_expected_transactions(
         tmp_path, monkeypatch, action, check_states):

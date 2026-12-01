@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from .audit_identity import audit_actor
 from ..services.source_documents import SourceDocumentService, SourceDocumentUnavailable, SourceOCRError
 from ..services.source_pdf_preview import PDFPreviewError, SourcePDFPreviewService
+from ..bootstrap import render_pdf_page
 from ..services.video_asr import ASRError
 
 
@@ -74,6 +75,32 @@ def install(app, service):
         result = sources.asset(project_id, version_id, asset_id)
         return Response(result['data'], media_type=result['mime_type'], headers={
             'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400'})
+
+    def read_attachments(project_id, version_id, attachment_id=None):
+        try:
+            return sources.pdf_attachments(project_id, version_id, attachment_id)
+        except SourceDocumentUnavailable as exc:
+            raise HTTPException(503, detail={'code': 'source_object_unavailable', 'message': str(exc)}) from exc
+
+    @router.get('/{version_id}/attachments')
+    def attachments(project_id: str, version_id: str):
+        return read_attachments(project_id, version_id)
+
+    @router.get('/{version_id}/attachments/{attachment_id}')
+    def attachment(project_id: str, version_id: str, attachment_id: int):
+        pdf = read_attachments(project_id, version_id, attachment_id)
+        return Response(pdf['data'], media_type='application/pdf', headers={
+            'Content-Disposition': "attachment; filename*=UTF-8''" + quote(pdf['name'], safe=''),
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+
+    @router.get('/{version_id}/attachments/{attachment_id}/pdf-preview')
+    def attachment_page(project_id: str, version_id: str, attachment_id: int,
+                        page: int = Query(default=1, ge=1, le=10_000)):
+        pdf = read_attachments(project_id, version_id, attachment_id)
+        try:
+            return render_pdf_page(pdf['data'], page)
+        except PDFPreviewError as exc:
+            raise HTTPException(exc.status_code, detail={'code': exc.code, 'message': str(exc)}) from exc
 
     @router.get('/{version_id}/assets/{asset_id}/ocr')
     def ocr(project_id: str, version_id: str, asset_id: str):

@@ -57,6 +57,19 @@ test('camera world and screen transformations roundtrip after zoom and pan',()=>
   assert.ok(Math.abs(world[0]-.25)<1e-6&&Math.abs(world[1]+.37)<1e-6);
 });
 
+test('local topology fits a chain along the available canvas instead of leaving long margins',()=>{
+  const {relationshipPositions,GraphDataset}=load(),data=new GraphDataset();
+  data.addNodes(Array.from({length:8},(_,i)=>({id:`node-${i}`})));
+  data.addEdges(data.records.slice(1).map((row,i)=>({id:`edge-${i}`,subject_id:data.records[i].id,object_id:row.id})));
+  function aspect(width,height){
+    const positions=Array.from(relationshipPositions(data,width,height));
+    const span=axis=>{const values=positions.filter((_,i)=>i%2===axis);return Math.max(...values)-Math.min(...values);};
+    return span(0)/span(1);
+  }
+  assert.ok(aspect(1200,460)>2,'a wide canvas should make room across its width');
+  assert.ok(aspect(460,1000)<.65,'a narrow canvas should make room along its height');
+});
+
 function labelScene(count){
   const {Renderer,GraphDataset,Camera}=load(),dataset=new GraphDataset(),drawn=[];
   const rows=Array.from({length:count},(_,i)=>({id:'n'+i,text:'Label '+i}));
@@ -285,6 +298,34 @@ test('manual node positions survive small layout and type changes but reset for 
   assert.ok(Math.abs(renderer.renderPositions[0]+.2)<1e-6);
 });
 
+test('knowledge refresh preserves the positions of surviving nodes across a merge',()=>{
+  const {renderer,GraphDataset}=bufferScene();
+  renderer.dataset.addNodes([{id:'keep'},{id:'drop'},{id:'neighbor'}]);
+  renderer.dataset.addEdges([{id:'link',subject_id:'drop',object_id:'neighbor'}]);
+  renderer.setSessionManifest({id:'before',entity_count:3,relation_count:1});renderer.sync();
+  renderer.moveNode(renderer.beginNodeDrag(0),.3,.4);
+  const before=Array.from(renderer.renderPositions);
+  const after=new GraphDataset();after.addNodes([{id:'neighbor'},{id:'keep'}]);
+  after.addEdges([{id:'link',subject_id:'keep',object_id:'neighbor'}]);
+  renderer.setDataset(after,{preserveView:true});
+  renderer.setSessionManifest({id:'after',entity_count:2,relation_count:1});renderer.sync();
+  assert.deepEqual(Array.from(renderer.renderPositions),[...before.slice(4,6),...before.slice(0,2)]);
+});
+
+test('overview arrowhead uses the relation color and ends beside the object with labels off',()=>{
+  const {renderer}=labelScene(2),points=[];
+  renderer.dataset.addEdges([{id:'back',subject_id:'n1',object_id:'n0'}]);
+  renderer.showLabels=false;renderer.showEdges=true;
+  Object.assign(renderer.labelContext,{beginPath(){},moveTo(x,y){points.push([x,y]);},lineTo(x,y){points.push([x,y]);},closePath(){},fill(){}});
+  renderer.drawLabels();
+  assert.equal(points.length,4);
+  assert.ok(points[0][0] < points[1][0] && points[0][0] < points[2][0]);
+  const [x,y]=renderer.camera.worldToScreen(...renderer.dataset.positions.slice(0,2),renderer.width,renderer.height);
+  const tipGap=Math.hypot(points[0][0]-x,points[0][1]-y)-renderer.nodeScreenSize(0)/2;
+  assert.ok(tipGap>=0&&tipGap<=3,`arrow tip gap: ${tipGap}`);
+  assert.equal(renderer.labelContext.fillStyle,'#819db4');
+});
+
 test('manual node drag keeps dense relation endpoints visible outside the fixed overview texture',()=>{
   const {renderer,draws,gl}=bufferScene();
   renderer.dataset.addNodes([{id:'a',type:'A'},{id:'b',type:'B'}],new Float32Array([0,0,.1,.1]));
@@ -399,9 +440,11 @@ function smallRelationshipScene(){
   renderer.setSessionManifest?.({id:'small-session',entity_count:73,relation_count:45});renderer.sync();return scene;
 }
 
+const canvasPath={beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){}};
+
 test('small full-graph names leave the underlying relationships visible',()=>{
   const {renderer}=smallRelationshipScene();let plates=0,names=0;
-  renderer.labelContext={setTransform(){},clearRect(){},measureText:text=>({width:text.length*6}),
+  renderer.labelContext={...canvasPath,setTransform(){},clearRect(){},measureText:text=>({width:text.length*6}),
     fillRect(){plates++;},fillText(){names++;}};
   load().Renderer.prototype.drawLabels.call(renderer);
   assert.ok(names>0);assert.equal(plates,0,'entity names must not erase relationship lines with opaque backplates');
@@ -488,7 +531,7 @@ test('small first pages of large or unknown sessions retain the original positio
 
 test('small overview labels use the relationship positions and keep useful names without collisions',()=>{
   const {renderer}=smallRelationshipScene(),drawn=[];
-  renderer.labelContext={setTransform(){},clearRect(){},measureText:text=>({width:text.length*6}),fillText(text,x,y){drawn.push({text,x,y,width:text.length*6});}};
+  renderer.labelContext={...canvasPath,setTransform(){},clearRect(){},measureText:text=>({width:text.length*6}),fillText(text,x,y){drawn.push({text,x,y,width:text.length*6});}};
   renderer.drawLabels=load().Renderer.prototype.drawLabels;renderer.selected=72;renderer.drawLabels();
   assert.equal(drawn[0].text,'Entity 72');assert.ok(drawn.length>=8&&drawn.length<=20,'a constellation overview keeps a limited set of readable names: '+drawn.length);
   assertSeparatedLabels(drawn,renderer.width,renderer.height);
@@ -498,7 +541,7 @@ test('small overview labels use the relationship positions and keep useful names
 test('selected small-graph entity keeps its full law name at overview scale',()=>{
   const {renderer}=smallRelationshipScene(),drawn=[],name='《中华人民共和国电子商务法》';
   renderer.dataset.records[72].text=name;renderer.selected=72;
-  renderer.labelContext={setTransform(){},clearRect(){},measureText:text=>({width:text.length*12}),fillText(text){drawn.push(text);}};
+  renderer.labelContext={...canvasPath,setTransform(){},clearRect(){},measureText:text=>({width:text.length*12}),fillText(text){drawn.push(text);}};
   renderer.drawLabels=load().Renderer.prototype.drawLabels;renderer.drawLabels();
   assert.equal(drawn[0],name,'the selected law must remain readable instead of being shortened like nearby labels');
 });
@@ -804,11 +847,11 @@ test('destroy releases the bounded overview texture',()=>{
 test('bounded exploration overlay preserves the real complete-view cache and clearing restores its canvas',()=>{
   const scene=overviewScene(),{renderer,draws,copies}=scene;renderer.selected=0;warmOverview(scene);
   assert.ok(renderer.viewSnapshot);renderer.canvas.style={opacity:''};const geometry=[];
-  renderer.labelContext={setTransform(){},clearRect(){},save(){},restore(){},beginPath(){},moveTo(){},quadraticCurveTo(){geometry.push('edge');},arc(){},stroke(){},fill(){geometry.push('node');}};
+  renderer.labelContext={setTransform(){},clearRect(){},save(){},restore(){},beginPath(){},moveTo(){},lineTo(){},closePath(){this.path='arrow';},quadraticCurveTo(){geometry.push('edge');},arc(){this.path='node';},stroke(){},fill(){geometry.push(this.path);}};
   renderer.drawLabels=load().Renderer.prototype.drawLabels;renderer.showLabels=false;
   const nodes=['overview0','overview4999'],edge=renderer.dataset.edges[0];
   renderer.setExplorationFocus({nodeIds:new Set(nodes),edgeIds:new Set([edge.id]),edgeRecords:[edge]});renderer.draw();
-  assert.deepEqual(geometry,['edge','node','node']);assert.equal(draws.length,1);assert.equal(draws[0].program,renderer.viewProgram);
+  assert.deepEqual(geometry,['edge','arrow','node','node']);assert.equal(draws.length,1);assert.equal(draws[0].program,renderer.viewProgram);
   assert.equal(renderer.stats().node_layer,'complete-view-cache');assert.equal(renderer.stats().drawn_entities,5000);assert.equal(renderer.stats().drawn_relations,1);assert.equal(copies.length,1);
   assert.equal(renderer.canvas.style.opacity,'0.18');renderer.setExplorationFocus(null);assert.equal(renderer.canvas.style.opacity,'');
 });

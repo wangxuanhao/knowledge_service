@@ -19,7 +19,10 @@ from knowledge_service.repository.projection_store import ProjectionRebuildRequi
 from knowledge_service.integrations.milvus_store import COLLECTION, MilvusSchemaMismatch, MilvusStore
 from knowledge_service.services.projection_runtime import MilvusProjectionAdapter
 from knowledge_service.domain.search_filter_catalog import default_catalog
-from knowledge_service.domain.search_projection import ProjectionInput, build_projection
+from knowledge_service.domain.search_projection import PROJECTION_SCHEMA_VERSIONS, ProjectionInput, build_projection
+
+
+MILVUS_SCHEMA = PROJECTION_SCHEMA_VERSIONS['milvus']
 
 
 def instant(seconds):
@@ -27,12 +30,12 @@ def instant(seconds):
 
 
 def active_cursor(**changes):
-    cursor = dict(schema_version=3, applied_seq=0, status='ready',
+    cursor = dict(schema_version=MILVUS_SCHEMA, applied_seq=0, status='ready',
                 active_destination=COLLECTION,
                 previous_destination=None, rollback_until=None,
                 claim_owner=None, claim_token=None, claim_until=None,
                 claimed_from_seq=None, claimed_to_seq=None,
-                rebuild_state={'index_version': 1, 'catalog': default_catalog().to_dict(),
+                rebuild_state={'phase': 'ready', 'index_version': 1, 'catalog': default_catalog().to_dict(),
                                'embedding_model': 'test', 'dim': 1})
     return {**cursor, **changes}
 
@@ -62,6 +65,11 @@ class Database:
         return self.repository.transaction_depth > 0
 
     def executemany(self, statement, values):
+        if 'INSERT INTO milvus_vector_receipts' in statement:
+            for project, generation, vector, record, version, fingerprint in values:
+                self.repository.vector_receipts[(project, generation, vector)] = {
+                    'record_id': record, 'version_id': version, 'fingerprint': fingerprint}
+            return Rows()
         assert 'INSERT INTO milvus_projection_receipts' in statement
         for project, generation, record, version, fingerprint in values:
             self.repository.receipt_rows[(project, generation, record)] = {
@@ -72,6 +80,12 @@ class Database:
         sql = ' '.join(statement.split())
         self.statements.append(sql)
         repo = self.repository
+        if sql.startswith('SELECT r.*, (o.id IS NOT NULL) AS ontology_known'):
+            return Rows(rows=[])
+        if sql.startswith('SELECT count(*) FROM milvus_vector_receipts'):
+            return Rows({0: sum(key[:2] == tuple(params) for key in repo.vector_receipts)})
+        if sql.startswith('SELECT count(*) AS receipt_count FROM milvus_projection_receipts'):
+            return Rows({'receipt_count': sum(key[:2] == tuple(params) for key in repo.receipt_rows)})
         if sql.startswith('SELECT * FROM milvus_generation_cleanup_outbox'):
             return Rows(rows=[])
         if sql.startswith('INSERT INTO projection_cursors'):
@@ -118,7 +132,14 @@ class Database:
             repo.cursors[(project, target)]['rebuild_state'] = json.loads(value)
             return Rows()
         if sql.startswith('UPDATE projection_cursors SET status='):
-            if "status='requires_rebuild'" in sql:
+            if "target='milvus' AND schema_version=? AND applied_seq=?" in sql:
+                error, _, project, schema, applied_seq, generation, _, watermark = params
+                target, status = 'milvus', 'requires_rebuild'
+                cursor = repo.cursors[(project, target)]
+                assert cursor['schema_version'] == schema and cursor['applied_seq'] == applied_seq
+                assert str(cursor['rebuild_state']['index_version']) == generation
+                assert len(repo.events.get(project, ())) == watermark
+            elif "status='requires_rebuild'" in sql:
                 error, _, project, target, *_ = params
                 status = 'requires_rebuild'
             elif "status='failed'" in sql:
@@ -153,6 +174,7 @@ class Repository:
         self._lock = threading.RLock()
         self.transaction_depth = 0
         self.receipt_rows = {}
+        self.vector_receipts = {}
         self._db = Database(self)
         self.projections = ProjectionStore(self)
 
@@ -169,6 +191,10 @@ class Repository:
         return [{'id': project} for project in self.events]
 
     read_snapshot = _transaction
+
+    @contextmanager
+    def independent_read_view(self):
+        yield self
 
     def current_records(self, project):
         return []
@@ -189,7 +215,6 @@ class Adapter:
             assert lease_is_current is not None and lease_is_current()
             assert index_version == 1
             assert catalog.to_dict() == default_catalog().to_dict()
-            assert len(catalog.column_defs()) == 21
             envelope = event['payload']['_milvus_projection']
             assert envelope['index_version'] == index_version
             assert envelope['catalog_fingerprint'] == catalog.fingerprint
@@ -207,13 +232,14 @@ class Adapter:
     def retire_versions(self, project, versions):
         raise AssertionError('fixture has no retired-generation cleanup jobs')
 
-    def audit_authority(self, *args):
-        self.audited.append(args)
+    def validate_count(self, project, state, catalog, *, expected_count):
+        self.audited.append((project, state['index_version'], expected_count))
+        return {'ok': True}
 
 
 def sync_for(repository, adapter=None):
     return ProjectionSync(repository.projections, {'milvus': adapter or Adapter()},
-                          schema_version=3)
+                          schema_version=MILVUS_SCHEMA)
 
 
 def events(count, project='p'):
@@ -282,10 +308,10 @@ class ExplicitBuildTests(unittest.TestCase):
 
     def test_ready_label_without_active_generation_cannot_be_search_ready(self):
         repo = Repository({('p', 'milvus'): active_cursor(active_destination=None)})
-        self.assertFalse(repo.projections.projection_ready('p', 'milvus', 3))
+        self.assertFalse(repo.projections.projection_ready('p', 'milvus', MILVUS_SCHEMA))
 
     def test_schema_change_marks_existing_generation_requires_rebuild(self):
-        repo = Repository({('p', 'milvus'): active_cursor(schema_version=2)}, {'p': events(1)})
+        repo = Repository({('p', 'milvus'): active_cursor(schema_version=MILVUS_SCHEMA - 1)}, {'p': events(1)})
         adapter = Adapter()
         try:
             result = sync_for(repo, adapter).drain_once('p', 'milvus')
@@ -309,7 +335,7 @@ class ExplicitBuildTests(unittest.TestCase):
         adapter = Adapter()
         self.assertEqual(sync_for(repo, adapter).drain_once('p', 'milvus').status, 'requires_rebuild')
         self.assertEqual(cursor['status'], 'requires_rebuild')
-        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', 3, 'audit'))
+        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', MILVUS_SCHEMA, 'audit'))
         self.assertEqual(adapter.applied, [])
 
     def test_normal_batches_and_clean_restart_keep_current_generation(self):
@@ -338,7 +364,7 @@ class ExplicitBuildTests(unittest.TestCase):
         repo = Repository({('p', 'milvus'): cursor}, {'p': events(1)})
         adapter = Adapter()
         self.assertEqual(sync_for(repo, adapter).drain_once('p', 'milvus').status, 'building')
-        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', 3, 'audit'))
+        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', MILVUS_SCHEMA, 'audit'))
         self.assertEqual(cursor['claim_token'], 'build')
         self.assertEqual(adapter.applied, [])
 
@@ -372,7 +398,7 @@ class ExplicitBuildTests(unittest.TestCase):
 
     def test_audit_does_not_repair_before_incremental_watermark_is_caught_up(self):
         repo = Repository({('p', 'milvus'): active_cursor()}, {'p': events(1)})
-        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', 3, 'audit'))
+        self.assertIsNone(repo.projections.claim_maintenance('p', 'milvus', MILVUS_SCHEMA, 'audit'))
 
     def test_healthy_active_generation_still_allows_audit(self):
         repo = Repository({('p', 'milvus'): active_cursor()})
@@ -384,7 +410,7 @@ class ExplicitBuildTests(unittest.TestCase):
         cursor = active_cursor()
         repo = Repository({('p', 'milvus'): cursor, ('other', 'milvus'): active_cursor()})
         class UnhealthyAudit(Adapter):
-            def audit_authority(self, *args):
+            def validate_count(self, project, state, catalog, *, expected_count):
                 raise MilvusSchemaMismatch('generation disappeared')
         worker = ProjectionWorker(repo, sync_for(repo, UnhealthyAudit()), cleanup_handlers={})
         with self.assertRaises(MilvusSchemaMismatch):
@@ -395,7 +421,8 @@ class ExplicitBuildTests(unittest.TestCase):
     def test_neo4j_initial_delivery_keeps_its_independent_lifecycle(self):
         repo = Repository(events={'p': events(1)})
         adapter = Adapter()
-        sync = ProjectionSync(repo.projections, {'neo4j': adapter}, schema_version=3)
+        sync = ProjectionSync(repo.projections, {'neo4j': adapter},
+                              schema_version=PROJECTION_SCHEMA_VERSIONS['neo4j'])
         self.assertEqual(int(sync.drain_once('p', 'neo4j')), 1)
         self.assertEqual(adapter.applied, [('p', 1, None)])
 
@@ -421,7 +448,7 @@ class ExplicitBuildTests(unittest.TestCase):
         class MissingDestination:
             collection_name = COLLECTION
             def check_collection(self, *, catalog):
-                assert len(catalog.column_defs()) == 21
+                assert catalog.to_dict() == default_catalog().to_dict()
                 raise MilvusSchemaMismatch('shared collection is missing')
             def ensure_collection(self, **kwargs):
                 created.append(kwargs)
@@ -472,7 +499,7 @@ class ExplicitBuildTests(unittest.TestCase):
         rebuilt = []
         service = SimpleNamespace(
             reconnect_vector_store=lambda: SimpleNamespace(dim=4),
-            projection_sync=SimpleNamespace(rebuild=lambda *args: (
+            projection_sync=SimpleNamespace(rebuild=lambda *args, progress: (
                 rebuilt.append(args) or {'destination': COLLECTION, 'indexed': 0, 'index_version': 1})),
             data=SimpleNamespace(current_records=lambda project: []),
             encoder=SimpleNamespace(identity='test'))

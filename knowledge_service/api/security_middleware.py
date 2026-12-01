@@ -107,6 +107,7 @@ _PRIVATE_DUPLICATE_DEFERRAL = re.compile(r'^/api/projects/[^/]+/duplicates/defer
 _MANAGER_ONLY_PATTERNS = (
     r'^/api/users$',
     r'^/api/users/[^/]+$',
+    r'^/api/projects/[^/]+/regulatory-comparison/reviews$',
 )
 _MANAGER_ONLY = tuple(re.compile(p) for p in _MANAGER_ONLY_PATTERNS)
 

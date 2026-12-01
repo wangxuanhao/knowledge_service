@@ -87,6 +87,7 @@
   const el=(tag,cls,text)=>{const node=document.createElement(tag);if(cls)node.className=cls;if(text!==undefined)node.textContent=text;return node;};
   let side=null,cards=null,ctx=null,list=null,search=null,kind=null,active=null,summaryLine=null,drafts=null,work=null,changes=null,draftError=null,importButton=null;
   let projectKey='';
+  let changesSnapshot=null;
   const project=()=>typeof current==='undefined'?'':current;
   const canEditSource=()=>!!window.Auth?.isAdmin?.();
   const button=(text,action,cls='om-btn ghost')=>{const node=el('button',cls,text);node.type='button';node.addEventListener('click',action);return node;};
@@ -109,6 +110,9 @@
       const model=typeCard(entry,state.summary),card=el('article','om-type-card om-type-'+entry.kind+(state.selected===entry.id?' is-selected':''));
       const title=button(label(entry),()=>ctx.select(entry.id),'om-type-card-title');
       title.setAttribute('aria-pressed',String(state.selected===entry.id));
+      card.addEventListener('click',event=>{
+        if(!event.target.closest('button')&&!window.getSelection?.()?.toString())ctx.select(entry.id);
+      });
       const heading=el('h3','om-type-heading');heading.append(title);
       const meta=el('div','om-type-card-meta'),change=changes.get(entry.id);
       meta.append(el('small','om-type-kind',`${{class:'实体类型',relation:'关系类型',attribute:'属性'}[entry.kind]}${entry.active===false?' · 已停用':''}`));
@@ -141,6 +145,43 @@
     drafts.value=state.draft?.id||'';
     drafts.title=state.draftLoadError||'';
     if(draftError)draftError.textContent=state.draftLoadError||'';
+  }
+  function renderDefinitionRows(scroll,draftId,groups) {
+    for(const group of groups){
+      const row=el('details','om-work-definition');
+      row.append(el('summary',null,`${group.created?'新增':'调整'}${{class:'实体类型',relation:'关系类型',attribute:'属性'}[group.kind]||'定义'} · ${group.label}`),
+        el('p','om-work-operation-note',`包含 ${group.operations.length} 项底层操作；一个定义可包含创建、名称说明和继承等多项操作。`));
+      const technical=el('details','om-work-operation');
+      technical.append(el('summary',null,'技术信息与原始操作'));
+      let rendered=false;
+      technical.addEventListener('toggle',()=>{
+        if(!technical.open||rendered)return;
+        technical.append(el('pre',null,JSON.stringify({draft_id:draftId,target_iri:group.target,operations:group.operations},null,2)));
+        rendered=true;
+      });
+      row.append(technical);scroll.append(row);
+    }
+  }
+  function renderDraftChanges(state) {
+    if(!changes)return;
+    const draft=state.draft?.status==='pending'?state.draft:null;
+    const ontology=draft?.ontology?.summary||draft?.ontology||(draft&&!state.preview?state.summary:null);
+    const id=draft?.id,revision=draft?.revision,title=draft?.title,operations=draft?.operations;
+    if(changesSnapshot&&changesSnapshot.id===id&&changesSnapshot.revision===revision&&
+      changesSnapshot.title===title&&changesSnapshot.operations===operations&&changesSnapshot.ontology===ontology)return;
+    changesSnapshot={id,revision,title,operations,ontology};
+    const groups=draftDefinitionGroups(draft,ontology);
+    changes.replaceChildren(el('p','om-work-summary',draft?`${title||'本轮草案'} · 修订 ${revision??'?'} · 涉及 ${groups.length} 个定义 · 未发布`:'尚未明确选择工作草案。'));
+    if(!draft)return;
+    const details=el('details','om-work-definition-list'),scroll=el('div','om-work-definition-scroll');
+    details.append(el('summary',null,`查看定义变更（${groups.length} 个）`),scroll);
+    let rendered=false;
+    details.addEventListener('toggle',()=>{
+      if(!details.open||rendered)return;
+      renderDefinitionRows(scroll,id,groups);
+      rendered=true;
+    });
+    changes.append(details);
   }
   const sourceSnapshot=()=>({project:project(),draftId:ctx.S.showingDraft?ctx.S.draft?.id:null,
     revision:ctx.S.showingDraft?ctx.S.draft?.revision:null,ontologyId:ctx.S.ontologyId,preview:!!ctx.S.preview});
@@ -269,6 +310,7 @@
     advanced.append(el('summary',null,'高级'),button('RDF 源码 / 导出',()=>void showSource()));
     side.append(search,kind,activeLabel,importButton,summaryLine,list,advanced);
     work=document.getElementById?.('om-work-changes-host');
+    changes=null;draftError=null;changesSnapshot=null;
     if(work){
       work.replaceChildren();const management=el('details','om-draft-management');management.append(el('summary',null,'草案管理'));
       draftError=el('p','om-draft-error');draftError.setAttribute('role','status');
@@ -283,27 +325,11 @@
   }
   function render(state) {
     if(!side||!ctx)return;
-    if(projectKey!==project()){projectKey=project();search.value='';kind.value='';active.checked=false;}
+    if(projectKey!==project()){projectKey=project();search.value='';kind.value='';active.checked=false;changesSnapshot=null;}
     importButton.hidden=!canEditSource()||!project()||state.loading||!!state.preview;
     side.querySelectorAll('[data-ontology-write]').forEach(node=>node.disabled=!!state.preview);
     work?.querySelectorAll('[data-ontology-write]').forEach(node=>node.disabled=!!state.preview);
-    if(changes){changes.replaceChildren();const draft=state.draft?.status==='pending'?state.draft:null;
-      const groups=draftDefinitionGroups(draft,state.preview?null:state.summary);
-      changes.append(el('p','om-work-summary',draft?`${draft.title||'本轮草案'} · 修订 ${draft.revision??'?'} · 涉及 ${groups.length} 个定义 · 未发布`:'尚未明确选择工作草案。'));
-      if(draft){
-        const details=el('details','om-work-definition-list');details.open=false;
-        details.append(el('summary',null,`查看定义变更（${groups.length} 个）`));
-        const scroll=el('div','om-work-definition-scroll');
-        for(const group of groups){const row=el('details','om-work-definition');row.open=false;
-          row.append(el('summary',null,`${group.created?'新增':'调整'}${{class:'实体类型',relation:'关系类型',attribute:'属性'}[group.kind]||'定义'} · ${group.label}`),
-            el('p','om-work-operation-note',`包含 ${group.operations.length} 项底层操作；一个定义可包含创建、名称说明和继承等多项操作。`));
-          const technical=el('details','om-work-operation');technical.open=false;
-          technical.append(el('summary',null,'技术信息与原始操作'),el('pre',null,JSON.stringify({draft_id:draft.id,target_iri:group.target,operations:group.operations},null,2)));
-          row.append(technical);scroll.append(row);
-        }
-        details.append(scroll);changes.append(details);
-      }
-    }
+    renderDraftChanges(state);
     drafts.disabled=!!state.preview;renderEntries(state);renderDrafts(state);
   }
   const apiObject={catalogEntries,typeCard,hierarchyRows,sourceWriteAllowed,sparqlRequest,draftDefinitionGroups,mount,render};

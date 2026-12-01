@@ -11,13 +11,18 @@ from datetime import datetime, timezone
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
+from time import perf_counter
 from uuid import uuid4
 
+from ..core.logging import failure_location, log_context, project_operation
 from ..core.time import normalize_time
 from ..domain.applicability import normalize_applicability, scope_identity
 from ..repository.projection_store import (
     ProjectionLeaseLost, ProjectionRebuildRequired,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 def _validation_ok(result):
@@ -179,11 +184,21 @@ class ProjectionSync:
             state = (self.store.delivery_state(project_id, target, schema_version)
                      if hasattr(self.store, 'delivery_state') else 'empty')
             return DrainResult(state, 0, state == 'leased')
+        with log_context(project_id=project_id):
+            return self._deliver_claimed(project_id, target, adapter, claimed, schema_version, destination)
+
+    def _deliver_claimed(self, project_id, target, adapter, claimed, schema_version, destination):
+        started = perf_counter()
+        LOG.debug('开始投递外部投影 · 目标=%s 事件数=%d', target, len(claimed.events))
         try:
             self._apply_claimed(adapter, project_id, claimed, destination)
             self.store.ack_contiguous(claimed, schema_version)
+            LOG.debug('外部投影投递完成 · 目标=%s 事件数=%d 耗时=%.1f ms',
+                      target, len(claimed.events), (perf_counter()-started)*1000)
             return DrainResult('applied', len(claimed.events), False)
         except Exception as exc:
+            LOG.warning('外部投影投递失败 · 目标=%s 耗时=%.1f ms · %s',
+                        target, (perf_counter()-started)*1000, failure_location(exc))
             try:
                 self.store.mark_failed(claimed, exc, schema_version)
             except ProjectionLeaseLost:
@@ -225,6 +240,7 @@ class ProjectionSync:
                 kwargs['lease_is_current'] = current
             return operation(*args, **kwargs)
 
+    @project_operation(LOG, '重建外部投影')
     def rebuild(self, project_id, target, *, progress=None):
         if target == 'milvus':
             return self._rebuild_milvus(project_id, progress=progress)

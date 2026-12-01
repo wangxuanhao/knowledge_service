@@ -1,7 +1,7 @@
 /* Full entity graph: compact buffers, bounded labels and shared record details. */
 (function(root){
   'use strict';
-  const tokens=root.GraphAppearance?.tokens||{background:'#ffffff',edge:'#819db4',text:'#4e646c',outline:'#ffffff',selected:'#1689e9',nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.35,edgeWidth:1,edgeCurveness:.1,selectedEdgeWidth:2};
+  const tokens=root.GraphAppearance?.tokens||{background:'#ffffff',edge:'#819db4',text:'#4e646c',outline:'#ffffff',selected:'#1689e9',nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.55,edgeWidth:1.2,edgeCurveness:.1,edgeArrowSize:[5,8],selectedEdgeWidth:2};
   const rgb=hex=>new Uint8Array([1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)));
   const fallbackColors=new Map();
   // CSS pixels, independent of backing-store resolution and camera zoom.
@@ -23,6 +23,25 @@
   function curveControlPoint(ax,ay,bx,by){
     const dx=bx-ax,dy=by-ay,bend=Math.min(tokens.edgeCurveness,maxCurveControlOffset/Math.hypot(dx,dy));
     return [(ax+bx)/2+dy*bend,(ay+by)/2-dx*bend];
+  }
+  function traceArrow(ctx,ax,ay,bx,by,cx,cy,objectRadius,width,height){
+    const [breadth,depth]=tokens.edgeArrowSize||[5,8],gap=objectRadius+1.5;
+    if(bx<-gap||bx>width+gap||by<-gap||by>height+gap||Math.hypot(bx-ax,by-ay)<gap+depth+5)return false;
+    const point=t=>{const s=1-t;return [s*s*ax+2*s*t*cx+t*t*bx,s*s*ay+2*s*t*cy+t*t*by];};
+    let outside=0,inside=1;
+    for(let i=0;i<10;i++){
+      const t=(outside+inside)/2,[x,y]=point(t);
+      if((x-bx)**2+(y-by)**2>gap*gap)outside=t;else inside=t;
+    }
+    const t=outside,s=1-t,[x,y]=point(t);
+    if(x<0||x>width||y<0||y>height)return false;
+    const tx=s*(cx-ax)+t*(bx-cx),ty=s*(cy-ay)+t*(by-cy),length=Math.hypot(tx,ty);
+    const dx=tx/length,dy=ty/length,wing=breadth*2/3;
+    ctx.moveTo(x,y);
+    ctx.lineTo(x-depth*dx-wing*dy,y-depth*dy+wing*dx);
+    ctx.lineTo(x-depth*.75*dx,y-depth*.75*dy);
+    ctx.lineTo(x-depth*dx+wing*dy,y-depth*dy-wing*dx);
+    ctx.closePath();return true;
   }
   function curveFitsAxis(start,control,end,limit){
     const t=(start-control)/(start-2*control+end);
@@ -63,6 +82,24 @@
     const radius=.95*Math.sqrt(hashFraction(key+'@radius'));
     return [Math.cos(angle)*radius,Math.sin(angle)*radius];
   }
+  function orientToViewport(indices,x,y,width,height){
+    let bestScale=0,bestCos=1,bestSin=0;
+    // Test orientations before fitting so a long chain uses the canvas's long side.
+    for(let step=0;step<12;step++){
+      const angle=step*Math.PI/12,cos=Math.cos(angle),sin=Math.sin(angle);
+      let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+      for(const i of indices){
+        const px=x[i]*cos-y[i]*sin,py=x[i]*sin+y[i]*cos;
+        left=Math.min(left,px);right=Math.max(right,px);top=Math.min(top,py);bottom=Math.max(bottom,py);
+      }
+      const scale=Math.min(width/Math.max(1,right-left),height/Math.max(1,bottom-top));
+      if(scale>bestScale*1.01){bestScale=scale;bestCos=cos;bestSin=sin;}
+    }
+    for(const i of indices){
+      const px=x[i]*bestCos-y[i]*bestSin;
+      y[i]=x[i]*bestSin+y[i]*bestCos;x[i]=px;
+    }
+  }
   // A bounded display layout is only used after the manifest certifies a small
   // session. Canonical/worker positions remain untouched for paging and export.
   function relationshipPositions(dataset,width,height,circular=false){
@@ -91,6 +128,7 @@
       for(const i of connected){dx[i]-=x[i]*.05;dy[i]-=y[i]*.05;const distance=Math.max(1,Math.hypot(dx[i],dy[i])),move=Math.min(distance,temperature);x[i]+=dx[i]/distance*move;y[i]+=dy[i]/distance*move;}
     }
     if(connected.length){
+      if(!circular&&connected.length>1)orientToViewport(connected,x,y,graphWidth,graphHeight);
       let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;for(const i of connected){minX=Math.min(minX,x[i]);maxX=Math.max(maxX,x[i]);minY=Math.min(minY,y[i]);maxY=Math.max(maxY,y[i]);}
       const scale=Math.min(graphWidth/Math.max(1,maxX-minX),graphHeight/Math.max(1,maxY-minY));
       for(const i of connected){x[i]=50+graphWidth/2+(x[i]-(minX+maxX)/2)*scale;y[i]=36+graphHeight/2+(y[i]-(minY+maxY)/2)*scale;}
@@ -362,8 +400,15 @@
       }
       this.selected=-1;this.selectedEdge=-1;this.layoutKey=null;this.sync();
     }
-    setDataset(dataset){
-      this.cancelPointerDrag?.();this.pendingNodeMove=null;this.manualPositions=new Map();this.clearHover();this.setExplorationFocus(null);
+    setDataset(dataset,{preserveView=false}={}){
+      this.cancelPointerDrag?.();this.pendingNodeMove=null;
+      this.retainedPositions=null;
+      if(preserveView&&this.smallSession&&this.renderPositions){
+        const positions=this.renderPositions;
+        this.retainedPositions=new Map(this.displayDataset.records.map((row,i)=>[row.id,positions.slice(i*2,i*2+2)]));
+      }
+      if(!preserveView)this.manualPositions=new Map();
+      this.clearHover();this.setExplorationFocus(null);
       for(const old of this.denseGeometries?.keys()||[])this.dropDenseGeometry(old);
       this.recentProjections?.clear();this.syncedDataset=null;
       this.dataset=dataset;this.typeFilter=null;this.predicateFilter=null;this.typeProjection=null;
@@ -432,9 +477,12 @@
       const positionsChanged=this.positionSource!==d.positions;
       if(!key&&(layoutChanged||positionsChanged||!this.renderPositions))this.renderPositions=d.positions;
       this.positionSource=d.positions;this.layoutKey=key;
-      if((layoutChanged||positionsChanged)&&this.manualPositions?.size){
+      if((layoutChanged||positionsChanged)&&(this.retainedPositions?.size||this.manualPositions?.size)){
         if(this.renderPositions===d.positions)this.renderPositions=d.positions.slice();
-        for(const [id,point] of this.manualPositions){const index=d.nodeIndex.get(id);if(index!==undefined)this.renderPositions.set(point,index*2);}
+        for(const points of [this.retainedPositions,this.manualPositions]){
+          if(!points)continue;
+          for(const [id,point] of points){const index=d.nodeIndex.get(id);if(index!==undefined)this.renderPositions.set(point,index*2);}
+        }
       }
       const positions=this.renderPositions;
       const nodesChanged=replace||layoutChanged||this.syncedNodes!==d.nodeCount,edgesChanged=replace||layoutChanged||this.syncedEdges!==d.edgeCount;
@@ -720,9 +768,34 @@
       if(this.viewStableFrames++>0)this.captureView();this.finishFrame(started);
     }
     finishFrame(started){this.drawLabels();this.drawnNodes=this.displayDataset.nodeCount;this.drawnEdges=this.showEdges?this.displayDataset.edgeCount:0;this.durations.push(performance.now()-started);if(this.durations.length>600)this.durations.shift();}
+    drawRelationDirections(ctx,d,positions){
+      const project=index=>this.camera.worldToScreen(positions[index*2],positions[index*2+1],this.width,this.height);
+      const curved=d.edgeCount<=curveEdgeLimit;
+      const arrow=edge=>{
+        const target=d.nodeIndex.get(edge.object_id);
+        const [ax,ay]=project(d.nodeIndex.get(edge.subject_id)),[bx,by]=project(target);
+        const [cx,cy]=curved?curveControlPoint(ax,ay,bx,by):[(ax+bx)/2,(ay+by)/2];
+        return traceArrow(ctx,ax,ay,bx,by,cx,cy,this.nodeScreenSize(target)/2,this.width,this.height);
+      };
+      const selected=d.edges[this.selectedEdge];
+      const focusId=this.focusNodes?d.records[this.focusIndex]?.id:null;
+      const highlighted=selected?[selected]:[];
+      if(curved){
+        ctx.beginPath();let drawn=0;
+        for(const edge of d.edges){
+          if(edge===selected)continue;
+          if(focusId&&(edge.subject_id===focusId||edge.object_id===focusId))highlighted.push(edge);
+          else if(arrow(edge)&&++drawn===400)break;
+        }
+        ctx.fillStyle=tokens.edge;ctx.globalAlpha=focusId?.1:tokens.edgeOpacity;ctx.fill();
+        ctx.globalAlpha=1;
+      }
+      if(highlighted.length){ctx.beginPath();highlighted.forEach(arrow);ctx.fillStyle=tokens.selected;ctx.fill();}
+    }
     drawLabels(){
       const ctx=this.labelContext,d=this.displayDataset,positions=this.renderPositions||d.positions;ctx.setTransform(this.dpr,0,0,this.dpr,0,0);ctx.clearRect(0,0,this.width,this.height);
       if(this.explorationFocus){this.drawExplorationFocus(ctx,positions);return;}
+      if(this.showEdges&&d.edgeCount&&(d.edgeCount<=curveEdgeLimit||this.selectedEdge>=0))this.drawRelationDirections(ctx,d,positions);
       if(this.showLabels===false||this.width<16||this.height<24)return;
       ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=tokens.text;
       if(this.smallSession){this.drawSmallLabels(ctx,positions);return;}
@@ -751,9 +824,16 @@
         for(const [id,[a,b]] of focus.edgeEndpoints){
           const [ax,ay]=project(a),[bx,by]=project(b),[cx,cy]=curveControlPoint(ax,ay,bx,by);
           ctx.beginPath();ctx.moveTo(ax,ay);ctx.quadraticCurveTo(cx,cy,bx,by);
-          ctx.strokeStyle=id===selected?tokens.selected:tokens.edge;ctx.lineWidth=id===selected?tokens.selectedEdgeWidth:1.5;ctx.stroke();
+          const active=id===selected;
+          ctx.strokeStyle=active?tokens.selected:tokens.edge;ctx.lineWidth=active?tokens.selectedEdgeWidth:tokens.edgeWidth;
+          ctx.globalAlpha=active?1:tokens.edgeOpacity;ctx.stroke();
+          ctx.beginPath();
+          if(traceArrow(ctx,ax,ay,bx,by,cx,cy,radius(b),this.width,this.height)){
+            ctx.fillStyle=ctx.strokeStyle;ctx.fill();
+          }
         }
       }
+      ctx.globalAlpha=1;
       for(const index of focus.nodeIndices){const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,radius(index),0,Math.PI*2);ctx.fillStyle='rgb('+Array.from(nodeRGB(d.records[index])).join(',')+')';ctx.fill();ctx.strokeStyle=tokens.outline;ctx.lineWidth=tokens.nodeOutlineWidth;ctx.stroke();}
       if(focus.nodeIndices.includes(this.selected)){const [x,y]=project(this.selected);ctx.beginPath();ctx.arc(x,y,radius(this.selected)+4,0,Math.PI*2);ctx.strokeStyle=tokens.selected;ctx.lineWidth=2;ctx.stroke();}
       if(this.showLabels!==false&&this.width>=16&&this.height>=24){
@@ -956,7 +1036,7 @@
       const id=this.layoutSequence=(this.layoutSequence||0)+1;
       return new Promise((resolve,reject)=>{
         let worker;
-        try{if(!this.worker)this.worker=new Worker('/assets/full-graph-worker.js?v=workspace-layout-20261124-3');worker=this.worker;}catch(error){reject(error);return;}
+        try{if(!this.worker)this.worker=new Worker('/assets/full-graph-worker.js?v=clear-graph-layout-20261126-1');worker=this.worker;}catch(error){reject(error);return;}
         const cleanup=()=>{signal.removeEventListener('abort',abort);for(const [type,listener] of [['message',receive],['error',failure],['messageerror',failure]])worker.removeEventListener(type,listener);};
         const fail=error=>{cleanup();worker.terminate();if(this.worker===worker)this.worker=null;reject(error);};
         const abort=()=>fail(new DOMException('加载已取消','AbortError'));

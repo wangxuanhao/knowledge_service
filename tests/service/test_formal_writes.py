@@ -29,6 +29,38 @@ def _system(tmp_path):
     return repo, service, project_id
 
 
+def test_formal_write_enqueues_each_new_version_once_after_support_is_attached(tmp_path):
+    repo, service, project_id = _system(tmp_path)
+    rows = service.write(project_id, [
+        {'id': 'z-source', 'kind': 'entity', 'type': 'Person', 'text': 'Source'},
+        {'id': 'z-target', 'kind': 'entity', 'type': 'Person', 'text': 'Target'},
+        {'id': 'a-edge', 'kind': 'relation', 'type': 'knows', 'text': 'Knows',
+         'subject_id': 'z-source', 'object_id': 'z-target'},
+    ])
+    versions = {row['id']: row['version_id'] for row in rows}
+    events = repo._db.execute('''SELECT operation,version_id FROM projection_outbox
+        WHERE project_id=? AND version_id=ANY(?::text[]) ORDER BY seq''',
+        (project_id, list(versions.values()))).fetchall()
+
+    assert [(row['operation'], row['version_id']) for row in events] == [
+        ('upsert', versions[record_id]) for record_id in ('z-source', 'z-target', 'a-edge')]
+    assert repo.current_source_contexts(project_id, ['a-edge'])['a-edge']
+
+
+def test_formal_revision_tombstones_prior_version_and_enqueues_new_version_once(tmp_path):
+    repo, service, project_id = _system(tmp_path)
+    entry = {'id': 'person', 'kind': 'entity', 'type': 'Person', 'text': 'Original'}
+    old, = service.write(project_id, [entry])
+    before = repo.projections.project_watermark(project_id)
+    new, = service.write(project_id, [{**entry, 'text': 'Revised'}],
+                         revision=True, expected_version=old['version'])
+    events = repo._db.execute('''SELECT operation,version_id FROM projection_outbox
+        WHERE project_id=? AND seq>? ORDER BY seq''', (project_id, before)).fetchall()
+
+    assert [(row['operation'], row['version_id']) for row in events] == [
+        ('tombstone', old['version_id']), ('upsert', new['version_id'])]
+
+
 def test_formal_write_plan_rechecks_ontology_snapshot_before_execution(tmp_path):
     repo, _, project_id = _system(tmp_path)
     writer = FormalFactWriter(repo)

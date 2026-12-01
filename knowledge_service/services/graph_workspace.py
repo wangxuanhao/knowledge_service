@@ -1,12 +1,16 @@
 """Application operations for scoped graph views and paged knowledge records."""
 from contextlib import nullcontext
 from functools import wraps
+import logging
 
+from ..core.logging import project_operation
 from ..repository.scoped_reads import ScopedReads, business_scope_snapshot
 from .graph_sessions import GraphSessions
 from .graph_neighborhood import present_neighborhood
 from .graph_progressive_search import progressive_search
 from .service import public
+
+LOG = logging.getLogger(__name__)
 
 
 def _snapshot_operation(operation):
@@ -26,6 +30,7 @@ class GraphWorkspace:
         self.sessions = GraphSessions(service.repository)
 
     @_snapshot_operation
+    @project_operation(LOG, '读取图谱邻域')
     def neighborhood(self, project, values):
         values = dict(values)
         options = {key: values.pop(key) for key in ('seeds', 'hops', 'direction', 'max_nodes', 'max_edges')}
@@ -33,6 +38,7 @@ class GraphWorkspace:
         return present_neighborhood(self.service, self.reads, project, values, result, options['seeds'])
 
     @_snapshot_operation
+    @project_operation(LOG, '检索图谱邻域')
     def neighborhood_search(self, project, values):
         scope = dict(values)
         options = {key: scope.pop(key) for key in (

@@ -124,7 +124,12 @@ test('scope UI restores applied state without importing hidden form values',()=>
   const bridge={page:'search',store,createLookup:context.createLookup,isContentPage:()=>true,read:project=>store.read(project,'search'),
     register(value){value.restore();}};
   vm.runInNewContext(fs.readFileSync('knowledge_service/web/workspace-context-ui.js','utf8'),{
-    window:{WorkspaceContext:bridge,TemporalScope:require('../../knowledge_service/web/temporal-scope.js'),ScopeFields:{countConditions:()=>1}},
+    window:{
+      WorkspaceContext:bridge,
+      TemporalScope:require('../../knowledge_service/web/temporal-scope.js'),
+      ScopeFields:require('../../knowledge_service/web/scope-fields.js'),
+      DisplayTime:require('../../knowledge_service/web/display-time.js'),
+    },
     document:{getElementById:get,addEventListener(){},createElement:()=>({})},
     current:'a',showRuntimeView(){},Date,JSON,Object,Array,Error,
   });

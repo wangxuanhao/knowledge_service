@@ -31,7 +31,7 @@ class SourceRawRecoveryTests(unittest.TestCase):
                 raise KeyError('Source version not found')
             return dict(self.version)
 
-        self.service.store.get_version = get_version
+        self.service.store.get_version_header = get_version
         app = FastAPI()
         app.state.source_documents = self.service
         install(app, None)

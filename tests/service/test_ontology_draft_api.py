@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 from fastapi.testclient import TestClient
 import pytest
 from types import SimpleNamespace
@@ -146,6 +149,59 @@ def test_parent_discovery_can_repeat_without_duplicate_or_cyclic_edges(workbench
     assert client.get(f'/api/projects/{project_id}/ontology').json()['id'] == ontology['id']
 
 
+def test_parent_discovery_compiles_only_new_edges_with_turtle_diff_audit_fields(workbench, monkeypatch):
+    from rdflib import RDFS, URIRef
+    from knowledge_service.services import hierarchy_suggestion, ontology_drafts_commands
+
+    client, project_id, ontology = workbench
+    draft, reference = [command(client, project_id, create_draft(
+        client, project_id, ontology, source_kind='turtle'), {
+            'action': 'create_term', 'target_iri': 'urn:test:Draft', 'kind': 'class',
+        }) for _ in range(2)]
+    additions = [('https://example.test/ns#AltRoot', 'urn:test:Draft'),
+                 ('https://example.test/ns#Root', 'https://example.test/ns#AltRoot')]
+    edited = Ontology(reference['turtle']).graph
+    for child, parent in additions:
+        edited.add((URIRef(child), RDFS.subClassOf, URIRef(parent)))
+    reference = command(client, project_id, reference, {
+        'action': 'diff_turtle', 'edited_turtle': edited.serialize(format='turtle'),
+        'reason': '根据当前结构重新发现父类，待人工审核',
+    })
+
+    engine_class = type(client.app.state.service.ontology_drafts(publish=True))
+    overlay_calls = []
+    diff_calls = []
+    read_overlay = engine_class._ontology_for_draft
+    diff = ontology_drafts_commands.canonical_turtle_diff
+
+    def count_overlay(*args, **kwargs):
+        overlay_calls.append(1)
+        return read_overlay(*args, **kwargs)
+
+    def count_diff(*args, **kwargs):
+        diff_calls.append(1)
+        return diff(*args, **kwargs)
+
+    monkeypatch.setattr(engine_class, '_ontology_for_draft', count_overlay)
+    monkeypatch.setattr(ontology_drafts_commands, 'canonical_turtle_diff', count_diff)
+    monkeypatch.setattr(hierarchy_suggestion, 'suggest_hierarchy', lambda *args, **kwargs: {
+        'Root': ['Alt root'], 'Alt root': ['Draft'],
+    })
+
+    path = f"/api/projects/{project_id}/ontology-drafts/{draft['id']}/discover-parents"
+    response = client.post(path, json={'expected_revision': draft['revision']})
+    assert response.status_code == 200, response.text
+    receipt = response.json()
+    assert receipt['added_count'] == 2
+    assert receipt['draft']['operations'][0]['id'] == draft['operations'][0]['id']
+    audit_keys = ('action', 'target_iri', 'before', 'after', 'evidence', 'impact', 'validation',
+                  'risk', 'reason', 'fingerprint')
+    assert [{key: item[key] for key in audit_keys} for item in receipt['draft']['operations'][1:]] == [
+        {key: item[key] for key in audit_keys} for item in reference['operations'][1:]]
+    assert set(Ontology(receipt['draft']['turtle']).graph) == set(edited)
+    assert (overlay_calls, diff_calls) == ([1], [])
+
+
 def test_parent_discovery_failure_is_visible_and_does_not_change_draft(workbench, monkeypatch):
     from knowledge_service.services import hierarchy_suggestion
     client, project_id, ontology = workbench
@@ -159,7 +215,8 @@ def test_parent_discovery_failure_is_visible_and_does_not_change_draft(workbench
     assert client.get(path).json()['revision'] == draft['revision']
 
 
-def test_parent_discovery_rejects_a_result_after_a_concurrent_edit(workbench, monkeypatch):
+@pytest.mark.parametrize('suggestions', [{'Root': ['Alt root']}, {'Child': ['Root']}])
+def test_parent_discovery_rejects_a_result_after_a_concurrent_edit(workbench, monkeypatch, suggestions):
     from knowledge_service.services import hierarchy_suggestion
     client, project_id, ontology = workbench
     draft = create_draft(client, project_id, ontology)
@@ -168,13 +225,27 @@ def test_parent_discovery_rejects_a_result_after_a_concurrent_edit(workbench, mo
         engine.command(project_id, draft['id'], draft['revision'], {
             'action': 'add_annotation', 'target_iri': 'https://example.test/ns#Root',
             'predicate': 'http://www.w3.org/2000/01/rdf-schema#comment', 'value': 'Concurrent edit'})
-        return {'Root': ['Alt root']}
+        return suggestions
     monkeypatch.setattr(hierarchy_suggestion, 'suggest_hierarchy', suggest)
     path = f"/api/projects/{project_id}/ontology-drafts/{draft['id']}"
     result = client.post(path + '/discover-parents', json={'expected_revision': draft['revision']})
     assert result.status_code == 409, result.text
     current = client.get(path).json()
     assert [operation['action'] for operation in current['operations']] == ['add_annotation']
+
+
+def test_canvas_read_does_not_wait_for_an_open_write_transaction(workbench):
+    client, project_id, ontology = workbench
+    draft = create_draft(client, project_id, ontology)
+    repository = client.app.state.service.repository
+    path = f"/api/projects/{project_id}/ontology-drafts/{draft['id']}?view=canvas"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repository.unit_of_work():
+            response = pool.submit(client.get, path).result(timeout=5)
+
+    assert response.status_code == 200, response.text
+    assert response.json()['revision'] == draft['revision']
 
 
 def test_create_list_get_command_close_and_required_revision(workbench):
@@ -289,6 +360,94 @@ def test_validation_submit_decision_and_idempotent_publish(workbench):
         json=payload)
     assert replay.status_code == 200, replay.text
     assert replay.json()['id'] == first.json()['id']
+
+
+def test_partial_review_allows_upload_and_publication_fences_off_late_parent_results(workbench, monkeypatch):
+    from knowledge_service.services import hierarchy_suggestion
+
+    client, project_id, ontology = workbench
+    client.app.state.ontology_drafts.quality_engine = SimpleNamespace(check=lambda payload: {
+        'engine': 'semantica', 'passed': True, 'issues': []})
+    draft = create_draft(client, project_id, ontology)
+    for term in ('ReviewOne', 'ReviewTwo'):
+        draft = command(client, project_id, draft, {
+            'action': 'create_term', 'target_iri': f'urn:test:{term}', 'kind': 'class'})
+    draft = submit(client, project_id, draft)
+    project_path = f'/api/projects/{project_id}'
+    path = f"{project_path}/ontology-drafts/{draft['id']}"
+    first, second = draft['operations']
+
+    def review_body(current, operation):
+        return {
+            'expected_revision': current['revision'],
+            'expected_ontology_id': ontology['id'],
+            'validation_fingerprint': current['validation_fingerprint'],
+            'acknowledged_warning_codes': [w['code'] for w in current['validation_report']['warnings']],
+            'decisions': [{'operation_id': operation['id'],
+                           'operation_fingerprint': operation['fingerprint'],
+                           'action': 'approve', 'reason': 'verified'}],
+        }
+
+    first_review = client.post(path + '/decisions', json=review_body(draft, first))
+    assert first_review.status_code == 200, first_review.text
+    partial = first_review.json()
+    assert [(d['operation_id'], d['action']) for d in partial['decisions']] == [(first['id'], 'approve')]
+    readiness = client.get(path + '/publish-readiness').json()
+    assert readiness['ready'] is False
+    assert 'decision_pending' in {item['code'] for item in readiness['items']}
+    early_body = {key: value for key, value in review_body(partial, second).items() if key != 'decisions'}
+    early = client.post(path + '/publish', json={
+        **early_body, 'idempotency_key': 'early-publication', 'note': 'attempt before final review'})
+    assert early.status_code == 409, early.text
+    assert early.json()['code'] == 'validation_changed'
+    assert early.json()['details']['operation_ids'] == [second['id']]
+
+    preparation = client.post(project_path + '/preparations', json={})
+    assert preparation.status_code == 201, preparation.text
+    uploaded = client.post(f"{project_path}/preparations/{preparation.json()['id']}/files",
+                           files={'file': ('new.md', b'# Additional source')})
+    assert uploaded.status_code == 201, uploaded.text
+    assert uploaded.json()['status'] == 'staged'
+    stale_review = client.post(path + '/decisions', json=review_body(draft, second))
+    assert stale_review.status_code == 409 and stale_review.json()['code'] == 'revision_conflict'
+    current = client.get(path).json()
+    assert current['revision'] == partial['revision']
+    assert current['decisions'] == partial['decisions']
+    second_review = client.post(path + '/decisions', json=review_body(current, second))
+    assert second_review.status_code == 200, second_review.text
+    reviewed = second_review.json()
+    assert {d['operation_id'] for d in reviewed['decisions']} == {first['id'], second['id']}
+    assert client.get(path + '/publish-readiness').json()['ready'] is True
+
+    entered, release = Event(), Event()
+
+    def suggest(*args, **kwargs):
+        entered.set()
+        assert release.wait(15), 'test did not release the parent model'
+        return {'Root': ['Alt root']}
+
+    monkeypatch.setattr(hierarchy_suggestion, 'suggest_hierarchy', suggest)
+    publish_body = {key: value for key, value in review_body(reviewed, second).items() if key != 'decisions'}
+    publish_body.update(idempotency_key='partial-review-publication', note='publish approved changes')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        parents = pool.submit(client.post, path + '/discover-parents',
+                              json={'expected_revision': reviewed['revision']})
+        try:
+            assert entered.wait(10), 'parent discovery did not reach the model'
+            published = client.post(path + '/publish', json=publish_body)
+            assert published.status_code == 200, published.text
+        finally:
+            release.set()
+        conflict = parents.result(timeout=10)
+
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()['code'] in {'revision_conflict', 'draft_immutable'}
+    accepted = client.get(path).json()
+    assert accepted['status'] == 'accepted'
+    assert {operation['id'] for operation in accepted['operations']} == {first['id'], second['id']}
+    replay = client.post(path + '/publish', json=publish_body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()['id'] == published.json()['id'] == client.get(project_path + '/ontology').json()['id']
 
 
 def test_review_plan_and_publish_readiness_are_read_only_get_endpoints(

@@ -1,6 +1,5 @@
 """Page reads stay bounded to relevant facts and preserve scope/provenance."""
 import json
-from datetime import datetime, timedelta
 
 from fastapi.testclient import TestClient
 import pytest
@@ -19,10 +18,22 @@ def record(repo, project, id, kind='document', **extra):
 
 
 def assertion(repo, project, id, record_id, document_id):
+    document = repo.get_record(project, document_id)
     repo.create_assertion(project, {'id': id, 'kind': 'entity',
-        'document_id': document_id, 'payload': {'text': id}, 'actor': 'test'})
-    return repo.transition_assertion(project, id, 1, 'accepted', 'confirmed', 'test',
-                                     canonical_record_id=record_id)
+        'document_id': document_id, 'document_version_id': document['version_id'],
+        'payload': {'text': id}, 'actor': 'test'})
+    return accept_assertion(repo, project, id, record_id)
+
+
+def accept_assertion(repo, project, assertion_id, record_id):
+    accepted = repo.transition_assertion(project, assertion_id, 1, 'accepted', 'confirmed', 'test',
+                                         canonical_record_id=record_id)
+    event, = [event for event in repo.list_assertion_events(project, assertion_id)
+              if event['to_status'] == 'accepted']
+    record_version = repo.get_record(project, record_id)['version_id']
+    repo.add_record_version_assertion(project, record_id, record_version, assertion_id,
+                                      event['id'], created_at=accepted['decided_at'])
+    return accepted
 
 
 def test_dashboard_aggregates_without_materializing_project_records(tmp_path, monkeypatch):
@@ -80,10 +91,11 @@ def test_dashboard_aggregate_preserves_qualified_scope(tmp_path,scope):
 
 def test_dashboard_historical_assertion_decisions_and_record_revisions(tmp_path):
     repo=Repository(tmp_path/'dashboard-history');p=repo.create_project('p')['id']
-    record(repo,p,'doc');record(repo,p,'e','entity',type='Original')
-    candidate=repo.create_assertion(p,{'id':'candidate','kind':'entity','document_id':'doc','payload':{},'actor':'test'})
+    document=record(repo,p,'doc');record(repo,p,'e','entity',type='Original')
+    candidate=repo.create_assertion(p,{'id':'candidate','kind':'entity','document_id':'doc',
+        'document_version_id':document['version_id'],'payload':{},'actor':'test'})
     before=candidate['created_at']
-    accepted=repo.transition_assertion(p,'candidate',1,'accepted','confirmed','test',canonical_record_id='e')
+    accepted=accept_assertion(repo,p,'candidate','e')
     after=accepted['decided_at']
     repo.put_record(p,{'id':'e','kind':'entity','text':'revised','type':'Revised',
         'valid_from':None,'valid_until':None,'metadata':{}},expected_version=1)
@@ -242,6 +254,7 @@ def test_assertion_batch_is_project_bounded_deduplicated_and_reports_evidence_li
     app=create_app(tmp_path/'batch',encoder=HashingEncoder())
     with TestClient(app) as client:
         repo=app.state.service.repository;p=repo.create_project('p')['id'];q=repo.create_project('q')['id']
+        record(repo,p,'doc');record(repo,q,'doc')
         record(repo,p,'e','entity');record(repo,q,'other','entity')
         for index in range(3):assertion(repo,p,f'a{index}','e','doc')
         assertion(repo,q,'q1','other','doc')
@@ -278,9 +291,7 @@ def test_metadata_facets_never_materializes_full_record_payloads(tmp_path,monkey
 def test_historical_source_links_do_not_precede_their_acceptance(tmp_path):
     repo=Repository(tmp_path/'source-link-history');p=repo.create_project('p')['id']
     record(repo,p,'doc');entity=record(repo,p,'e','entity')
-    accepted=assertion(repo,p,'accepted-later','e','doc')
-    later=(datetime.fromisoformat(entity['recorded_at'].replace('Z','+00:00'))+timedelta(seconds=10)).isoformat()
-    repo._db.execute("UPDATE assertion_events SET created_at=? WHERE assertion_id=? AND to_status='accepted'",(later,accepted['id']))
+    assertion(repo,p,'accepted-later','e','doc')
     explorer=Explorer(KnowledgeService(repo,HashingEncoder()))
     old=explorer.sources(p,{'known_at':entity['recorded_at']})
     assert old['documents'][0]['derived_count']==0

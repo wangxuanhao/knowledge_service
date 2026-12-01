@@ -40,7 +40,36 @@
     }
 
     // ── 补丁全局 fetch：自动注入鉴权头 + 集中处理 401 ────────────────────────
-    var originalFetch = window.fetch.bind(window);
+    var nativeFetch = window.fetch.bind(window);
+    function originalFetch(input, init) {
+        var url = typeof input === 'string' ? input : (input && input.url) || '';
+        var debug = false;
+        try { debug = window.sessionStorage.getItem('kg_debug_requests') === '1'; } catch (e) {}
+        if (!debug || !isApiRequest(url)) return nativeFetch(input, init);
+
+        var started = window.performance.now();
+        var path = new URL(url, window.location.href).pathname;
+        var match = /^\/api\/projects\/([\w.:-]{1,128})(?:\/|$)/.exec(path);
+        var fields = {
+            '方法': init?.method || input?.method || 'GET',
+            '项目ID': match ? match[1] : '-'
+        };
+        return nativeFetch(input, init).then(function (response) {
+            var log = response.ok ? console.debug : console.warn;
+            log.call(console, '[知识工作台] 收到接口响应头', {
+                ...fields, '状态码': response.status,
+                '请求ID': response.headers?.get('X-Request-ID') || '-',
+                '耗时（毫秒）': Math.round(window.performance.now() - started)
+            });
+            return response;
+        }, function (error) {
+            console.warn(error?.name === 'AbortError'
+                ? '[知识工作台] 接口请求已取消' : '[知识工作台] 接口请求失败', {
+                ...fields, '耗时（毫秒）': Math.round(window.performance.now() - started)
+            });
+            throw error;
+        });
+    }
     var conversationReauthRequired = false;
     function isApiRequest(url) {
         // 既认相对路径（'/api/...'），也认同源绝对地址（'http://host/api/...'）。

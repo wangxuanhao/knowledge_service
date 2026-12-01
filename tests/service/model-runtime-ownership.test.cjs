@@ -85,9 +85,11 @@ test('empty catalog identifies an unpublished project while keeping draft and hi
   }
 });
 
-test('draft changes group readable definitions behind a collapsed bounded detail list',()=>{
+test('draft changes show readable definitions and serialize each raw operation group on demand',()=>{
   const side=element(),cards=element(),work=element(),iri='https://example.test/ontology/very-long-definition-id';
-  const context={window:{},current:'p',document:{createElement:element,getElementById:id=>id==='om-work-changes-host'?work:null}};
+  const serialized=[];
+  const context={window:{},current:'p',document:{createElement:element,getElementById:id=>id==='om-work-changes-host'?work:null},
+    JSON:{stringify(value,...args){serialized.push(value.target_iri);return JSON.stringify(value,...args);}}};
   vm.runInNewContext(source('ontology-model-catalog.js'),context);
   const state={summary:{classes:[{id:iri,label_zh:'客户'}],relations:[],attributes:[{id:'urn:amount',label:'urn:amount'}]},draftChoices:[],draft:{
     id:'large-internal-draft-uuid',status:'pending',revision:3,operations:[
@@ -95,14 +97,40 @@ test('draft changes group readable definitions behind a collapsed bounded detail
       {id:'op-2',action:'add_annotation',target_iri:iri,after:{predicate:'http://www.w3.org/2000/01/rdf-schema#label',value:'客户',language:'zh'}},
       {id:'op-3',action:'create_term',target_iri:'urn:amount',after:{kind:'attribute'}},
     ]}};
-  context.window.OntologyCatalog.mount(side,cards,{S:state,status(){}});
-  const nodes=descendants(work),details=nodes.find(node=>node.className==='om-work-definition-list');
+  const catalog=context.window.OntologyCatalog;
+  catalog.mount(side,cards,{S:state,status(){}});
+  const find=(name,host=work)=>descendants(host).find(node=>node.className===name);
+  const toggle=(node,open=true)=>{node.open=open;for(const handler of node.listeners.toggle||[])handler();};
+  const details=find('om-work-definition-list');
   assert.ok(details,'definition changes belong to a single collapsible list');assert.notEqual(details.open,true);
-  const groups=nodes.filter(node=>node.className==='om-work-definition');assert.equal(groups.length,2);
+  assert.deepEqual(serialized,[],'a closed list must not serialize draft operations');
+  assert.equal(find('om-work-definition'),undefined,'definition rows are created when needed');
+  toggle(details);
+  const groups=descendants(details).filter(node=>node.className==='om-work-definition');assert.equal(groups.length,2);
   const headings=groups.map(group=>group.children[0].textContent).join(' ');
   assert.match(headings,/客户/);assert.match(headings,/实体类型/);assert.match(headings,/属性/);
   assert.doesNotMatch(headings,/create_term|https:|urn:amount|large-internal-draft-uuid/);
-  assert.ok(nodes.some(node=>node.tagName==='pre'&&String(node.textContent).includes(iri)),'raw identities remain inspectable');
+  toggle(groups[0]);
+  assert.deepEqual(serialized,[],'opening a definition leaves its raw operations deferred');
+  const technical=find('om-work-operation',groups[0]);
+  toggle(technical);
+  const payload=technical.children.find(node=>node.tagName==='pre');
+  assert.equal(JSON.parse(payload.textContent).target_iri,iri);
+  assert.deepEqual(serialized,[iri]);
+
+  catalog.render({...state,selected:iri,loading:true});
+  assert.equal(find('om-work-definition-list'),details,'unrelated renders must preserve the open list');
+  assert.equal(find('om-work-operation',details),technical);
+  toggle(technical,false);toggle(technical);
+  assert.deepEqual(serialized,[iri],'reopening uses the same payload without serializing other groups');
+
+  catalog.render({...state,draft:{...state.draft,revision:4,operations:[state.draft.operations[2]]}});
+  const revised=find('om-work-definition-list');
+  assert.notEqual(revised,details,'a new revision replaces the list');
+  assert.match(revised.children[0].textContent,/1 个/);
+  toggle(revised);
+  toggle(find('om-work-operation',revised));
+  assert.deepEqual(serialized,[iri,'urn:amount']);
   assert.match(source('ontology-model.css'),/\.om-work-definition-scroll\{[^}]*max-height:/);
 });
 

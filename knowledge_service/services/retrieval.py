@@ -7,6 +7,7 @@ import numpy as np
 
 # 数据库错误的唯一出处：降级通道必须捕获驱动无关的 DatabaseError；否则一次
 # 查询失败会让整个检索抛错，而不是按设计降级。
+from ..core.logging import project_operation
 from ..repository.connection import DatabaseError
 from ..domain.applicability import (
     dimension_mode, dimension_values, normalize_applicability,
@@ -246,6 +247,7 @@ class RetrievalEngine:
             limit = min(self.MAX_NATIVE_LIMIT, limit * 2)
         return ranked[:target], len(seen), False
 
+    @project_operation(LOG, '执行检索与排序')
     def search(self, project_id, query, *, retrieval_mode='hybrid', scope=None,
                content_channels=None, k=10, content_k=None, platform_match=None,
                query_vector_cache=None):

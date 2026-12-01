@@ -10,7 +10,7 @@
 - ontology_changes.py  本体变更草案
 - ontology_discovery.py 开放本体发现
 """
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 import logging
 import os
@@ -18,15 +18,17 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 import httpx
 
 from ..core.config import load_environment
 from ..core.database_errors import InterfaceError, OperationalError
+from ..core.logging import configure_logging, failure_location, log_id, log_operation
 from ..utils.diagnostics import redact
 from .error_responses import database_unavailable_response
+from .request_logging import REQUEST_ID_HEADER, RequestLoggingMiddleware
 from ..bootstrap import (
     DocumentParseError,
     EmbeddingDimensionConfigurationError,
@@ -58,7 +60,7 @@ from ..services.projection_runtime import (
 from ..core.time import utc_now
 
 ROOT = Path(__file__).resolve().parents[2]
-LOG = logging.getLogger('knowledge_service')
+LOG = logging.getLogger(__name__)
 
 
 def _resolve_milvus_dim(encoder=None):
@@ -199,7 +201,7 @@ def _warn_if_default_password(users) -> None:
     except Exception:                      # 用户表还没建（未迁移）时不要卡住启动
         return
     if row is not None and verify_password('admin123', row['password_hash']):
-        LOG.warning('账号 %s 仍在使用默认口令 admin123 —— 任何知道它的人都能登录。'
+        LOG.warning('账号 %s 仍在使用默认口令。'
                     '请登录后在「用户与权限」里修改口令。', username)
 
 
@@ -226,10 +228,13 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     # load_environment 只补缺失的键，不覆盖已存在的 shell 环境变量，
     # 因此重复调用是安全的、且 shell 优先级仍然最高。
     load_environment(ROOT)
-    repository = Repository(dsn or resolve_dsn())
-    encoder = encoder or configured_encoder()
-    milvus_errors = []
-    milvus_store = _build_milvus_store(encoder, diagnostics=milvus_errors)
+    configure_logging()
+    with log_operation(LOG, '连接 PostgreSQL 并校验存储版本', level=logging.INFO):
+        repository = Repository(dsn or resolve_dsn())
+    with log_operation(LOG, '初始化向量编码器和检索存储', level=logging.INFO):
+        encoder = encoder or configured_encoder()
+        milvus_errors = []
+        milvus_store = _build_milvus_store(encoder, diagnostics=milvus_errors)
     service = KnowledgeService(repository, encoder, milvus_store=milvus_store)
     cache_root = Path(upload_temp) if upload_temp else ROOT / 'data' / 'cache'
     service.document_encoder = cached_document_encoder(
@@ -261,29 +266,30 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        warmup = getattr(encoder, 'start_warmup', None)
-        if callable(warmup):
-            warmup()
-        retained_uploads = [job['payload']['staged']['path']
-            for job in service.data.list_artifacts('job')
-            if job.get('kind') == 'ingest_upload' and job.get('status') != 'completed'
-            and job.get('payload', {}).get('staged', {}).get('path')]
-        document_uploads.cleanup_old(protected_paths=retained_uploads)
-        ontology_sync.start()
-        projection_worker.start()
-        app.state.jobs.start()
-        app.state.community_refresh.start()
-        app.state.ingest_batch_runner.start()
-        app.state.preparation_runner.start()
-        yield
-        ontology_sync.close()
-        projection_worker.close()
-        app.state.community_refresh.close()
-        app.state.jobs.close()
-        app.state.ingest_batch_runner.close()
-        app.state.preparation_runner.close()
-        app.state.neo4j.close()
-        repository.close()
+        try:
+            with log_operation(LOG, '启动模型预热和后台执行器', level=logging.INFO):
+                warmup = getattr(encoder, 'start_warmup', None)
+                if callable(warmup):
+                    warmup()
+                app.state.ontology_drafts.start_quality_warmup()
+                document_uploads.cleanup_old(protected_paths=service.data.prepare_jobs_startup())
+                ontology_sync.start()
+                projection_worker.start()
+                app.state.jobs.start()
+                app.state.community_refresh.start()
+                app.state.ingest_batch_runner.start()
+                app.state.preparation_runner.start()
+            yield
+        finally:
+            with log_operation(LOG, '停止后台执行器并关闭存储连接', level=logging.INFO), ExitStack() as cleanup:
+                cleanup.callback(repository.close)
+                cleanup.callback(app.state.neo4j.close)
+                cleanup.callback(app.state.preparation_runner.close)
+                cleanup.callback(app.state.ingest_batch_runner.close)
+                cleanup.callback(app.state.jobs.close)
+                cleanup.callback(app.state.community_refresh.close)
+                cleanup.callback(projection_worker.close)
+                cleanup.callback(ontology_sync.close)
 
     app = FastAPI(title='Knowledge Service', version='1.0.0', lifespan=lifespan,
                   description='项目本体、双时态知识与 metadata 前置过滤检索。时间区间为左闭右开。')
@@ -425,6 +431,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     install_provenance(app, service)
     from .reviews import install as install_reviews
     install_reviews(app, service)
+    from .regulatory_comparison import install as install_regulatory_comparison
+    install_regulatory_comparison(app, service)
     from .ontology_changes import install as install_ontology_changes
     install_ontology_changes(app, service)
     from .ontology_discovery import install as install_ontology_discovery
@@ -437,6 +445,12 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     install_retrieval_experiments(app, service)
 
     # ── 异常处理 ──
+    @app.exception_handler(500)
+    async def internal_error(request: Request, exc: Exception):
+        request_id = getattr(request.state, 'request_id', None)
+        return PlainTextResponse('Internal Server Error', status_code=500,
+                                 headers={REQUEST_ID_HEADER: request_id} if request_id else None)
+
     @app.exception_handler(KeyError)
     async def missing(request: Request, exc: KeyError):
         return JSONResponse(status_code=404, content={'detail': f'未找到：{exc.args[0]}'})
@@ -453,6 +467,7 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
             'revision_conflict', 'stale_base', 'stale_source',
             'validation_changed',
         } else 422
+        LOG.debug('本体草案操作被拒绝 · 错误码=%s', log_id(exc.code) or '-')
         return JSONResponse(status_code=status, content={
             'detail': str(exc), 'code': exc.code, 'details': exc.details})
 
@@ -462,6 +477,7 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
         status = 422 if exc.code in {
             'validation_failed', 'batch_not_allowed',
         } else 409
+        LOG.debug('本体发布未通过 · 错误码=%s', log_id(exc.code) or '-')
         return JSONResponse(status_code=status, content={
             'detail': str(exc), 'code': exc.code, 'details': exc.details})
 
@@ -471,6 +487,7 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
 
     @app.exception_handler(DocumentParseError)
     async def document_parse_error(request: Request, exc: DocumentParseError):
+        LOG.warning('文档解析失败 · 错误码=%s · %s', log_id(exc.code) or '-', failure_location(exc))
         return JSONResponse(status_code=exc.status_code, content={
             'detail': {'code': exc.code, 'message': exc.message},
             'code': exc.code,
@@ -484,18 +501,19 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     @app.exception_handler(OperationalError)
     @app.exception_handler(InterfaceError)
     async def database_unavailable(request: Request, exc):
-        LOG.warning('数据库连接不可用：%s', type(exc).__name__)
+        LOG.warning('数据库连接不可用 · %s', failure_location(exc))
         return database_unavailable_response()
 
     @app.exception_handler(RuntimeError)
     async def unavailable(request: Request, exc: RuntimeError):
-        LOG.warning('操作不可用：%s', type(exc).__name__)
+        LOG.warning('操作不可用 · %s', failure_location(exc))
         return JSONResponse(status_code=503, content={'detail': str(exc)})
 
     @app.exception_handler(httpx.HTTPError)
     async def provider_error(request: Request, exc: httpx.HTTPError):
         # 带上底层原因（经 redact 脱敏）：只回异常类型无法区分
         # 「模型名不存在」「鉴权失败」「网络超时」，用户无法自查。
+        LOG.warning('外部模型提供商不可用 · %s', failure_location(exc))
         return JSONResponse(status_code=503,
                             content={'detail': f'模型提供商不可用：{redact(exc)}'})
 
@@ -538,4 +556,6 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
         def login_page():
             return FileResponse(web / 'login.html')
 
+    # Starlette 后挂载的中间件位于外层，鉴权拒绝和流式响应也经过请求日志。
+    app.add_middleware(RequestLoggingMiddleware)
     return app

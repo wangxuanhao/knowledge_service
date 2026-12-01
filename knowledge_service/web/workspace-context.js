@@ -5,16 +5,17 @@
   const empty=()=>({known_at:null,valid_at:null,filters:null,include_unknown:true});
   const scopePage=page=>page==='qa'?'search':page;
   const hasRestrictions=value=>value.known_at||value.valid_at||value.filters||value.include_unknown===false||
-    value.kinds?.length||value.ontology_ids?.length||Object.values(value.applicability||{}).some(dimension=>dimension.values.length);
+    value.kinds?.length||value.ontology_ids?.length||Object.values(value.applicability||{}).some(dimension=>dimension.values.length||dimension.mode==='unknown_only');
   function applicability(value){
     const dimensions=['platforms','businesses','audiences'];
     if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(key=>!dimensions.includes(key)))throw Error('适用范围必须为维度对象');
     return Object.fromEntries(dimensions.map(name=>{
       const dimension=value[name]??{mode:'unknown',values:[]};
+      const needsValues=['specific','specific_or_unknown'].includes(dimension.mode);
       if(Array.isArray(dimension)||typeof dimension!=='object'||
-        !['specific','all','unknown'].includes(dimension.mode)||!Array.isArray(dimension.values)||
+        !['specific','all','unknown','unknown_only','specific_or_unknown'].includes(dimension.mode)||!Array.isArray(dimension.values)||
         dimension.values.some(item=>typeof item!=='string')||
-        (dimension.mode==='specific'?!dimension.values.length:dimension.values.length))throw Error('适用范围维度必须为 mode/values 对象');
+        (needsValues?!dimension.values.length:dimension.values.length))throw Error('适用范围维度必须为 mode/values 对象');
       return [name,clone(dimension)];
     }));
   }

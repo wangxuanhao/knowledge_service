@@ -1,4 +1,5 @@
 """Owned staging and explicit parse/publication application workflow."""
+from collections import OrderedDict
 from copy import deepcopy
 from contextlib import nullcontext
 from functools import cache
@@ -6,20 +7,26 @@ import base64
 import hashlib
 import html
 import io
+import logging
 import mimetypes
 import os
 import posixpath
 from pathlib import Path
 import re
 from stat import S_ISDIR, S_ISREG
+from threading import Lock
 import zipfile
 from uuid import uuid4
 from importlib.metadata import version,PackageNotFoundError
 
+from ..core.logging import log_context, project_operation
 from ..models import UploadOptions,IngestBatchSettings
 from ..repository.preparation_store import PreparationStore,encoded
 from ..integrations.document_package import SingleDocumentPackageReader
+from ..integrations.document_attachments import PdfAttachments
 from ..integrations.markdown_parser import parse_markdown
+
+LOG = logging.getLogger(__name__)
 
 
 class PreparationConflict(ValueError):
@@ -169,15 +176,20 @@ class Preparations:
     def __init__(self,service,uploads,sources,batches):
         self.service,self.uploads,self.sources,self.batches=service,uploads,sources,batches
         self.store=PreparationStore(service.repository)
+        self._attachment_indexes=OrderedDict()
+        self._attachment_indexes_lock=Lock()
 
     def create(self,project,owner,defaults):
         self.service.data.get_project(project)
         return self.public(self.store.create(project,owner,options(defaults)))
 
     def list(self,project,owner):
-        self.service.data.get_project(project)
-        parser_runtime = cache(_parser_runtime)
-        return {'items':[self.public(s, parser_runtime=parser_runtime) for s in self.store.list(project,owner)]}
+        with self.service.repository.independent_read_view() as reader:
+            reader.get_project(project)
+            store = PreparationStore(reader)
+            parser_runtime = cache(_parser_runtime)
+            return {'items': [self.public(session, parser_runtime=parser_runtime, store=store)
+                              for session in store.list(project, owner)]}
 
     def _get(self,project,identifier,owner):
         self.service.data.get_project(project)
@@ -190,7 +202,10 @@ class Preparations:
         raise KeyError('preparation item not found')
 
     def get(self,project,identifier,owner):
-        return self.public(self._get(project,identifier,owner))
+        with self.service.repository.independent_read_view() as reader:
+            reader.get_project(project)
+            store = PreparationStore(reader)
+            return self.public(store.get(project, identifier, owner), store=store)
 
     def settings(self,project,identifier,owner,settings,expected_version):
         validated=IngestBatchSettings.model_validate(settings).model_dump(exclude_unset=True)
@@ -203,12 +218,14 @@ class Preparations:
             self.store.save(session)
             return self.public(session)
 
-    def public_item(self,item,parser_runtime=None):
+    def public_item(self,item,parser_runtime=None,*,task=None,store=None):
+        store = store if store is not None else self.store
         private_fields = {'upload_key', 'upload_request', 'published_snapshot', 'task_id',
                           'source_result', 'cancelled_task_id'}
         value = {key: deepcopy(val) for key, val in item.items() if key not in private_fields}
         value.update(progress=None,started_at=None,heartbeat_at=None,error=item.get('error'),stage=item.get('status','staged'),result_ready=False)
-        task=self.store.task_status(item['task_id']) if item.get('task_id') else None
+        if task is None and item.get('task_id'):
+            task=store.task_status(item['task_id'])
         value['parse_task_id']=task['id'] if task else None
         if task and task['fingerprint']==item['parser_fingerprint'] and item['status'] not in ('cancelled','stale','published'):
             value.update(status='reused' if item['status']=='reused' and task['status']=='completed' else task['status'],
@@ -225,12 +242,12 @@ class Preparations:
                         value['vectorization'].get('model')!=self.service.encoder.identity):
                     value['vectorization']['status']='pending'
         value['reusable']=bool(task and task['status']=='completed' and task['fingerprint']==item['parser_fingerprint'])
-        value['existing_documents']=self.store.existing_documents(item['project_id'],item['file_sha256']) if item.get('project_id') else []
+        value['existing_documents']=store.existing_documents(item['project_id'],item['file_sha256']) if item.get('project_id') else []
         if item['status']=='cancelled' and item.get('cancelled_task_id'):
-            cancelled=self.store.task_status(item['cancelled_task_id'])
+            cancelled=store.task_status(item['cancelled_task_id'])
             if cancelled and cancelled['status']=='cancelling':value.update(status='cancelling',stage='cancelling')
         if not task and item.get('project_id'):
-            cached=self.store.find_task_status(item['project_id'],item['parser_fingerprint'])
+            cached=store.find_task_status(item['project_id'],item['parser_fingerprint'])
             value['reusable']=bool(cached and cached['status']=='completed' and not recognition_error(cached.get('result')))
             value['existing_task_status']=cached['status'] if cached else None
         error=recognition_error(task.get('result')) if task else None
@@ -248,12 +265,13 @@ class Preparations:
                 error='解析器或模型已变化，请重新解析此文件。')
         return value
 
-    def public(self,session,*,parser_runtime=None):
+    def public(self,session,*,parser_runtime=None,store=None):
         parser_runtime = parser_runtime or cache(_parser_runtime)
         value={key:deepcopy(val) for key,val in session.items() if key not in {'operations','items'}}
-        value['items']=[self.public_item(item,parser_runtime) for item in session['items']]
+        value['items']=[self.public_item(item, parser_runtime, store=store) for item in session['items']]
         return value
 
+    @project_operation(LOG, '上传待准备资料')
     def upload(self,project,identifier,owner,upload,raw,key):
         # Staging validates size/type and owns temporary-file cleanup on all outcomes.
         self._get(project,identifier,owner)
@@ -355,6 +373,7 @@ class Preparations:
         if prior and prior['digest']!=digest:raise PreparationConflict('幂等键与已有操作冲突')
         return token,digest,prior
 
+    @project_operation(LOG, '提交资料解析')
     def parse(self,project,identifier,owner,ids,versions,key,retry=False):
         with self.store.guard(project):
             session=self._get(project,identifier,owner)
@@ -373,8 +392,11 @@ class Preparations:
             configured=session.get('publication_settings') or {}
             chunk={key:configured[key] for key in ('chunk_strategy','chunk_size','chunk_overlap') if configured.get(key) is not None}
             for item in selected:
-                if chunk and any(item['options'].get(key)!=value for key,value in chunk.items()):
-                    self._change(item,chunk)
+                chunk_fields = chunk
+                if item['options'].get('metadata', {}).get('material_category') == 'regulatory':
+                    chunk_fields = {**chunk, 'chunk_strategy': 'regulatory'}
+                if any(item['options'].get(key) != value for key, value in chunk_fields.items()):
+                    self._change(item, chunk_fields)
                 # A changed parser/model runtime is a new explicit parse request.
                 item['parser_fingerprint']=fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'])
                 item['chunk_version']=chunk_version(item)
@@ -385,6 +407,9 @@ class Preparations:
                 item.pop('cancelled_task_id',None)
             session['operations'][token]={'digest':digest}
             self.store.save(session)
+            for item in selected:
+                with log_context(file_id=item['id'], task_id=item.get('task_id')):
+                    LOG.info('已登记资料解析任务 · 状态=%s', item.get('status', '-'))
             return self.public(session)
 
     def cancel(self,project,identifier,owner,ids,remove=False):
@@ -455,13 +480,15 @@ class Preparations:
         suffix=Path(original['original_name']).suffix.lower()
         data=original['data']
         package_files=None
+        primary_path=''
         warnings=[]
         if suffix=='.zip':
             reader=SingleDocumentPackageReader()
             profile=reader.validate_upload(data)
+            primary_path=profile['entry']
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 package_files,_=reader._members(archive)
-                text=archive.read(package_files[profile['entry']]).decode('utf-8-sig')
+                text=archive.read(package_files[primary_path]).decode('utf-8-sig')
         elif suffix in ('.md','.txt','.html','.htm'):text=data.decode('utf-8-sig')
         elif suffix=='.docx':
             # Word 原版式预览直接读取 OOXML，不触发解析模型与切片。
@@ -470,7 +497,8 @@ class Preparations:
             return dict(html=rendered['html'],warnings=(rendered['warnings']+warnings)[:100])
         else:raise ValueError('该格式请打开原件预览；可下载原件核对版式')
         parsed=parse_markdown(text,uuid4().hex)
-        rendered=parsed['rendered_html']
+        pdfs=PdfAttachments(parsed['rendered_html'])
+        rendered=pdfs.html
         images=parsed.get('images',[])
         from ..integrations.document_media import inspect_image,MAX_DOCUMENT_IMAGES,MAX_DOCUMENT_IMAGE_BYTES
         from ..integrations.markdown_package import safe_path
@@ -513,11 +541,45 @@ class Preparations:
             index=int(match.group(1))
             uri=uris.get(index)
             if not uri:return '<span>'+html.escape('资源不可用，请查看具体警告')+'</span>'
-            tag='video controls' if uri.startswith('data:video/') else 'img'
-            return '<'+tag+' src="'+html.escape(uri,quote=True)+'">'+('</video>' if tag.startswith('video') else '')
+            src=html.escape(uri,quote=True)
+            if uri.startswith('data:video/'):
+                return '<video controls src="'+src+'" preload="metadata" playsinline></video>'
+            return '<img src="'+src+'">'
         rendered=re.sub(r'<span class="source-image" data-image-index="(\d+)">.*?</span>',replace,rendered,flags=re.S)
-        return dict(html=rendered,warnings=warnings[:100])
+        result=dict(html=rendered,warnings=warnings[:100])
+        attachments=pdfs.describe(primary_path,package_files)
+        if attachments:
+            result['attachments']=attachments
+        return result
 
+    def pdf_attachment(self, project, identifier, owner, item_id, attachment_id):
+        original = self.original(project, identifier, owner, item_id)
+        if Path(original['original_name']).suffix.lower() != '.zip':
+            raise KeyError('PDF attachment is unavailable')
+        data = original['data']
+        key = hashlib.sha256(data).digest()
+        with self._attachment_indexes_lock:
+            index = self._attachment_indexes.get(key)
+            if index is not None:
+                self._attachment_indexes.move_to_end(key)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if index is None:
+                reader = SingleDocumentPackageReader()
+                primary = reader.validate_upload(data)['entry']
+                members, _ = reader._members(archive)
+                text = archive.read(members[primary]).decode('utf-8-sig')
+                pdfs = PdfAttachments(parse_markdown(text)['rendered_html'], include_html=False)
+                # Keep only ZIP entry metadata and links for exact staged bytes.
+                with self._attachment_indexes_lock:
+                    self._attachment_indexes[key] = (primary, members, pdfs)
+                    self._attachment_indexes.move_to_end(key)
+                    if len(self._attachment_indexes) > 8:
+                        self._attachment_indexes.popitem(last=False)
+            else:
+                primary, members, pdfs = index
+            return pdfs.read(attachment_id, archive, primary, members)
+
+    @project_operation(LOG, '发布已准备资料')
     def publish(self,project,identifier,owner,ids,versions,result_versions,settings,key,settings_version=None,independent_item_ids=None):
         independent_item_ids=independent_item_ids or []
         with self.store.guard(project):
@@ -541,13 +603,14 @@ class Preparations:
             token,digest,prior=self._operation(session,'publish',key,[ids,versions,result_versions,settings,independent_item_ids])
             if prior:return {**prior['response'],'session':self.public(session)}
             selected=[self.item(session,i) for i in ids]
+            parser_runtime=cache(_parser_runtime)
             for item in selected:
                 self._version(item,versions.get(item['id']))
-                live=self.public_item(item)
-                task=self.store.task(item.get('task_id')) if item.get('task_id') else None
-                if (not live['result_ready'] or live['status'] not in ('completed','reused','published') or not task
-                        or task['id']!=results[item['id']]['parse_task_id'] or not task.get('result')
-                        or task['result']['source_version_id']!=results[item['id']]['source_version_id']):
+                task=self.store.task_status(item['task_id']) if item.get('task_id') else None
+                parsed=results[item['id']]
+                if (not task or task['id']!=parsed['parse_task_id'] or not task.get('result')
+                        or task['result']['source_version_id']!=parsed['source_version_id']
+                        or not self.public_item(item,parser_runtime,task=task)['result_ready']):
                     raise PreparationConflict('所选文件已取消、正在更新或结果已变化：'+item['id'])
                 if result_versions.get(item['id'])!=item['chunk_version']:raise PreparationConflict('切片版本冲突：'+item['id'])
                 if results[item['id']]['chunk_version']!=item['chunk_version']:raise PreparationConflict('结果生成期间配置已变化，请刷新')
@@ -574,16 +637,15 @@ class Preparations:
                     row=self.batches.store.add_item(project,batch['id'],item['original_name'],self.store.file(item['id']),item['file_sha256'],
                         'preparation:'+item['id'],self.batches.limits.max_batch_items,self.batches.limits.max_batch_bytes,options=config)
                     parsed=results[item['id']]
-                    source,mapping=self.sources.store.clone_version(project,parsed['source_version_id'],row['document_id'],original_name=item['original_name'])
+                    source_id,mapping=self.sources.store.clone_version(project,parsed['source_version_id'],row['document_id'],original_name=item['original_name'])
                     def remap(value):
                         if isinstance(value,str):return mapping.get(value,value)
                         if isinstance(value,list):return [remap(part) for part in value]
                         if isinstance(value,dict):return {k:remap(v) for k,v in value.items()}
                         return value
                     result=remap(parsed)
-                    result['source_version_id']=source['id']
-                    self.batches.store.set_source(project,batch['id'],row['id'],result['source_version_id'])
-                    self.store.db.execute('UPDATE ingest_batch_items SET prepared_result=?::jsonb WHERE id=?',(encoded(result),row['id']))
+                    result['source_version_id']=source_id
+                    self.batches.store.set_prepared_result(project,batch['id'],row['id'],source_id,encoded(result))
                     item.update(batch_id=batch['id'],status='published',published_snapshot=hashlib.sha256(encoded([item['metadata_version'],item['chunk_version'],settings]).encode()).hexdigest())
                 self.batches.control(project,batch['id'],'start')
             batch_ids=list(dict.fromkeys(i['batch_id'] for i in selected))

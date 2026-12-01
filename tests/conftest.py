@@ -21,6 +21,8 @@ import os
 
 # 必须在任何测试模块导入之前设置
 os.environ['KG_SKIP_DOTENV'] = '1'
+# PyMilvus 在导入时直接调用 python-dotenv，不经过应用的配置入口。
+os.environ['PYTHON_DOTENV_DISABLED'] = '1'
 
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402

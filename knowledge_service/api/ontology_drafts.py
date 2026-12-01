@@ -113,7 +113,8 @@ def install(app, service):
 
     @router.get('')
     def listing(p: str, status: str | None = None):
-        items = drafts.list(p, status=status)
+        with drafts.read_view() as reader:
+            items = reader.list(p, status=status)
         return {'items': items, 'total': len(items)}
 
     @app.get('/api/projects/{p}/ontology-index')
@@ -135,13 +136,15 @@ def install(app, service):
     # 前端只渲染这里的结果：能不能进、为什么、下一步点哪里，不再自己推。
     @router.get('/stage-availability')
     def stage_availability(p: str, draft_id: str | None = None):
-        return drafts.stage_state(p, draft_id)
+        with drafts.read_view() as reader:
+            return reader.stage_state(p, draft_id)
 
     @router.get('/{draft_id}')
     def get(p: str, draft_id: str,
             view: Literal['full', 'canvas', 'review'] = Query('full')):
-        return drafts.project_response(
-            drafts.get(p, draft_id, canvas=view == 'canvas'), view=view)
+        with drafts.read_view() as reader:
+            draft = reader.get(p, draft_id, canvas=view == 'canvas')
+        return drafts.project_response(draft, view=view)
 
     @router.post('/{draft_id}/commands')
     def command(p: str, draft_id: str, request: CommandRequest,
@@ -218,13 +221,15 @@ def install(app, service):
     @router.get('/{draft_id}/review-plan')
     def review_plan(p: str, draft_id: str):
         """服务端唯一裁决 safe/manual/blocked；前端只渲染，不复刻风险规则。"""
-        return drafts.review_plan(p, draft_id)
+        with drafts.read_view() as reader:
+            return reader.review_plan(p, draft_id)
 
     @router.get('/{draft_id}/publish-readiness')
     def publish_readiness(
             p: str, draft_id: str, view: str = Query('full', pattern='^(full|editing)$')):
         """只读发布清单：逐条返回未满足条件、严重级别与修复建议。"""
-        return drafts.publish_readiness(p, draft_id, editing=view == 'editing')
+        with drafts.read_view() as reader:
+            return reader.publish_readiness(p, draft_id, editing=view == 'editing')
 
     @router.get('/{draft_id}/evidence')
     def evidence(p: str, draft_id: str):

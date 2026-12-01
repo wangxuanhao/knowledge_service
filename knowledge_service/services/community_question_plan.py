@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
 
+from ..core.logging import copy_log_context
 from . import community_reports
 
 
@@ -100,7 +101,8 @@ def retrieve_subquestions(steps, retrieve, emit=None):
                     publish(number, step.query.replace(_PLATFORM, '该平台'), None, {}, 'platform_unresolved')
                     continue
                 question = step.query.replace(_PLATFORM, platform) if platform is not None else step.query
-                running[executor.submit(retrieve, question, platform)] = (number, question, platform)
+                future = executor.submit(copy_log_context().run, retrieve, question, platform)
+                running[future] = (number, question, platform)
             if running:
                 completed = next(as_completed(running))
                 publish(*running.pop(completed), completed.result())

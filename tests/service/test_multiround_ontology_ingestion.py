@@ -371,6 +371,7 @@ def test_browser_repeated_parent_and_attribute_edits_use_real_api(tmp_path, monk
             <link rel="stylesheet" href="/assets/ontology-model-workspace.css">
             <link rel="stylesheet" href="/assets/ontology-review-workspace.css"></head><body>
             <section class="ontology-model" id="tab-ontology-model"></section><script>{bootstrap}</script>
+            <script src="/assets/display-time.js"></script>
             <script src="/assets/ontology-draft-data.js"></script>
             <script src="/assets/ontology-model-workspace.js"></script>
             <script src="/assets/ontology-model.js"></script>
@@ -488,7 +489,13 @@ def test_browser_repeated_parent_and_attribute_edits_use_real_api(tmp_path, monk
         select_definition('urn:acceptance:Child')
         picker = open_type_picker()
         picker.locator('input[value="urn:acceptance:ParentA"]').uncheck()
-        picker.get_by_role('button', name='应用选择', exact=True).click()
+        with page.expect_response(lambda response: response.request.method == 'POST'
+                and urlsplit(response.url).path.endswith('/commands')) as removal:
+            picker.get_by_role('button', name='应用选择', exact=True).click()
+        assert removal.value.status == 200, removal.value.text()
+        removal_draft = removal.value.json()
+        child = next(row for row in removal_draft['ontology']['classes'] if row['id'] == 'urn:acceptance:Child')
+        assert child['parents'] == ['urn:acceptance:ParentB'], removal_draft['operations']
         page.wait_for_function('''() => !OntologyModel.S.loading && OntologyModel.S.summary.classes
             .find(c=>c.id==='urn:acceptance:Child').parents.length===1''')
         assert page.evaluate('OntologyModel.S.draft.id') != draft_id

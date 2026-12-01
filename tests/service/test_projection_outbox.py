@@ -225,7 +225,6 @@ def test_repository_put_routes_supersede_and_upsert_through_projection_store():
 
     repository = Repository.__new__(Repository)
     repository._db = Database()
-    repository._validate_record = lambda record: dict(record)
     repository._refresh_fts_record = lambda project_id, record: None
     repository.projections = RecordingProjectionStore()
 

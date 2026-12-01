@@ -3,7 +3,7 @@
   const api=factory(root);if(typeof module==='object'&&module.exports)module.exports=api;else root.EntityMindmapExplorer=api;
 })(typeof window==='object'?window:globalThis,environment=>{
   const mounted=new WeakMap(),SVG_NS='http://www.w3.org/2000/svg',RESULT_LIMIT=30;
-  const TRACE_NOTE='脑图路径，不表示关系方向，仅包含当前已加载关系';
+  const TRACE_NOTE='路径包含当前已加载的关系，箭头指向关系客体。';
   function mount({view,root,host,labelOf=value=>value||'实体',colorFor=()=> '#548e88'}){
     if(!root||!host||!view)throw new TypeError('脑图探索需要视图、容器和画布');
     mounted.get(root)?.destroy();
@@ -17,7 +17,7 @@
     const toggle=get('mindmap-toggle-overview'),overview=get('mindmap-overview'),map=get('mindmap-overview-map');
     const svgButton=get('mindmap-export-svg'),pngButton=get('mindmap-export-png'),exportStatus=get('mindmap-export-status');
     const fitButton=get('mindmap-fit-view');
-    const branchButton=get('mindmap-toggle-branches'),orientationButton=get('mindmap-toggle-orientation');
+    const layerButton=get('mindmap-expand-layer'),branchButton=get('mindmap-toggle-branches'),orientationButton=get('mindmap-toggle-orientation');
     const fullscreenButton=get('mindmap-fullscreen'),stage=get('mindmap-stage');
     const listeners=[];
     let index=null,generation=0,destroyed=false,frame=null,exporting=false,hasTrace=false;
@@ -63,9 +63,11 @@
       return false;
     }
     function syncBranches(){
+      const folded=hasFoldedBranches();
+      if(layerButton)layerButton.disabled=!folded;
       if(!branchButton)return;
       branchButton.disabled=!index?.edges.length;
-      const label=branchButton.disabled||hasFoldedBranches()?'展开全部':'收起全部';
+      const label=branchButton.disabled||folded?'展开全部':'收起全部';
       if(branchButton.textContent!==label)text(branchButton,label);
     }
     function setFullscreen(active){
@@ -148,14 +150,21 @@
         const item=element('li','mindmap-trace-step');
         if(i){
           const edge=edges.get(path.edgeIds[i-1]);
-          item.append(element('span','mindmap-trace-relation','关系：'+(edge?.predicate?label(edge.predicate):'未标注关系')));
+          const predicate=edge?.predicate?label(edge.predicate):'未标注关系';
+          const direction=edge&&index.nodes.get(edge.childId).direction;
+          let relation=predicate;
+          if(direction==='incoming'||direction==='outgoing'){
+            const parent=name(index.nodes.get(edge.parentId)),child=name(index.nodes.get(edge.childId));
+            relation=direction==='incoming'?`${child} —${predicate}→ ${parent}`:`${parent} —${predicate}→ ${child}`;
+          }
+          item.append(element('span','mindmap-trace-relation',relation));
         }
         item.append(element('span','mindmap-trace-node',name(node)));
         item.append(element('span','mindmap-trace-meta',label(node.type)+' · ID '+String(node.entityId??'—')));
         fragment.append(item);
       });
       tracePath?.replaceChildren(fragment);
-      text(traceStatus,'脑图路径，不表示关系方向 · '+path.edgeIds.length+' 条关系'+(path.edgeIds.length?'':'（起点与终点相同）'));
+      text(traceStatus,path.edgeIds.length?`路径包含 ${path.edgeIds.length} 条关系 · 箭头指向关系客体`:'起点与终点相同');
       syncButtons();scheduleOverview();
     }
     function drawOverview(){
@@ -249,6 +258,7 @@
     });
     listen(svgButton,'click',()=>download('svg'));listen(pngButton,'click',()=>download('png'));
     listen(fitButton,'click',()=>view.fit());
+    listen(layerButton,'click',()=>{view.expandLayer();syncBranches();});
     listen(branchButton,'click',()=>{view.setAllExpanded(hasFoldedBranches());syncBranches();});
     listen(orientationButton,'click',()=>{view.toggleOrientation();syncButtons();});
     listen(fullscreenButton,'click',()=>setFullscreen(!stage?.classList.contains('is-mindmap-fullscreen')));

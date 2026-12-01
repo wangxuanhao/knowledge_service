@@ -103,11 +103,15 @@ class EntityExpansionRetrievalTest(TestCase):
 
 
 class EntityExpansionServiceTest(TestCase):
+    def setUp(self):
+        self.enterContext(patch('knowledge_service.services.llm_models.LLMModels', return_value=None))
+
     def test_search_scope_is_used_to_resolve_entity_mentions_and_public_path(self):
         from knowledge_service.services.service import KnowledgeService
         from knowledge_service.repository.scoped_reads import ScopedReads
         turtle = '@prefix owl: <http://www.w3.org/2002/07/owl#> . <urn:Platform> a owl:Class .'
-        repository = SimpleNamespace(list_ontologies=lambda _: [{'id': 'published', 'turtle': turtle}])
+        repository = SimpleNamespace(ontology_version_signature=lambda _: ('published',),
+                                     get_ontology=lambda _: {'turtle': turtle})
         service = KnowledgeService(repository, SimpleNamespace(identity='test', semantic=False))
         scope = {'applicability': {'platforms': {'mode': 'specific', 'values': ['美团']}}, 'valid_at': '2025-01-01'}
         entity = {**row('meituan'), 'text': '美团', 'matched_name': '美团', 'match_kind': 'name'}
@@ -121,7 +125,9 @@ class EntityExpansionServiceTest(TestCase):
         from knowledge_service.services.service import KnowledgeService
         from knowledge_service.repository.scoped_reads import ScopedReads
         turtle = '@prefix owl: <http://www.w3.org/2002/07/owl#> . <urn:Platform> a owl:Class .'
-        service = KnowledgeService(SimpleNamespace(list_ontologies=lambda _: [{'id': 'o', 'turtle': turtle}]), SimpleNamespace())
+        repository = SimpleNamespace(ontology_version_signature=lambda _: ('published',),
+                                     get_ontology=lambda _: {'turtle': turtle})
+        service = KnowledgeService(repository, SimpleNamespace())
         with patch.object(ScopedReads, 'mentioned_entities', return_value=[]) as mentions, patch(
                 'knowledge_service.services.service.utc_now', return_value='2026-10-27T00:00:00Z'):
             service.ontology_expansion('p', '美团', True, scope={})

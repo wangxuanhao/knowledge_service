@@ -3,6 +3,7 @@ import pytest
 from ontology_seed import seed_ontology
 from knowledge_service.services.ontology import Ontology
 from knowledge_service.api import create_app
+from knowledge_service.domain.search_projection import PROJECTION_SCHEMA_VERSIONS
 from knowledge_service.integrations.embeddings import HashingEncoder
 from knowledge_service.core.config import load_environment
 from keyword_index_fixture import install_keyword_store
@@ -227,7 +228,7 @@ def test_linked_explore_rejects_mixed_native_frames_and_preserves_blank_graph(tm
             changes.append(repo.put_record(project,revised,expected_version=old['version']))
             # The index really catches up before RetrievalEngine selects it.
             ready_linked_index(service,project,monkeypatch,native_calls)
-            assert repo.projections.search_index(project,3)['watermark']>before
+            assert repo.projections.search_index(project, PROJECTION_SCHEMA_VERSIONS['milvus'])['watermark'] > before
             return rows
 
         monkeypatch.setattr(service,'scoped',rewrite_after_preload)

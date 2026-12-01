@@ -26,6 +26,19 @@ class SourceStore:
         marks = ','.join('?' for _ in value)
         self.repo._db.execute(f'INSERT INTO {table} ({fields}) VALUES ({marks}) {conflict}', tuple(value.values()))
 
+    def _insert_cloned_rows(self, table, rows, copy_row):
+        if not rows:
+            return
+        fields = ','.join(rows[0])
+        marks = '(' + ','.join('?' for _ in rows[0]) + ')'
+        # Bound the parameter count and the amount of data sent at once.
+        batch_size = 256
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start:start+batch_size]
+            params = tuple(value for row in batch for value in copy_row(row).values())
+            self.repo._db.execute(
+                f'INSERT INTO {table} ({fields}) VALUES ' + ','.join([marks] * len(batch)), params)
+
     def register_object(self, obj):
         """Register already durable bytes using application DML under the GC lock."""
         with self.publication_guard():
@@ -62,16 +75,22 @@ class SourceStore:
                 self._insert('source_assets',dict(id=value['id'],project_id=project_id,document_version_id=version_id,source_object_id=asset_obj['id'] if asset_obj else None,original_path=value.get('original_path',value.get('url','')),resolved_path=value.get('resolved_path',''),alt_text=value.get('alt',''),width=value.get('width'),height=value.get('height'),status=value['status'],kind=value['kind'],source_start_line=value.get('source_start_line'),source_end_line=value.get('source_end_line'),provenance=encode(value.get('provenance',{}))))
         return self.get_version(project_id, version_id)
 
-    def get_version(self, project_id, version_id, *, chunk_version_id=None):
+    def get_version_header(self, project_id, version_id):
         with self.repo._lock:
             row=self.repo._db.execute('SELECT v.*,o.storage_key,o.mime_type,o.sha256 FROM source_document_versions v JOIN source_objects o ON o.id=v.source_object_id WHERE v.project_id=? AND v.id=?',(project_id,version_id)).fetchone()
             if row is None: raise KeyError('Source version not found')
             result=dict(row)
             result['parser_metadata']=json.loads(result['parser_metadata'])
+            return result
+
+    def get_version(self, project_id, version_id, *, chunk_version_id=None, include_chunks=True):
+        with self.repo._lock:
+            result=self.get_version_header(project_id,version_id)
             result['blocks']=self._list('parsed_blocks',project_id,version_id,'ordinal')
             result['assets']=self._list('source_assets',project_id,version_id,'id')
             result['assets'].sort(key=lambda a:(a.get('provenance',{}).get('source_image_ordinal',1_000_000),a.get('source_start_line') or 0,a['id']))
-            result['chunks']=self._version_chunks(project_id,version_id,chunk_version_id)
+            if include_chunks:
+                result['chunks']=self._version_chunks(project_id,version_id,chunk_version_id)
             return result
 
     def clone_version(self,project_id,version_id,document_id,*,original_name=None):
@@ -120,17 +139,22 @@ class SourceStore:
                 version=self.repo._db.execute('SELECT COALESCE(MAX(version),0)+1 AS n FROM source_document_versions WHERE project_id=? AND document_id=?',(project_id,document_id)).fetchone()['n'])
             for before,after in mapping.items():version['rendered_html']=version['rendered_html'].replace(before,after)
             self._insert('source_document_versions',version)
-            for table,key in tables:
-                for row in copies[table]:self._insert(table,copy_row(row))
-            return self.get_version(project_id,identifier),mapping
+            for table, _ in tables:
+                self._insert_cloned_rows(table,copies[table],copy_row)
+            return identifier,mapping
 
     def _version_chunks(self,project_id,version_id,chunk_version_id=None):
-        """Read one successful result for this source, with an optional pinned fragment."""
+        """Read the latest successful output or a retained parsed-text fallback."""
+        # The composite project/version lookup is unique. Fetch that row before
+        # evaluating its JSON payload so other versions aren't read for each span.
         rows=self.repo._db.execute('''WITH mapped AS (
                 SELECT s.*,r.id AS record_id,r.payload AS record_payload,r.version,
-                    r.payload::jsonb#>>'{metadata,run_id}' AS run_id
-                FROM chunk_source_spans s JOIN record_versions r
-                  ON r.project_id=s.project_id AND r.version_id=s.chunk_version_id
+                    r.payload::jsonb#>>'{metadata,run_id}' AS run_id,
+                    r.payload::jsonb#>>'{metadata,retained_after_extraction_failure}' = 'true' AS retained_text
+                FROM chunk_source_spans s JOIN LATERAL (
+                  SELECT id,payload,version FROM record_versions
+                  WHERE project_id=s.project_id AND version_id=s.chunk_version_id LIMIT 1
+                ) r ON TRUE
                 WHERE s.project_id=? AND s.document_version_id=?
                   AND r.payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true'
             ), latest_run AS (
@@ -138,10 +162,12 @@ class SourceStore:
                   ON receipt.project_id=run.project_id AND receipt.version_id=run.document_version_id
                 JOIN source_document_versions source ON source.project_id=run.project_id
                   AND source.document_id=run.document_id AND source.id=?
-                WHERE run.project_id=? AND run.status='completed'
+                WHERE run.project_id=?
+                  AND (run.status='completed' OR (run.status='failed' AND EXISTS (
+                      SELECT 1 FROM mapped WHERE mapped.run_id=run.id AND mapped.retained_text)))
                   AND (receipt.payload::jsonb#>>'{metadata,source_document_version_id}'=?
                        OR EXISTS (SELECT 1 FROM mapped WHERE mapped.run_id=run.id))
-                ORDER BY run.created_at DESC,run.id DESC LIMIT 1
+                ORDER BY (run.status='completed') DESC,run.created_at DESC,run.id DESC LIMIT 1
             ), ranked AS (
                 SELECT mapped.*,dense_rank() OVER (
                     PARTITION BY record_id ORDER BY
@@ -150,7 +176,8 @@ class SourceStore:
                 FROM mapped LEFT JOIN ingest_runs run
                   ON run.project_id=mapped.project_id AND run.id=mapped.run_id
                 WHERE mapped.run_id IS NOT DISTINCT FROM (SELECT id FROM latest_run)
-                   OR (chunk_version_id=? AND (mapped.run_id IS NULL OR run.status='completed'))
+                   OR (chunk_version_id=? AND (mapped.run_id IS NULL OR run.status='completed'
+                       OR (run.status='failed' AND mapped.retained_text)))
             )
             SELECT * FROM ranked WHERE position=1 ORDER BY record_id,ordinal''',
             (project_id,version_id,version_id,project_id,version_id,chunk_version_id,chunk_version_id)).fetchall()
@@ -159,7 +186,7 @@ class SourceStore:
             item=dict(row)
             payload=json.loads(item.pop('record_payload'))
             record_id=item.pop('record_id')
-            for key in ('version','run_id','position'):
+            for key in ('version','run_id','position','retained_text'):
                 item.pop(key)
             identity=item['chunk_version_id']
             item['payload']=json.loads(item['payload'])
@@ -211,8 +238,8 @@ class SourceStore:
                 else: self._insert('chunk_source_spans',value)
 
     def locate(self, project_id, version_id, chunk_version_id=None, assertion_id=None):
-        version=self.get_version(project_id,version_id)
         with self.repo._lock:
+            self.get_version_header(project_id,version_id)
             if assertion_id and not chunk_version_id:
                 assertion=self.repo._db.execute('SELECT chunk_id,document_version_id FROM assertions WHERE project_id=? AND id=?',(project_id,assertion_id)).fetchone()
                 if assertion:
@@ -240,7 +267,8 @@ class SourceStore:
                     segments_by_id[row['id']]=dict(row)
             boxes=[boxes_by_id[s['ocr_block_id']] for s in spans if s['ocr_block_id'] in boxes_by_id]
             segments=[segments_by_id[s['asr_segment_id']] for s in spans if s.get('asr_segment_id') in segments_by_id]
-            return focus_source_location(dict(status='available' if spans else 'mapping_unavailable',code=None if spans else 'source_mapping_unavailable',document_version_id=version_id,spans=spans,blocks=version['blocks'],tab='reading'),boxes=boxes,segments=segments)
+            blocks=self._list('parsed_blocks',project_id,version_id,'ordinal')
+            return focus_source_location(dict(status='available' if spans else 'mapping_unavailable',code=None if spans else 'source_mapping_unavailable',document_version_id=version_id,spans=spans,blocks=blocks,tab='reading'),boxes=boxes,segments=segments)
 
     def asr_runs(self, project_id, version_id, asset_id):
         self.get_asset(project_id,version_id,asset_id)

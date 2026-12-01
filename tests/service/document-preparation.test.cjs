@@ -1,6 +1,6 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {createSession,progressLabel,applyFields,sourceLabel}=require('../../knowledge_service/web/document-preparation.js');
+const {createSession,progressLabel,applyFields,sourceLabel,previewText}=require('../../knowledge_service/web/document-preparation.js');
 
 test('upload and configuration never start parsing; only explicit parse does',async()=>{
   const calls=[];
@@ -24,6 +24,38 @@ test('late upload response cannot enter a cleared project draft',async()=>{
   const pending=session.upload(new Blob(['a']),'a.md');
   await new Promise(r=>setImmediate(r));session.dispose();finish({id:'a',status:'staged'});
   await pending;assert.equal(session.snapshot().items.length,0);
+});
+
+test('an old progress response cannot hide an appended upload or undo selected parsing',async()=>{
+  const first={id:'first',status:'running',metadata_version:1};
+  const second={id:'second',status:'staged',metadata_version:1};
+  const third={id:'third',status:'staged',metadata_version:1};
+  const base={id:'s',items:[first,second]};
+  let finishRead, current=base;
+  const session=createSession({project:'p',request:async(path,body,method)=>{
+    if(path.endsWith('/preparations'))return structuredClone(base);
+    if(path.endsWith('/files'))return third;
+    if(path.endsWith('/parse')){
+      assert.deepEqual(body.item_ids,['third']);
+      assert.deepEqual(body.versions,{third:1});
+      current={id:'s',items:[first,second,{...third,status:'queued'}]};
+      return current;
+    }
+    assert.equal(method,'GET');
+    if(finishRead)return current;
+    return new Promise(resolve=>{finishRead=resolve;});
+  }});
+  await session.ensure();
+  const stale=session.restore();
+  await new Promise(resolve=>setImmediate(resolve));
+  await session.upload(new Blob(['third']),'third.md');
+  await session.parse(['third']);
+  const expected=current.items.map(item=>[item.id,item.status]);
+  finishRead(base);
+  assert.deepEqual((await stale).items.map(item=>[item.id,item.status]),expected);
+  assert.deepEqual(session.snapshot().items.map(item=>[item.id,item.status]),expected);
+  current={id:'s',items:[{...first,status:'completed'},second,{...third,status:'running'}]};
+  assert.deepEqual(await session.restore(),current);
 });
 
 test('bulk fill preserves existing platform; explicit overwrite touches only enabled fields',()=>{
@@ -77,6 +109,13 @@ test('slice source labels show real pages and media times only when available',(
   assert.match(sourceLabel({source_spans:[{payload:{page_no:3}}]}),/3.*页/);
   assert.match(sourceLabel({metadata:{start_ms:1000,end_ms:8500}}),/00:01.*00:08/);
   assert.equal(sourceLabel({metadata:{}}),'');
+});
+
+test('saved video previews render the transcript without model-generated symbols',()=>{
+  const saved='🎼第一句。😊\n👏第二句！\n❓';
+  assert.equal(previewText(saved,'rules.MP4'),'第一句。\n第二句！');
+  assert.equal(previewText(saved,'rules.webm'),'第一句。\n第二句！');
+  assert.equal(previewText(saved,'rules.md'),saved);
 });
 
 test('editing preserves the version seen when opening the form despite later polling',async()=>{

@@ -1,6 +1,7 @@
 import time
 from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 
 from knowledge_service.api import create_app
@@ -59,6 +60,65 @@ def test_global_job_list_reads_only_latest_receipts(tmp_path, monkeypatch):
     assert scoped.status_code == 200
     expected = [{**jobs[0], 'status': 'running'}, *jobs[3::3]]
     assert scoped.json() == {'jobs': expected[::-1]}
+
+
+def test_startup_recovers_legacy_jobs_and_only_transfers_retained_upload_paths(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'startup-jobs')
+    legacy = {'id': 'legacy', 'kind': 'ingest', 'status': 'running', 'logs': ['old log']}
+    retained = {'id': 'retained', 'kind': 'ingest_upload', 'status': 'failed',
+                'payload': {'staged': {'path': 'retain.md'}}}
+    finished = {**retained, 'id': 'finished', 'status': 'completed',
+                'payload': {'staged': {'path': 'remove.md'}}, 'logs': ['large receipt' * 2000]}
+    for job in (legacy, retained, finished):
+        repo.save_artifact('job', job)
+    list_artifacts = Repository.list_artifacts
+
+    def reject_full_job_read(repository, kind, *args, **kwargs):
+        assert kind != 'job', 'startup loaded full job receipts'
+        return list_artifacts(repository, kind, *args, **kwargs)
+
+    monkeypatch.setattr(Repository, 'list_artifacts', reject_full_job_read)
+    app = create_app(tmp_path / 'startup-jobs', encoder=HashingEncoder())
+    paths = []
+    monkeypatch.setattr(app.state.jobs, 'start', lambda: None)
+    monkeypatch.setattr(app.state.document_uploads, 'cleanup_old',
+                        lambda *, protected_paths: paths.extend(protected_paths))
+
+    with TestClient(app) as client:
+        assert client.get('/livez').status_code == 200
+
+    recovered = repo.get_artifact('job', 'legacy')
+    assert recovered['status'] == 'interrupted'
+    assert recovered['logs'] == legacy['logs']
+    assert recovered['updated_at'] and recovered['error']
+    assert paths == ['retain.md']
+    assert repo.get_artifact('job', 'retained') == retained
+    assert repo.get_artifact('job', 'finished') == finished
+
+
+def test_startup_failure_stops_started_workers_and_closes_repository(tmp_path, monkeypatch):
+    app = create_app(tmp_path / 'startup-failure', encoder=HashingEncoder())
+
+    def fail_start():
+        raise RuntimeError('preparation startup failed')
+
+    monkeypatch.setattr(app.state.preparation_runner, 'start', fail_start)
+    try:
+        with pytest.raises(RuntimeError, match='preparation startup failed'), TestClient(app):
+            pytest.fail('the application started')
+        assert app.state.jobs.stopped.is_set()
+        assert app.state.community_refresh.stop.is_set()
+        assert app.state.projection_worker.thread is None
+        assert app.state.service.repository.closed
+    finally:
+        if not app.state.service.repository.closed:
+            app.state.ingest_batch_runner.close()
+            app.state.preparation_runner.close()
+            app.state.community_refresh.close()
+            app.state.jobs.close()
+            app.state.ontology_sync.close()
+            app.state.projection_worker.close()
+            app.state.neo4j.close()
 
 
 def test_new_worker_recovers_persisted_queued_input(tmp_path):

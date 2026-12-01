@@ -105,6 +105,147 @@ def _scope_entity(candidate_id):
     return {'id': candidate_id, 'kind': 'entity', 'text': candidate_id, 'proposed_type': '企业客户'}
 
 
+def test_intake_receipt_reuses_current_preview_and_replays_same_body(tmp_path, monkeypatch):
+    from knowledge_service.services.ontology_intake import OntologyIntake
+
+    app, repo, project, path = _setup(tmp_path)
+    _scoped_source(repo, project, 'receipt-source', [_scope_entity('receipt-candidate')])
+    calls = []
+    plan = OntologyIntake._plan
+
+    def observed(self, *args, **kwargs):
+        calls.append(True)
+        return plan(self, *args, **kwargs)
+
+    monkeypatch.setattr(OntologyIntake, '_plan', observed)
+    with TestClient(app) as client:
+        body = _request('receipt-candidate')
+        preview = client.post(path + '/selection-preview', json=body).json()
+        confirmation = {**body, 'idempotency_key': 'receipt-only',
+                        'source_fingerprint': preview['source_fingerprint'],
+                        'preview_fingerprint': preview['preview_fingerprint']}
+        url = path + '/add-selection?view=receipt'
+        first = client.post(url, json=confirmation)
+        retry = client.post(url, json=confirmation)
+
+    assert first.status_code == retry.status_code == 200
+    assert first.json() == retry.json()
+    assert set(first.json()) == {'draft', 'receipt'}
+    assert len(calls) == 1
+
+
+def test_prepared_intake_rechecks_source_and_rolls_back_after_assertion_changes(tmp_path):
+    app, repo, project, path = _setup(tmp_path)
+    _scoped_source(repo, project, 'fresh-source', [_scope_entity('changed-candidate')])
+    body = _request('changed-candidate')
+    with TestClient(app) as client:
+        preview = client.post(path + '/selection-preview', json=body).json()
+        assert preview['can_add']
+        row = repo.get_assertion(project, 'changed-candidate')
+        repo.transition_assertion(project, row['id'], row['decision_version'],
+                                  'rejected', 'candidate removed after preview', 'tester')
+        result = client.post(path + '/add-selection?view=receipt', json={
+            **body, 'idempotency_key': 'changed-source',
+            'source_fingerprint': preview['source_fingerprint'],
+            'preview_fingerprint': preview['preview_fingerprint'],
+        })
+        assert result.status_code == 409, result.text
+        assert not app.state.ontology_drafts.store.list(project)
+        assert not repo.list_intake_runs(project)
+
+
+def test_intake_consolidates_types_before_draft_and_reuses_alias_on_next_batch(tmp_path, monkeypatch):
+    app, repo, project, path = _setup(tmp_path)
+    _scoped_source(repo, project, 'terms-a', [
+        {'id': 'range-a', 'kind': 'entity', 'text': '大件商品', 'proposed_type': '商品类目'},
+        {'id': 'range-b', 'kind': 'entity', 'text': '生鲜', 'proposed_type': '商品类别'},
+        {'id': 'product', 'kind': 'entity', 'text': '空调', 'proposed_type': '商品'},
+        {'id': 'linked-a', 'kind': 'relation', 'subject_id': 'product', 'object_id': 'range-a',
+         'proposed_type': '属于类目'},
+        {'id': 'linked-b', 'kind': 'relation', 'subject_id': 'product', 'object_id': 'range-b',
+         'proposed_type': '归入类别'},
+        {'id': 'reverse', 'kind': 'relation', 'subject_id': 'range-a', 'object_id': 'product',
+         'proposed_type': '包含商品'},
+    ])
+    import json
+    import httpx
+    from knowledge_service.core.llm_config import LLMConfig
+    from knowledge_service.services import intake_vocabulary
+
+    calls = []
+
+    def model_reply(request):
+        vocabulary = json.loads(json.loads(request.content)['messages'][-1]['content'])
+        calls.append(vocabulary)
+        ids = {row['术语']: row['id'] for row in vocabulary['术语']}
+        primary, alias = ('商品类目', '商品类别') if vocabulary['种类'] == 'class' else ('属于类目', '归入类别')
+        content = json.dumps({'groups': [{'primary': ids[primary], 'aliases': [ids[alias]]}]})
+        return httpx.Response(200, json={'choices': [{'message': {'content': content}}]})
+
+    monkeypatch.setattr(app.state.service.llm_models, 'resolve', lambda: LLMConfig(
+        base_url='https://example.invalid', api_key='test', model='test'))
+    monkeypatch.setattr(intake_vocabulary, 'external_client', lambda *args, **kwargs:
+                        httpx.Client(transport=httpx.MockTransport(model_reply)))
+    client = TestClient(app)
+    request = {'candidate_ids': ['range-a', 'range-b', 'product', 'linked-a', 'linked-b', 'reverse'],
+               'expected_ontology_id': None, 'create_new_draft': True}
+    preview_response = client.post(path + '/selection-preview', json=request)
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
+    creates = [change['after']['kind'] for change in preview['suggestions'] if change['action'] == 'create_term']
+    assert sorted(creates) == ['class', 'class', 'relation', 'relation']
+    assert preview['can_add']
+    assert {fact['id'] for fact in preview['associated_fact_scope']} == set(request['candidate_ids'])
+    assert len(calls) == 2
+    relation_group = next(group for group in preview['normalized_types'] if group['kind'] == 'relation')
+    separated_response = client.post(path + '/selection-preview', json={
+        **request, 'separate_type_keys': relation_group['separable_keys']})
+    assert separated_response.status_code == 200, separated_response.text
+    separated = separated_response.json()
+    assert len(separated['associated_fact_scope']) == len(preview['associated_fact_scope'])
+    assert separated['can_add']
+    assert [group['kind'] for group in separated['normalized_types']] == ['class']
+    assert len(calls) == 4
+    confirmation = {**request, **{key: preview[key] for key in (
+        'source_fingerprint', 'preview_fingerprint')}, 'idempotency_key': 'alias-batch-a'}
+    invalid = client.post(path + '/add-selection', json={
+        **confirmation, 'preview_fingerprint': preview['preview_fingerprint'].split('.')[0]})
+    assert invalid.status_code == 409, invalid.text
+    assert not repo.list_intake_runs(project)
+    saved_response = client.post(path + '/add-selection', json=confirmation)
+    assert saved_response.status_code == 200, saved_response.text
+    assert len(calls) == 4
+    saved = saved_response.json()
+    run = repo.get_discovery_run(project, saved['receipt']['run_id'])
+    assert run['mappings']['entity_types']['商品类别'] == run['mappings']['entity_types']['商品类目']
+    assert run['mappings']['entity_types']['商品'] != run['mappings']['entity_types']['商品类目']
+    assert run['mappings']['relation_types']['归入类别'] == run['mappings']['relation_types']['属于类目']
+    assert run['mappings']['relation_types']['包含商品'] != run['mappings']['relation_types']['属于类目']
+    create = next(operation for operation in saved['draft']['operations']
+                  if operation['action'] == 'create_term'
+                  and operation['target_iri'] == run['mappings']['entity_types']['商品类目'])
+    assert {'candidate:range-a', 'candidate:range-b'} <= set(create['evidence'])
+
+    _scoped_source(repo, project, 'terms-b', [
+        {'id': 'range-c', 'kind': 'entity', 'text': '家电', 'proposed_type': '商品类别'},
+    ])
+    monkeypatch.setattr(app.state.service.llm_models, 'resolve', LLMConfig)
+    next_request = {
+        'candidate_ids': ['range-c'], 'expected_ontology_id': None,
+        'target_draft_id': saved['receipt']['draft_id'], 'expected_revision': saved['receipt']['revision']}
+    response = client.post(path + '/selection-preview', json=next_request)
+    assert response.status_code == 200, response.text
+    later = response.json()
+    assert later['can_add']
+    assert not any(change['action'] == 'create_term' for change in later['suggestions'])
+    assert later['new'][0]['target_iri'] == run['mappings']['entity_types']['商品类目']
+    response = client.post(path + '/add-selection', json={
+        **next_request, **{key: later[key] for key in ('source_fingerprint', 'preview_fingerprint')},
+        'idempotency_key': 'alias-batch-b'})
+    assert response.status_code == 200, response.text
+    assert response.json()['receipt']['structure'] == {'added': 0, 'reused': 1}
+
+
 def _scope_batch(repo, project, candidate_id, *, replayed=False):
     store = repo.ingest_batches
     batch = store.create_batch(project, {'extraction_mode': 'discovery'})
@@ -435,6 +576,16 @@ def test_discovery_publishes_verified_effective_date_on_the_shanghai_boundary(tm
         relation = relations[0]
         assert relation['valid_from'] == fact_start
         assert relation['metadata']['effective_time_source'] == 'extracted'
+        stored = app.state.service.repository
+        endpoints = repo.current_records(p, kinds=['entity'])
+        versions = [item['version_id'] for item in [*endpoints, relation]]
+        events = stored._db.execute(
+            '''SELECT operation,version_id FROM projection_outbox
+               WHERE project_id=? AND version_id=ANY(?::text[]) ORDER BY seq''',
+            (p, versions)).fetchall()
+        assert [event['operation'] for event in events] == ['upsert'] * len(versions)
+        assert {event['version_id'] for event in events[:-1]} == set(versions[:-1])
+        assert events[-1]['version_id'] == relation['version_id']
         scoped = ScopedReads(app.state.service.repository)
         assert scoped.by_ids(p, {'valid_at': '2024-02-03T00:00:00+08:00', 'include_unknown': False},
                              [relation['id']])
@@ -464,6 +615,15 @@ def test_composite_publication_applies_only_selected_approved_batches(tmp_path):
         assert accepted['status'] == 'accepted'
         assert accepted['canonical_record_id'] == facts[0]['id']
         assert facts[0].get('source_id') is None
+        stored = app.state.service.repository
+        events = stored._db.execute(
+            '''SELECT operation FROM projection_outbox
+               WHERE project_id=? AND version_id=? ORDER BY seq''',
+            (p, facts[0]['version_id'])).fetchall()
+        assert [event['operation'] for event in events] == ['upsert']
+        mappings = stored.list_record_version_assertions(
+            p, record_version_id=facts[0]['version_id'])
+        assert [mapping['assertion_id'] for mapping in mappings] == ['candidate-1']
         from knowledge_service.repository.page_reads import PageReads
         source = PageReads(repo).sources(p, {}, document_id='doc-1')['documents'][0]
         assert source['derived_breakdown']['entity'] == 1
@@ -582,7 +742,7 @@ def test_uploaded_markdown_candidates_reach_the_formal_knowledge_ledger(tmp_path
             assert evidence.json()['integrity']['source_hash_status'] == 'matched'
 
 
-def test_appending_same_draft_dependencies_publishes_each_entity_once(tmp_path):
+def test_appending_same_draft_dependencies_publishes_each_entity_once(tmp_path, monkeypatch):
     app, repo, p, path = _setup(tmp_path)
     document = repo.get_record(p, 'doc-1')
     changed = _record_payload(document)
@@ -590,13 +750,15 @@ def test_appending_same_draft_dependencies_publishes_each_entity_once(tmp_path):
         {'id': 'next-entity', 'kind': 'entity', 'text': '新增门店', 'proposed_type': '门店'},
         {'id': 'next-relation', 'kind': 'relation', 'proposed_type': '经营',
          'subject_id': 'candidate-1', 'object_id': 'next-entity'},
+        {'id': 'reverse-relation', 'kind': 'relation', 'proposed_type': '服务',
+         'subject_id': 'next-entity', 'object_id': 'candidate-1'},
     ])
     repo.put_record(p, changed, expected_version=document['version'])
     with TestClient(app) as client:
         first, _ = _add(client, path, _request(), 'first-entity')
         request = _request(create_new_draft=False, target_draft_id=first['draft']['id'],
             expected_revision=first['draft']['revision'])
-        request['candidate_ids'] = ['candidate-1', 'next-entity', 'next-relation']
+        request['candidate_ids'] = ['candidate-1', 'next-entity', 'next-relation', 'reverse-relation']
         second, frozen = _add(client, path, request, 'append-with-owner')
         replay = client.post(path + '/add-selection', json=frozen)
         assert replay.status_code == 200, replay.text
@@ -606,13 +768,61 @@ def test_appending_same_draft_dependencies_publishes_each_entity_once(tmp_path):
             second['draft']['id'], second['draft']['revision'])
         assert 'associated_fact_scope' not in recovered
         assert len(app.state.ontology_drafts.store.list(p)) == 1
-        _publish(app.state.ontology_drafts, repo, p, second['draft'])
+        database = app.state.service.repository._db
+        execute = database.execute
+        assertion_updates = []
+        record_writes = []
+        key_writes = []
+        event_writes = []
+        mapping_writes = []
+        extra_publish_reads = []
+        reject_mapping = True
+
+        def observed(sql, params=()):
+            sql_text = ' '.join(sql.split())
+            if (database.in_transaction and 'FROM record_versions WHERE project_id=? AND superseded_at IS NULL AND read_kind IN' in sql_text
+                    and tuple(params) == (p, 'entity', 'relation', 'attribute')):
+                extra_publish_reads.append(sql)
+            if 'UPDATE assertions' in sql_text:
+                assertion_updates.append(sql)
+            if 'INSERT INTO record_versions' in sql_text:
+                record_writes.append(sql)
+            if 'INSERT INTO fact_keys' in sql_text:
+                key_writes.append(sql)
+            if 'INSERT INTO assertion_events' in sql_text:
+                event_writes.append(sql)
+            if 'INSERT INTO record_version_assertions' in sql_text:
+                mapping_writes.append(sql)
+                if reject_mapping:
+                    raise RuntimeError('forced mapping write failure')
+            return execute(sql, params)
+
+        monkeypatch.setattr(database, 'execute', observed)
+        drafts = app.state.ontology_drafts
+        with pytest.raises(RuntimeError, match='forced mapping write failure'):
+            _publish(drafts, repo, p, second['draft'])
+        assert repo.current_ontology_id(p) is None
+        assert not repo.current_records(p, kinds=['entity', 'relation'])
+        assert all(repo.get_assertion(p, candidate)['status'] == 'pending'
+                   for candidate in request['candidate_ids'])
+        assert all(event['to_status'] != 'accepted' for event in repo.list_assertion_events(p))
+        for statements in (assertion_updates, record_writes, key_writes, event_writes, mapping_writes, extra_publish_reads):
+            statements.clear()
+        reject_mapping = False
+        reviewed = drafts.get(p, second['draft']['id'])
+        drafts.publish(p, reviewed['id'], reviewed['revision'], reviewed['base_ontology_id'],
+                       reviewed['validation_fingerprint'], [], 'publish-once', 'publisher', '统一写入验收')
+        assert len(assertion_updates) == 1
+        assert len(event_writes) == len(mapping_writes) == 1
+        assert len(record_writes) == len(key_writes) == 1
+        assert extra_publish_reads == []
         facts = repo.current_records(p, kinds=['entity', 'relation'])
         entities = [fact for fact in facts if fact['kind'] == 'entity']
         relations = [fact for fact in facts if fact['kind'] == 'relation']
-        assert len(entities) == 2 and len(relations) == 1
-        assert len({fact['id'] for fact in facts}) == 3
-        assert {relations[0]['subject_id'], relations[0]['object_id']} == {fact['id'] for fact in entities}
+        assert len(entities) == len(relations) == 2
+        assert len({fact['id'] for fact in facts}) == 4
+        assert all({relation['subject_id'], relation['object_id']} == {fact['id'] for fact in entities}
+                   for relation in relations)
         assert {run['status'] for run in repo.list_intake_runs(p)} == {'published'}
         assert all(repo.get_assertion(p, candidate)['status'] == 'accepted'
                    for candidate in request['candidate_ids'])

@@ -134,17 +134,28 @@ def check_canvas_link(page, width):
     before = page.evaluate(camera)
     style = """e => {
         const css = getComputedStyle(e);
-        return [css.fontSize, css.fontWeight, css.color, css.backgroundColor, e.getBoundingClientRect().height];
+        return {fontSize: css.fontSize, fontWeight: css.fontWeight, color: css.color,
+          background: css.backgroundColor, border: css.borderColor,
+          radius: css.borderRadius, padding: css.padding, height: e.getBoundingClientRect().height};
     }"""
-    assert parent_button.evaluate(style) == button.evaluate(style)
+    rest = parent_button.evaluate(style)
+    toolbar = stage.locator('.om-canvas-bar')
+    for label in ['新增关联关系', '适应画布', '重新布局']:
+        measured = toolbar.get_by_role('button', name=label, exact=True).evaluate(style)
+        assert measured == rest, (label, rest, measured)
+    assert rest['height'] >= 34
     assert parent_button.is_enabled()
     button.click()
+    assert button.get_attribute('aria-pressed') == 'true'
+    assert button.evaluate(style)['background'] != rest['background']
     assert page.evaluate('linkTaps') == [], 'using the toolbar must not tap the class under the button'
     assert page.evaluate('OntologyModel.S.selected') is None, 'launching relation creation must not select a class'
     assert page.evaluate(camera) == before, 'launching relation creation must preserve the canvas view'
 
     confirm = stage.locator('.om-canvas-confirm')
     assert confirm.is_visible() and '点选起点' in confirm.inner_text()
+    box = confirm.bounding_box()
+    assert box['y'] + box['height'] <= toolbar.bounding_box()['y']
     assert int(confirm.locator('h3').evaluate('e=>parseFloat(getComputedStyle(e).fontSize)')) >= 16
 
     def tap(iri):
@@ -266,6 +277,15 @@ def check_dense_views(page, width):
       const last = card.lastElementChild.getBoundingClientRect();
       return last.bottom <= box.bottom - 4;
     })'''), 'all card contents fit inside their own grid row'
+    first = cards.locator('.om-type-card.om-type-class').first
+    expected = first.locator('.om-type-card-title').inner_text()
+    description = first.locator('.om-type-description').bounding_box()
+    page.mouse.click(description['x'] + 8, description['y'] + description['height'] / 2)
+    inspector = page.get_by_role('complementary', name='定义详情', exact=True)
+    assert inspector.is_visible()
+    assert expected in inspector.locator('#om-detail-host').inner_text()
+    selected = page.evaluate('OntologyModel.S.selected')
+    inspector.get_by_role('button', name='关闭定义详情', exact=True).click()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     cards.screenshot(path=str(OUTPUT / f'term-cards-{width}.png'))
     page.get_by_role('button', name='继承层级', exact=True).click()
@@ -273,6 +293,26 @@ def check_dense_views(page, width):
     assert page.locator('.om-canvas-band').count() == 0
     page.get_by_text('当前本体尚未定义继承关系', exact=False).wait_for()
     page.locator('.om-canvas-stage').screenshot(path=str(OUTPUT / f'flat-hierarchy-{width}.png'))
+    page.evaluate("""parent => {
+      const child = OntologyModel.S.summary.classes.find(term => term.id !== parent);
+      child.parents = [parent];
+      OntologyModel.select(null);
+    }""", selected)
+    stage = page.locator('.om-canvas-stage')
+    assert stage.locator('.om-canvas-band-label').all_text_contents() == [
+        '第 1 层（根类）', '第 2 层', '未参与继承的类 · 85']
+    stage.screenshot(path=str(OUTPUT / f'sparse-hierarchy-{width}.png'))
+    for view in ['继承层级', '类型卡片']:
+        page.get_by_role('button', name=view, exact=True).click()
+        # Locate the same class in both canvases, then use the real pointer hit target.
+        page.evaluate('id => OntologyCanvas.focus(id)', selected)
+        canvas = stage.locator('.om-canvas-surface')
+        box = canvas.bounding_box()
+        point = page.evaluate('id => OntologyCanvas.__cy().$id(id).renderedPosition()', selected)
+        page.mouse.click(box['x'] + point['x'], box['y'] + point['y'])
+        assert inspector.is_visible()
+        assert expected in inspector.locator('#om-detail-host').inner_text()
+        inspector.get_by_role('button', name='关闭定义详情', exact=True).click()
     page.evaluate("window.Auth={isAdmin:()=>true};OntologyModel.select(null)")
     if width <= 650:
         page.get_by_role('button', name='术语目录', exact=True).click()
@@ -298,8 +338,68 @@ def check_dense_views(page, width):
     return {'width': width, 'checks': 'term cards, readable hierarchy, Turtle selection and submission'}
 
 
+def check_directory(page, width):
+    page.evaluate("""() => {
+      const classes = Array.from({length:94}, (_, i) => ({
+        id:`urn:dir:${i}`, label_zh:`目录术语 ${String(i).padStart(2, '0')}`,
+        parents:i===1?['urn:dir:0']:[],
+      }));
+      OntologyModel.S.summary = {classes, relations:[], attributes:[]};
+      OntologyModel.select(null);
+    }""")
+    if width <= 650:
+        page.get_by_role('button', name='术语目录', exact=True).click()
+    catalog = page.locator('.om-catalog-list')
+    disclosure = page.locator('.om-hierarchy-directory > summary')
+    disclosure.scroll_into_view_if_needed()
+    start = catalog.bounding_box()
+    header = disclosure.bounding_box()
+    disclosure.click()
+    opened = catalog.bounding_box()
+    opened_header = disclosure.bounding_box()
+    assert page.evaluate('OntologyModel.S.selected') is None
+    parent = page.locator('.om-tree-select[data-sel="urn:dir:0"]')
+    parent.scroll_into_view_if_needed()
+    bounds = parent.bounding_box()
+    x, y = bounds['x'] + 14, bounds['y'] + bounds['height'] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 45, y, steps=6)
+    page.mouse.up()
+    drag_selection = page.evaluate('({term:OntologyModel.S.selected, text:window.getSelection().toString()})')
+    assert abs(opened['height'] - start['height']) <= 1, (start, opened, drag_selection)
+    assert abs(opened_header['y'] - header['y']) <= 1
+    assert drag_selection == {'term': None, 'text': ''}, drag_selection
+    disclosure.scroll_into_view_if_needed()
+    bounds = disclosure.bounding_box()
+    page.mouse.move(bounds['x'] + 10, bounds['y'] + bounds['height'] / 2)
+    page.mouse.down()
+    page.mouse.move(bounds['x'] + 65, bounds['y'] + bounds['height'] / 2, steps=6)
+    page.mouse.up()
+    assert disclosure.locator('..').evaluate('node => node.open')
+    inspector = page.get_by_role('complementary', name='定义详情', exact=True)
+    assert not inspector.is_visible()
+    branch = page.locator('[data-tree-toggle="urn:dir:0"]')
+    branch.press('Enter')
+    assert branch.get_attribute('aria-expanded') == 'false'
+    assert branch.evaluate('node => node === document.activeElement')
+    assert page.evaluate('OntologyModel.S.selected') is None
+    branch.press('Space')
+    assert branch.get_attribute('aria-expanded') == 'true'
+    child = page.locator('.om-tree-select[data-sel="urn:dir:1"]')
+    child.click()
+    assert page.evaluate('OntologyModel.S.selected') == 'urn:dir:1'
+    assert inspector.is_visible()
+    inspector.get_by_role('button', name='关闭定义详情', exact=True).click()
+    disclosure.click()
+    assert not disclosure.locator('..').evaluate('node => node.open')
+    assert page.evaluate('OntologyModel.S.selected') == 'urn:dir:1'
+    assert not inspector.is_visible()
+    return {'width': width, 'checks': 'stable catalog, isolated expand, drag guard, keyboard branch focus, explicit selection'}
+
+
 def check(width=1600, inheritance_only=False, relations_only=False, link_only=False,
-          attributes_only=False, dense_only=False):
+          attributes_only=False, dense_only=False, directory_only=False):
     html = re.sub(r'<script\b[^>]*>[\s\S]*?</script>', '',
                   (WEB / 'index.html').read_text(encoding='utf-8'), flags=re.I)
 
@@ -377,6 +477,11 @@ def check(width=1600, inheritance_only=False, relations_only=False, link_only=Fa
             if width <= 650:
                 directory.click()
             result = check_attributes(page, width)
+            assert not errors, errors
+            browser.close()
+            return result
+        if directory_only:
+            result = check_directory(page, width)
             assert not errors, errors
             browser.close()
             return result
@@ -489,8 +594,9 @@ if __name__ == '__main__':
     link_mode = '--link' in sys.argv
     attribute_mode = '--attributes' in sys.argv
     dense_mode = '--dense-views' in sys.argv
+    directory_mode = '--directory' in sys.argv
     sizes = [int(arg) for arg in sys.argv[1:] if not arg.startswith('--')] or [1600, 1280, 390]
     for viewport in sizes:
         print(json.dumps(check(viewport, inheritance_only=parent_mode, relations_only=relation_mode,
                                link_only=link_mode, attributes_only=attribute_mode,
-                               dense_only=dense_mode), ensure_ascii=False), flush=True)
+                               dense_only=dense_mode, directory_only=directory_mode), ensure_ascii=False), flush=True)

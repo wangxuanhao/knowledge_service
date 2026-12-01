@@ -4,12 +4,13 @@ from typing import Literal
 from urllib.parse import quote
 import zipfile
 
-from fastapi import APIRouter,File,Form,Header,HTTPException,Request as HttpRequest,UploadFile
+from fastapi import APIRouter,File,Form,Header,HTTPException,Query,Request as HttpRequest,UploadFile
 from fastapi.responses import Response
 from pydantic import Field,model_validator
 from ..models import Request
 from ..services.preparations import Preparations,PreparationConflict
 from ..services.preparation_runner import PreparationRunner
+from ..bootstrap import render_pdf_page
 from .audit_identity import audit_identity
 
 class CreatePreparation(Request):
@@ -130,6 +131,19 @@ def install(app,service):
     @router.get('/{identifier}/items/{item_id}/preview')
     def preview(p:str,identifier:str,item_id:str,http:HttpRequest):
         return invoke(operations.preview,p,identifier,owner(http),item_id)
+
+    @router.get('/{identifier}/items/{item_id}/attachments/{attachment_id}')
+    def attachment(p: str, identifier: str, item_id: str, attachment_id: int, http: HttpRequest):
+        pdf = invoke(operations.pdf_attachment, p, identifier, owner(http), item_id, attachment_id)
+        return Response(pdf['data'], media_type='application/pdf', headers={
+            'Content-Disposition': "attachment; filename*=UTF-8''" + quote(pdf['name'], safe=''),
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+
+    @router.get('/{identifier}/items/{item_id}/attachments/{attachment_id}/pdf-preview')
+    def attachment_page(p: str, identifier: str, item_id: str, attachment_id: int,
+                        http: HttpRequest, page: int = Query(default=1, ge=1, le=10_000)):
+        pdf = invoke(operations.pdf_attachment, p, identifier, owner(http), item_id, attachment_id)
+        return invoke(render_pdf_page, pdf['data'], page)
 
     @router.post('/{identifier}/publish',status_code=202)
     def publish(p:str,identifier:str,body:PublishPreparation,http:HttpRequest):

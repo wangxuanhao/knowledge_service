@@ -48,6 +48,33 @@ def test_headers_use_shanghai_and_exact_codepoint_evidence():
         assert candidate['timezone'] == 'Asia/Shanghai'
 
 
+@pytest.mark.parametrize('line', [
+    '发布时间：2016-11-07（2025-10-28修正，2026-01-01施行）',
+    '**公布日期**: 2016年11月7日 (2025/10/28修订, 自2026年1月1日起施行)',
+    '发布日期：2016-11-07；修正日期：2025-10-28；施行日期：2026-01-01',
+])
+def test_compound_header_assigns_distinct_date_roles_and_offsets(line):
+    text = '# 中华人民共和国网络安全法\n\n发布单位：全国人大常委会\n' + line
+    value = resolve(text)
+    expected = {'published_at': '2016-11-06', 'revised_at': '2025-10-27', 'valid_from': '2025-12-31'}
+    for name, day in expected.items():
+        date = field(value, name)
+        assert date['status'] == 'extracted'
+        assert date['value'] == day + 'T16:00:00.000000Z'
+        candidate, = date['candidates']
+        assert text[candidate['start_char']:candidate['end_char']] == candidate['raw']
+
+
+def test_tentative_effective_annotation_does_not_conflict_with_publication():
+    value = resolve('发布时间：2016-11-07（原定2026-01-01施行）')
+    assert value['published_at'] == '2016-11-06T16:00:00.000000Z'
+    assert value['valid_from'] is None
+
+
+def test_law_own_clause_recognizes_effective_date():
+    assert resolve('第八十条　本法自2026年1月1日起施行。')['valid_from'] == '2025-12-31T16:00:00.000000Z'
+
+
 def test_latest_revision_effective_replaces_first_but_preserves_both():
     text = ('# 服务费一览表\n发布日期：2023-03-12\n生效日期：未提供\n\n'
             '4.本表于2023年3月12日00：00：00首次生效，于2026年9月23日00：00：00最新修订生效。')

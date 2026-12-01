@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from keyword_index_fixture import SEARCH_CAPABILITIES
 from knowledge_service.domain.search_filter_catalog import default_catalog
 from knowledge_service.repository import Repository
 from knowledge_service.repository.scoped_reads import ScopedReads
@@ -60,7 +61,7 @@ def _ready_keyword_index(repo, encoder, monkeypatch):
     def selected_index(project, _schema):
         return {'index_version': 1, 'watermark': repo.projections.project_watermark(project),
                 'catalog': default_catalog().to_dict(), 'dim': encoder.dimension,
-                'embedding_model': encoder.identity}
+                'embedding_model': encoder.identity, 'search_capabilities': list(SEARCH_CAPABILITIES)}
 
     def search(project, query, *, kinds, k, scope, platform_match=None, **options):
         assert options['retrieval_mode'] == 'keyword'

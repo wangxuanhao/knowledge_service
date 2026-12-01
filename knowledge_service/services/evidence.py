@@ -106,6 +106,38 @@ def _source_location(repository, project_id, document, chunk):
         return {'code': 'source_mapping_unavailable'}
 
 
+class _AssertionEvidenceReads:
+    """Share pinned source reads within a single project request."""
+
+    def __init__(self, repository, project_id):
+        self.repository = repository
+        self.project_id = project_id
+        self._documents = {}
+        self._chunk_histories = {}
+        self._document_hashes = {}
+
+    def document(self, version_id):
+        if version_id not in self._documents:
+            try:
+                self._documents[version_id] = self.repository.get_record_version(
+                    self.project_id, version_id)
+            except KeyError:
+                self._documents[version_id] = None
+        return self._documents[version_id]
+
+    def chunk_history(self, chunk_id):
+        if chunk_id not in self._chunk_histories:
+            self._chunk_histories[chunk_id] = self.repository.history(self.project_id, chunk_id)
+        return self._chunk_histories[chunk_id]
+
+    def document_hash(self, document):
+        version_id = document['version_id']
+        if version_id not in self._document_hashes:
+            self._document_hashes[version_id] = hashlib.sha256(
+                document['text'].encode('utf-8')).hexdigest()
+        return self._document_hashes[version_id]
+
+
 def _clip_source_location(resolution):
     """Project verified assertion coordinates through the immutable chunk spans."""
     location = resolution['location']
@@ -133,14 +165,14 @@ def _clip_source_location(resolution):
         resolution['source_location']={**source,'precision':'chunk'}
 
 
-def _apply_hash_integrity(resolution, document, chunk_complete):
+def _apply_hash_integrity(resolution, document, chunk_complete, reads):
     source_hash = resolution['assertion'].get('source_hash')
     integrity = resolution['integrity']
     if not isinstance(source_hash, str) or not source_hash:
         integrity['source_hash_status'] = 'unavailable'
         integrity['warnings'].append(_warning('source_hash_unavailable'))
         hash_complete = True
-    elif hashlib.sha256(document['text'].encode('utf-8')).hexdigest() != source_hash:
+    elif reads.document_hash(document) != source_hash:
         integrity['source_hash_status'] = 'mismatched'
         integrity['warnings'].append(_warning('source_hash_mismatch'))
         hash_complete = False
@@ -151,12 +183,12 @@ def _apply_hash_integrity(resolution, document, chunk_complete):
     return hash_complete
 
 
-def _select_chunk(repository, project_id, assertion, document, warnings):
+def _select_chunk(reads, assertion, document, warnings):
     chunk_id = assertion.get('chunk_id')
     if not isinstance(chunk_id, str) or not chunk_id:
         warnings.append(_warning('chunk_history_missing'))
         return None
-    history = repository.history(project_id, chunk_id)
+    history = reads.chunk_history(chunk_id)
     if not history:
         warnings.append(_warning('chunk_history_missing'))
         return None
@@ -173,14 +205,12 @@ def _select_chunk(repository, project_id, assertion, document, warnings):
     return None
 
 
-def _resolve_assertion_evidence(repository, project_id, assertion):
-    """Build one trusted resolution used by every external serializer."""
+def _resolve_assertion_evidence(reads, assertion):
+    """Verify the immutable evidence span before fetching its source map."""
     resolution = _new_resolution(assertion)
     warnings = resolution['integrity']['warnings']
-    try:
-        document = repository.get_record_version(
-            project_id, assertion.get('document_version_id'))
-    except KeyError:
+    document = reads.document(assertion.get('document_version_id'))
+    if document is None:
         warnings.append(_warning('document_version_missing'))
         resolution['location'] = _unlocated('document_version_missing')
         return resolution
@@ -191,14 +221,13 @@ def _resolve_assertion_evidence(repository, project_id, assertion):
         return resolution
     resolution['document'] = document
 
-    chunk = _select_chunk(repository, project_id, assertion, document, warnings)
+    chunk = _select_chunk(reads, assertion, document, warnings)
     if chunk is None:
         resolution['location'] = _unlocated(warnings[-1]['code'])
-        hash_complete = _apply_hash_integrity(resolution, document, False)
+        hash_complete = _apply_hash_integrity(resolution, document, False, reads)
         if not hash_complete:
             resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
-    resolution['source_location'] = _source_location(repository, project_id, document, chunk)
     metadata = chunk.get('metadata')
     metadata = metadata if isinstance(metadata, dict) else {}
     start, end = metadata.get('start_char'), metadata.get('end_char')
@@ -206,23 +235,23 @@ def _resolve_assertion_evidence(repository, project_id, assertion):
         'id': chunk['id'], 'start_char': start, 'end_char': end,
         'text': chunk.get('text'),
     }
-    resolution['chunk_version_id'] = chunk['version_id']
+    resolution['chunk_version'] = chunk
     if not (type(start) is int and type(end) is int
             and 0 <= start < end <= len(document['text'])):
         warnings.append(_warning('chunk_bounds_invalid'))
         resolution['location'] = _unlocated('chunk_bounds_invalid')
-        hash_complete = _apply_hash_integrity(resolution, document, False)
+        hash_complete = _apply_hash_integrity(resolution, document, False, reads)
         if not hash_complete:
             resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
     if chunk.get('text') != document['text'][start:end]:
         warnings.append(_warning('chunk_text_mismatch'))
         resolution['location'] = _unlocated('chunk_text_mismatch')
-        hash_complete = _apply_hash_integrity(resolution, document, False)
+        hash_complete = _apply_hash_integrity(resolution, document, False, reads)
         if not hash_complete:
             resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
-    if not _apply_hash_integrity(resolution, document, True):
+    if not _apply_hash_integrity(resolution, document, True, reads):
         resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
 
@@ -253,8 +282,15 @@ def _resolve_assertion_evidence(repository, project_id, assertion):
             assertion_start - start, assertion_end - start)
     else:
         resolution['location'] = _chunk_location()
-    _clip_source_location(resolution)
     return resolution
+
+
+def _locate_assertion_source(reads, resolution):
+    chunk = resolution.get('chunk_version')
+    if chunk is not None:
+        resolution['source_location'] = _source_location(
+            reads.repository, reads.project_id, resolution['document'], chunk)
+        _clip_source_location(resolution)
 
 
 def _document_contract(resolution):
@@ -298,16 +334,20 @@ def _serialize_assertion_resolution(resolution):
 def resolve_assertion_evidence(repository, project_id, assertion_id):
     """Return immutable, project-isolated evidence for one assertion."""
     assertion = repository.get_assertion(project_id, assertion_id)
-    return _serialize_assertion_resolution(
-        _resolve_assertion_evidence(repository, project_id, assertion))
+    reads = _AssertionEvidenceReads(repository, project_id)
+    resolution = _resolve_assertion_evidence(reads, assertion)
+    _locate_assertion_source(reads, resolution)
+    return _serialize_assertion_resolution(resolution)
 
 
 def frozen_assertion_source(repository, project_id, assertion_id, *, quote_limit=800):
     """Only freeze source spans verified against an immutable document version."""
     assertion = repository.get_assertion(project_id, assertion_id)
-    resolution = _resolve_assertion_evidence(repository, project_id, assertion)
+    reads = _AssertionEvidenceReads(repository, project_id)
+    resolution = _resolve_assertion_evidence(reads, assertion)
     if not resolution['integrity']['complete']:
         return None
+    _locate_assertion_source(reads, resolution)
     document, chunk, location = (resolution[key] for key in ('document', 'chunk', 'location'))
     if location['mode'] == 'exact':
         start, end = location['start_char'], location['end_char']
@@ -321,7 +361,7 @@ def frozen_assertion_source(repository, project_id, assertion_id, *, quote_limit
         'source_version_id': (document.get('metadata') or {}).get('source_document_version_id'),
         'source_location': resolution['source_location'],
         'chunk_id': chunk['id'],
-        'chunk_version_id': resolution['chunk_version_id'],
+        'chunk_version_id': resolution['chunk_version']['version_id'],
         'title': str(_document_contract(resolution)['title'])[:240],
         'quote': document['text'][start:end], 'start_char': start, 'end_char': end,
         'precision': location['mode'],
@@ -373,11 +413,12 @@ def _resolution_score(resolution):
     )
 
 
-def _legacy_effective_time_source(repository, project_id, record, known_at):
+def _legacy_effective_time_source(reads, record, known_at):
     metadata = record.get('metadata') or {}
     if ('effective_time_source' in metadata or not record.get('valid_from')
             or not (metadata.get('discovery_candidate_id') or metadata.get('discovery_candidate_ids'))):
         return None
+    repository, project_id = reads.repository, reads.project_id
     cutoff = normalize_time(known_at)
     mappings = repository.list_record_version_assertions(project_id, record_version_id=record['version_id'])
     assertion_ids = {item['assertion_id'] for item in mappings
@@ -387,18 +428,14 @@ def _legacy_effective_time_source(repository, project_id, record, known_at):
     assertions = repository.get_assertions(project_id, assertion_ids)
     if assertions.keys() != assertion_ids:
         return None
-    documents, sources = {}, set()
+    sources = set()
     for assertion in assertions.values():
         version_id = assertion.get('document_version_id')
         if not version_id:
             return None
-        if version_id not in documents:
-            try:
-                documents[version_id] = repository.get_record_version(project_id, version_id)
-            except KeyError:
-                return None
-        document = documents[version_id]
-        if document['kind'] != 'document' or document['id'] != assertion.get('document_id'):
+        document = reads.document(version_id)
+        if (document is None or document['kind'] != 'document'
+                or document['id'] != assertion.get('document_id')):
             return None
         source = document_effective_time_source(record, document)
         if source is None:
@@ -414,12 +451,13 @@ def evidence(service, project_id, record_id, scope):
     if row is None:
         raise KeyError(record_id)
     assertions = repo.list_assertions(project_id, canonical_record_id=record_id)
+    reads = _AssertionEvidenceReads(repo, project_id)
     documents = []
     if assertions:
         selected = []
         version_indexes = {}
         for assertion in assertions:
-            resolution = _resolve_assertion_evidence(repo, project_id, assertion)
+            resolution = _resolve_assertion_evidence(reads, assertion)
             document = resolution['document']
             if document is None:
                 selected.append(resolution)
@@ -432,17 +470,17 @@ def evidence(service, project_id, record_id, scope):
             elif _resolution_score(resolution) > _resolution_score(selected[index]):
                 selected[index] = resolution
         ranked = sorted(selected, key=_resolution_score, reverse=True)
-        documents = [
-            _serialize_formal_document(resolution)
-            for resolution in ranked[:20]
-        ]
+        for resolution in ranked[:20]:
+            _locate_assertion_source(reads, resolution)
+            documents.append(_serialize_formal_document(resolution))
     counts = {
         status: sum(item['status'] == status for item in assertions)
         for status in ('accepted', 'pending', 'contradicting', 'rejected', 'superseded')}
     return {
         'record_id': record_id, 'record_version': row['version'],
         'record_version_id': row['version_id'],
-        'effective_time_source': _legacy_effective_time_source(repo, project_id, row, scope.get('known_at')),
+        'effective_time_source': _legacy_effective_time_source(
+            reads, row, scope.get('known_at')),
         'documents': documents,
         'assertions': [
             {key: value for key, value in item.items() if key != 'payload'}

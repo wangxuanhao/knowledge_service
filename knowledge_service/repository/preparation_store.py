@@ -1,5 +1,5 @@
 """PostgreSQL preparation drafts, immutable bytes and fenced parse leases."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from time import monotonic
 from uuid import uuid4
@@ -29,6 +29,10 @@ class PreparationStore:
             self.db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))',('preparation:'+project,))
             yield
 
+    def _read_transaction(self):
+        # A read view already owns a repeatable-read transaction.
+        return nullcontext() if self.repo._is_read_view else self.repo._transaction()
+
     def create(self,project,owner,defaults):
         identifier=uuid4().hex
         with self.guard(project):
@@ -37,7 +41,7 @@ class PreparationStore:
         return self.get(project,identifier,owner)
 
     def get(self,project,identifier,owner):
-        with self.repo._transaction():
+        with self._read_transaction():
             row=self.db.execute('SELECT payload,expires_at FROM preparation_sessions WHERE id=? AND project_id=? AND owner_id=? AND expires_at>now()',
                 (identifier,project,owner)).fetchone()
             if row is None:raise KeyError('preparation not found or expired')
@@ -46,7 +50,7 @@ class PreparationStore:
             return value
 
     def list(self,project,owner):
-        with self.repo._transaction():
+        with self._read_transaction():
             rows = self.db.execute(
                 '''SELECT payload, expires_at FROM preparation_sessions
                    WHERE project_id=? AND owner_id=? AND expires_at>now()
@@ -61,7 +65,9 @@ class PreparationStore:
 
     def file(self,identifier):
         with self.repo._transaction():
-            row=self.db.execute('SELECT content FROM preparation_files WHERE id=?',(identifier,)).fetchone()
+            # bytea in text mode doubles the payload with hexadecimal encoding.
+            row=self.db.execute('SELECT content FROM preparation_files WHERE id=?',
+                                (identifier,), binary=True).fetchone()
             if row is None:raise KeyError('staged bytes expired')
             return bytes(row['content'])
 
@@ -94,10 +100,11 @@ class PreparationStore:
 
     def _task_status(self, condition, params):
         """Project task polling fields without sending recognized text or chunks."""
-        with self.repo._transaction():
+        with self._read_transaction():
             row = self.db.execute(
                 '''SELECT id, fingerprint, status, stage, started_at, heartbeat_at, error,
                           CASE WHEN result <> '{}'::jsonb THEN jsonb_build_object(
+                              'source_version_id', result->'source_version_id',
                               'warnings', COALESCE(result->'warnings', '[]'::jsonb),
                               'vectorization', result->'vectorization',
                               'chunk_settings', result->'chunk_settings')
@@ -119,7 +126,7 @@ class PreparationStore:
             return self.task(row['id']) if row else None
 
     def existing_documents(self,project,digest):
-        with self.repo._transaction():
+        with self._read_transaction():
             rows=self.db.execute("""SELECT v.document_id,v.id AS source_version_id,v.original_name,
                     r.payload,i.options_json
                 FROM source_document_versions v JOIN source_objects o ON o.id=v.source_object_id

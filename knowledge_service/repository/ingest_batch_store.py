@@ -138,6 +138,11 @@ class IngestBatchStore:
         with self.repo._transaction():
             self.db.execute('UPDATE ingest_batch_items SET source_version_id=? WHERE id=? AND batch_id=? AND project_id=?',(version_id,item_id,batch_id,project_id))
 
+    def set_prepared_result(self, project_id, batch_id, item_id, version_id, result_json):
+        with self.repo._transaction():
+            self.db.execute('''UPDATE ingest_batch_items SET source_version_id=?,prepared_result=?::jsonb
+                WHERE id=? AND batch_id=? AND project_id=?''', (version_id,result_json,item_id,batch_id,project_id))
+
     @contextmanager
     def document_reprocessing_guard(self, project_id, document_id):
         """Serialize new generations and retries of the same project document."""

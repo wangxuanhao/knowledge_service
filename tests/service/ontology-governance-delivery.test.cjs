@@ -226,6 +226,30 @@ test('publication locks locally before its first read and preserves the fingerpr
   assert.equal(write.body.idempotency_key,'publish-key');assert.equal(write.body.note,'补充客户定义');assert.equal(f.actions['aria-busy'],'false');
 });
 
+test('publication sends one write using the full readiness already shown for this draft revision', async () => {
+  const f = actionFixture({
+    draft: { validation_fingerprint: 'fp', submitted_at: 'now' },
+    readiness: { ready: true, draft_id: 'draft', revision: 2, validation_checked: true,
+      validation_fingerprint: 'fp', approval_counts: { approved: 1 }, items: [] },
+    request: async url => {
+      assert.ok(url.endsWith('/publish'), `Unexpected request ${url}`);
+      return { id: 'new-release', metadata: { version: 2 } };
+    },
+  });
+  const note = all(f.actions).find(node => node.className === 'om-pub-note');
+  note.value = '补充客户定义';
+  note.listeners.input();
+
+  const publish = all(f.actions).find(node => node.tag === 'button' && /^发布/.test(node.textContent));
+  await publish.listeners.click();
+
+  const calls = f.calls.filter(call => call.url.includes('/ontology-drafts/'));
+  assert.deepEqual(calls.map(call => [call.method, call.url.split('/').at(-1)]), [['POST', 'publish']]);
+  assert.equal(calls[0].body.validation_fingerprint, 'fp');
+  assert.equal(calls[0].body.expected_revision, 2);
+  assert.equal(calls[0].body.idempotency_key, 'publish-key');
+});
+
 test('finishing validation clears local busy state even when refresh returns an empty model',async()=>{
   const f=actionFixture();f.context.window.OntologyModel.refresh=async()=>{f.state.summary=null;};
   await f.find('校验并审核').listeners.click();assert.equal(f.actions['aria-busy'],'false');

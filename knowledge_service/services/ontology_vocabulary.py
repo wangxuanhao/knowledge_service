@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote
 
 from rdflib import Graph, Literal, RDF, RDFS, URIRef
-from rdflib.namespace import OWL
+from rdflib.namespace import OWL, SKOS
 from rdflib.term import Identifier
 
 
@@ -70,6 +70,11 @@ def local_name(uri) -> str:
         segment = (path.rsplit("/", 1)[-1] if "/" in path
                    else path.rsplit(":", 1)[-1])
     return unquote(segment)
+
+
+def alternative_labels(graph, node):
+    return sorted({str(value) for value in graph.objects(node, SKOS.altLabel)
+                   if isinstance(value, Literal) and str(value).strip()})
 
 
 def deprecated_marker_is_true(marker) -> bool:

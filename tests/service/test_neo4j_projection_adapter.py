@@ -147,6 +147,17 @@ def test_apply_tombstone_and_upsert_are_ordered_and_parameterized():
     assert all('entity-1' not in query for query, _ in driver.calls)
 
 
+def test_source_context_refresh_advances_sequence_without_detaching_existing_edges():
+    driver = Driver()
+    adapter = Neo4jProjectionAdapter(driver, namespace='test-ns')
+    event = {'seq': 5, 'operation': 'tombstone', 'payload': {
+        'record_id': 'entity-1', 'version_id': 'version-1', 'source_context_refresh': True}}
+
+    assert adapter.apply('project-1', event, destination='generation-1', fence='claim-1')
+    assert any('projection_seq' in query for query, _ in driver.calls)
+    assert all('DELETE' not in query for query, _ in driver.calls)
+
+
 def test_expand_applies_scope_and_time_to_every_node_and_relationship():
     driver = Driver()
     driver.responses = [[{'generation': 'generation-1'}],

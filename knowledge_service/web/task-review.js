@@ -8,13 +8,15 @@
   const ontoName=t=>t.label_zh||((t.label&&t.label!==t.name)?t.label:'')||t.description||t.name||'';
   const typeHint=type=>{const primary=safeLabel(type),local=safeTerm(type);return primary===local?esc(primary):`${esc(primary)} <span class="subtle">${esc(local)}</span>`;};
   const panel=document.createElement('div');panel.className='panel';
-  panel.innerHTML='<div class="row"><button id="refresh-reviews" class="secondary">刷新审核</button><button id="review-ontology" class="secondary">本体建模层 ↗</button></div><nav class="review-view-tabs" aria-label="知识审核视图"><button id="review-view-facts" type="button" aria-pressed="true">待审核事实</button><button id="review-view-exceptions" type="button" class="secondary" aria-pressed="false">约束异常</button><button id="review-view-history" type="button" class="secondary" aria-pressed="false">已处理</button></nav><label id="review-kind-wrap">事实类型<select id="review-kind"><option value="">全部事实</option><option value="entity">实体映射</option><option value="relation">关系事实</option><option value="attribute">属性事实</option></select></label><div id="relation-reviews"></div>';
+  panel.innerHTML='<div class="row"><button id="refresh-reviews" class="secondary">刷新审核</button><button id="review-ontology" class="secondary">本体建模层 ↗</button></div><nav class="review-view-tabs" aria-label="知识审核视图"><button id="review-view-facts" type="button" aria-pressed="true">待审核事实</button><button id="review-view-exceptions" type="button" class="secondary" aria-pressed="false">约束异常</button><button id="review-view-history" type="button" class="secondary" aria-pressed="false">已处理</button><button id="review-view-regulatory" type="button" class="secondary" aria-pressed="false">法规对照审核</button></nav><label id="review-kind-wrap">事实类型<select id="review-kind"><option value="">全部事实</option><option value="entity">实体映射</option><option value="relation">关系事实</option><option value="attribute">属性事实</option></select></label><div id="relation-reviews"></div>';
   const reviewDrawer=window.WorkspaceDrawers.create({id:'knowledge-review-drawer',title:'知识审核',
     description:'审核待入库的实体、关系与属性事实，或处理本体约束异常。',content:panel,dismissOnBackdrop:false,
     onClose:()=>{generation++;}});
-  window.TaskReview={open({trigger}={}){
+  $('review-view-regulatory').onclick=()=>setReviewView('regulatory');
+  window.TaskReview={open({trigger,view,documentId=null}={}){
+    regulatoryDocument=documentId;
     reviewDrawer.open({trigger});
-    return reviews();
+    return view?setReviewView(view):reviews();
   }};
   // One knowledge-review surface owns multi-member conflict decisions. Graph
   // readers supply only the set identity; the server reloads exact CAS members.
@@ -122,11 +124,14 @@
   };
   $('review-ontology').onclick=()=>showTab('ontology-model');
   $('review-kind').onchange=()=>reviews();
-  let reviewView='facts';
+  let reviewView='facts',regulatoryDocument=null;
   let generation=0,projectGeneration=0;
   async function reviews(){
     const p=current,serial=++generation,host=$('relation-reviews');
     if(!p){host.textContent='请先选择项目';return;}
+    $('review-kind-wrap').hidden=reviewView!=='facts';
+    if(reviewView==='regulatory'&&window.RegulatoryComparison)
+      return window.RegulatoryComparison.renderReviews(host,p,()=>p===current&&serial===generation,regulatoryDocument);
     host.textContent='正在读取审核清单…';
     try{
       const [data,ontology,health,conflictPage]=await Promise.all([api('/api/projects/'+encodeURIComponent(p)+'/reviews',undefined,'GET'),api('/api/projects/'+encodeURIComponent(p)+'/ontology',undefined,'GET').catch(()=>null),api('/api/health',undefined,'GET'),
@@ -241,7 +246,7 @@
     }catch(error){if(p===current&&serial===generation)host.textContent='审核清单读取失败：'+error.message;}
   }
   $('refresh-reviews').onclick=reviews;
-  function setReviewView(view){reviewView=view;[['facts','review-view-facts'],['exceptions','review-view-exceptions'],['history','review-view-history']].forEach(([value,id])=>$(id).setAttribute?.('aria-pressed',String(value===view)));reviews();}
+  function setReviewView(view){reviewView=view;for(const value of ['facts','exceptions','history','regulatory'])$('review-view-'+value).setAttribute?.('aria-pressed',String(value===view));return reviews();}
   $('review-view-facts').onclick=()=>setReviewView('facts');
   $('review-view-exceptions').onclick=()=>setReviewView('exceptions');
   $('review-view-history').onclick=()=>setReviewView('history');

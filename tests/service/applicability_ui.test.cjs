@@ -133,6 +133,20 @@ test('unified metadata applicability sends platform, business and audience toget
   });
 });
 
+test('unfilled applicability is selectable alone or with concrete values in each dimension',()=>{
+  const {fields:f,window}=setup();
+  f['query-platforms'].checkedValues=['京东',''];
+  f['query-businesses'].checkedValues=[''];
+  f['query-audiences'].checkedValues=['商户',''];
+  const serialized=JSON.parse(JSON.stringify(window.ApplicabilityUI.readQueryScope()));
+  assert.deepEqual(serialized,{applicability:{
+    platforms:{mode:'specific_or_unknown',values:['京东']},
+    businesses:{mode:'unknown_only',values:[]},
+    audiences:{mode:'specific_or_unknown',values:['商户']},
+  }});
+  assert.match(window.ApplicabilityUI.describe(serialized),/业务：未填写/);
+});
+
 test('HTML exposes three-state upload fields, project vocabularies, time semantics, and grouped labels',()=>{
   const html=fs.readFileSync('knowledge_service/web/index.html','utf8');
   for(const id of ['doc-platforms','doc-businesses','doc-audiences','doc-platforms-mode','doc-businesses-mode','doc-audiences-mode',

@@ -53,7 +53,14 @@ class ScopedChain:
     def execute(self, sql, params):
         qualified, scope_params = self.reads._qualified(self.project, self.scope, kinds=['relation'], keyset=True)
         fields = ','.join('r.' + field for field in FIELDS.split(','))
-        prefix = f'SELECT * FROM (SELECT {fields} FROM record_versions r WHERE {qualified} AND ('
+        prefix = f'SELECT * FROM (SELECT {fields} FROM record_versions r WHERE {qualified}'
+        skipped = set()
+        exclude_clause = ' AND NOT (r.id=ANY(?::text[]))'
+        if sql.startswith(prefix + exclude_clause):
+            prefix += exclude_clause
+            skipped = set(params[len(scope_params)])
+            scope_params = [*scope_params, params[len(scope_params)]]
+        prefix += ' AND ('
         suffix = ') OFFSET 0) adjacent ORDER BY id,version LIMIT ?'
         assert sql.startswith(prefix)
         assert sql.endswith(suffix)
@@ -66,7 +73,7 @@ class ScopedChain:
         frontiers, limit = params[len(scope_params):-1], params[-1]
         assert 1 <= limit <= 10001
         rows = [row for row in self.relations
-                if any(row[column] in ids for column, ids in zip(columns, frontiers))][:limit]
+                if row['id'] not in skipped and any(row[column] in ids for column, ids in zip(columns, frontiers))][:limit]
         self.queries.append({'frontiers': frontiers, 'limit': limit, 'rows': rows})
         return SimpleNamespace(fetchall=lambda: rows)
 
@@ -200,6 +207,13 @@ class BoundedMindmapTests(unittest.TestCase):
         self.assertEqual(result['tree']['children'], [])
         self.assertEqual(chain.queries, [])
         self.assertFalse(result['truncated'])
+
+    def test_mindmap_preserves_relation_direction_when_traversing_both_ways(self):
+        tree = self.mindmap(ScopedChain(length=3), root_id='n1', depth=2)['tree']
+        children = {child['id']: child for child in tree['children']}
+        self.assertEqual(children['n0']['direction'], 'incoming')
+        self.assertEqual(children['n2']['direction'], 'outgoing')
+        self.assertEqual(children['n2']['children'][0]['direction'], 'outgoing')
 
     def test_missing_or_out_of_scope_root_is_a_clear_value_error(self):
         for root in ('missing', 'out-of-scope-seed'):

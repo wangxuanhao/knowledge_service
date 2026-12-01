@@ -5,6 +5,8 @@ import pytest
 from rdflib import BNode, Graph, RDFS, URIRef
 from rdflib.compare import isomorphic
 
+from knowledge_service.services import ontology_drafts_commands as draft_commands
+from knowledge_service.services import ontology_operations as rdf_ops
 from knowledge_service.services.ontology import Ontology
 from knowledge_service.services.ontology_drafts_core import RevisionConflict
 from knowledge_service.services.ontology_intake import OntologyIntake, source_context
@@ -116,6 +118,37 @@ def test_intake_compiler_rejects_invalid_prefix_even_when_final_graph_is_valid(t
     with pytest.raises(ValueError, match='SHACL path'):
         intake.drafts._compile_intake_commands(project, {'source_kind': 'discovery'}, commands, original)
     assert set(original.graph) == before
+
+
+def test_named_intake_batch_reuses_one_impact_index_and_bounds_full_graph_validation(tmp_path, monkeypatch):
+    intake, _, project, _ = _selection(tmp_path, 1)
+    commands = [command for index in range(60) for command in (
+        {'action': 'create_term', 'target_iri': f'urn:test:Type{index}', 'kind': 'class'},
+        {'action': 'add_annotation', 'target_iri': f'urn:test:Type{index}',
+         'predicate': str(RDFS.label), 'value': f'Type {index}', 'language': 'en'},
+    )]
+    validations, indexes = [], []
+    validate = rdf_ops._validate_definition_graph
+    impact_index = draft_commands._TurtleRecordImpacts
+
+    def track_validation(graph, **kwargs):
+        validations.append(len(graph))
+        return validate(graph, **kwargs)
+
+    def build_index(records):
+        indexes.append(True)
+        return impact_index(records)
+
+    monkeypatch.setattr(rdf_ops, '_validate_definition_graph', track_validation)
+    monkeypatch.setattr(draft_commands, '_TurtleRecordImpacts', build_index)
+    ontology = Ontology('')
+    operations = intake.drafts._compile_intake_commands(
+        project, {'source_kind': 'discovery'}, commands, ontology)
+
+    assert len(operations) == len(commands)
+    assert validations == [0, 120]
+    assert len(indexes) == 1
+    assert not ontology.graph
 
 
 def test_intake_compiler_error_does_not_mutate_callers_graph(tmp_path):

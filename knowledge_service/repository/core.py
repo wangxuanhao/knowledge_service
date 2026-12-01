@@ -619,6 +619,10 @@ class Repository:
         from .task_store import TaskStore
         return TaskStore(self).control(kind, task_id, action)
 
+    def prepare_jobs_startup(self):
+        from .task_store import TaskStore
+        return TaskStore(self).prepare_jobs_startup()
+
     def insert_if_absent(self, project_id, record):
         """Insert a stable record only when it has no existing version."""
         with self._transaction():
@@ -940,7 +944,7 @@ class Repository:
             snapshot['token'], snapshot['project_id'], snapshot['recorded_at'])
 
     def _put(self, project_id, record, expected_version=None, recorded_at=None,
-             operation=None, *, manual_actor=None):
+             operation=None, *, manual_actor=None, defer_new_projection=False):
         record = self._validate_record(record)
         record['metadata'].pop('_manual_actor', None)
         if manual_actor and record['kind'] in ('entity', 'relation', 'attribute'):
@@ -976,19 +980,14 @@ class Repository:
             raise ValueError('写入操作时间点已被更新的修订超过')
         if old and operation is None and now <= old_recorded_at:
             now = self._next_recorded_at(old_recorded_at)
-        self._db.execute('UPDATE record_versions SET superseded_at=? WHERE project_id=? AND id=? AND superseded_at IS NULL', (now, project_id, record['id']))
+        if old is not None:
+            self._db.execute('UPDATE record_versions SET superseded_at=? WHERE project_id=? AND id=? AND superseded_at IS NULL', (now, project_id, record['id']))
         version_id = str(uuid4())
         # 向量交给投影 outbox，不写入 PostgreSQL 的记录 payload。
         embedding = record.pop('embedding', None)  # 向量只走 Milvus，不存 PostgreSQL
         native = _native_record_fields(record)
-        self._db.execute('''INSERT INTO record_versions
-            (project_id,id,version,version_id,payload,recorded_at,superseded_at,
-             platform_mode,platform_values,business_mode,business_values,
-             audience_mode,audience_values,scope_identity,
-             valid_from_known,valid_from_epoch_ms,valid_until_known,valid_until_epoch_ms)
-            VALUES (?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?)''',
-            (project_id, record['id'], version + 1, version_id, _json(record), now,
-             *native))
+        self._insert_record_version_rows([
+            (project_id, record['id'], version + 1, version_id, _json(record), now, *native)])
         self._refresh_fts_record(project_id, record)
         saved = {**record, 'project_id': project_id, 'version': version + 1, 'version_id': version_id, 'recorded_at': now, 'superseded_at': None}
         old_record = None
@@ -1011,21 +1010,81 @@ class Repository:
                 'version_id': old['version_id'],
                 'metadata': old_metadata,
             }
-        self.projections.enqueue_record_change(project_id, old_record, saved)
+        if old_record is not None or not defer_new_projection:
+            self.projections.enqueue_record_change(
+                project_id, old_record, saved, defer_upsert=defer_new_projection)
         if embedding is not None:
             saved['embedding'] = embedding
         return saved
 
     def _refresh_fts_record(self, project_id, record):
-        self._db.execute(
-            'DELETE FROM record_fts WHERE project_id=? AND record_id=?',
-            (project_id, record['id']))
         if record['kind'] not in {'entity', 'chunk'} or record.get('metadata', {}).get('_deleted'):
+            self._db.execute(
+                'DELETE FROM record_fts WHERE project_id=? AND record_id=?',
+                (project_id, record['id']))
             return
+        # An authoritative revision can leave every indexed field unchanged.
         self._db.execute(
-            'INSERT INTO record_fts(project_id,record_id,kind,text,metadata) VALUES (?,?,?,?,?)',
+            '''INSERT INTO record_fts(project_id,record_id,kind,text,metadata) VALUES (?,?,?,?,?)
+               ON CONFLICT (project_id,record_id) DO UPDATE
+               SET kind=EXCLUDED.kind,text=EXCLUDED.text,metadata=EXCLUDED.metadata
+               WHERE (record_fts.kind,record_fts.text,record_fts.metadata)
+                     IS DISTINCT FROM (EXCLUDED.kind,EXCLUDED.text,EXCLUDED.metadata)''',
             (project_id, record['id'], record['kind'], record['text'],
              _json(record.get('metadata', {}))))
+
+    def _insert_record_version_rows(self, rows):
+        values = ','.join('(?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?)' for _ in rows)
+        self._db.execute(f'''INSERT INTO record_versions
+            (project_id,id,version,version_id,payload,recorded_at,superseded_at,
+             platform_mode,platform_values,business_mode,business_values,
+             audience_mode,audience_values,scope_identity,
+             valid_from_known,valid_from_epoch_ms,valid_until_known,valid_until_epoch_ms)
+            VALUES {values}''', [value for row in rows for value in row])
+
+    def _put_new_formal_records(self, project_id, records, operation):
+        """Insert new formal versions within the executor's guarded write transaction."""
+        now = self._record_operation_time(project_id, operation)
+        saved = []
+        for offset in range(0, len(records), 500):
+            batch = [self._validate_record(record) for record in records[offset:offset + 500]]
+            ids = [record['id'] for record in batch]
+            if (len(set(ids)) != len(ids) or self._db.execute(
+                    '''SELECT 1 FROM record_versions
+                       WHERE project_id=? AND id=ANY(?::text[]) AND superseded_at IS NULL
+                       LIMIT 1''', (project_id, ids)).fetchone() is not None):
+                raise ValueError('版本冲突：记录已变更')
+            versions = []
+            indexed = []
+            for record in batch:
+                record['metadata'].pop('_manual_actor', None)
+                embedding = record.pop('embedding', None)
+                version_id = str(uuid4())
+                versions.append((project_id, record['id'], 1, version_id, _json(record), now,
+                                 *_native_record_fields(record)))
+                if record['kind'] == 'entity' and not record['metadata'].get('_deleted'):
+                    indexed.append((project_id, record['id'], record['kind'], record['text'],
+                                    _json(record['metadata'])))
+                saved.append({**record, 'project_id': project_id, 'version': 1,
+                              'version_id': version_id, 'recorded_at': now, 'superseded_at': None,
+                              **({'embedding': embedding} if embedding is not None else {})})
+            self._insert_record_version_rows(versions)
+            if indexed:
+                values = ','.join('(?,?,?,?,?)' for _ in indexed)
+                self._db.execute(f'''INSERT INTO record_fts(project_id,record_id,kind,text,metadata)
+                    VALUES {values}
+                    ON CONFLICT (project_id,record_id) DO UPDATE
+                    SET kind=EXCLUDED.kind,text=EXCLUDED.text,metadata=EXCLUDED.metadata
+                    WHERE (record_fts.kind,record_fts.text,record_fts.metadata)
+                          IS DISTINCT FROM (EXCLUDED.kind,EXCLUDED.text,EXCLUDED.metadata)
+                    ''', [value for row in indexed for value in row])
+            indexed_ids = {row[1] for row in indexed}
+            excluded = [record_id for record_id in ids if record_id not in indexed_ids]
+            if excluded:
+                self._db.execute(
+                    'DELETE FROM record_fts WHERE project_id=? AND record_id=ANY(?::text[])',
+                    (project_id, excluded))
+        return saved
 
     def rebuild_fts(self, project_id=None):
         with self._transaction():
@@ -1322,34 +1381,24 @@ class Repository:
         return self._record(row)
 
     def ontology_record_history(self, project_id, ontology_id, current_rows):
-        """Aggregate record history bound to one known ontology identifier.
-
-        Payload inspection stays in Python so this read has identical semantics
-        through the PostgreSQL connection and the test adapter.
-        """
+        """Aggregate revisions for one published ontology without reading full payloads."""
         self.get_project(project_id)
         with self._lock:
             rows = self._db.execute(
-                '''SELECT id,superseded_at,payload FROM record_versions
-                   WHERE project_id=? ORDER BY id,version''',
-                (project_id,)).fetchall()
-        revision_count = 0
-        record_ids = set()
-        for row in rows:
-            payload = json.loads(row['payload'])
-            if payload.get('ontology_id') == ontology_id:
-                revision_count += 1
-                record_ids.add(row['id'])
+                '''SELECT id,count(*) AS revision_count FROM record_versions
+                   WHERE project_id=? AND payload::jsonb->'ontology_id'=to_jsonb(?::text)
+                   GROUP BY id''',
+                (project_id, ontology_id)).fetchall()
         current_ontology_ids = {
             row['id']: row.get('ontology_id') for row in current_rows
         }
         return {
-            'revision_count': revision_count,
-            'record_count': len(record_ids),
+            'revision_count': sum(row['revision_count'] for row in rows),
+            'record_count': len(rows),
             'migrated_away': sum(
-                record_id in current_ontology_ids
-                and current_ontology_ids[record_id] != ontology_id
-                for record_id in record_ids
+                row['id'] in current_ontology_ids
+                and current_ontology_ids[row['id']] != ontology_id
+                for row in rows
             ),
         }
 
@@ -1478,7 +1527,7 @@ class Repository:
     def current_records(self, project_id, kinds=None):
         """读取当前活跃版本（含已过期和未来事实）。
 
-        ``kinds`` 把类型过滤下推到 SQL（payload::jsonb->>'kind'），避免调用方在 Python 侧过滤时
+        ``kinds`` 通过当前版本的类型索引过滤，避免调用方在 Python 侧过滤时
         先解码所有 payload——这是"读放大"优化：查 entity 就不解码 document/chunk 的
         payload，成本与目标类型成正比而非全项目。
         """
@@ -1492,7 +1541,7 @@ class Repository:
                              'FROM record_versions WHERE project_id=? AND superseded_at IS NULL')
                 params = [project_id]
                 if kinds:
-                    statement += " AND (payload::jsonb->>'kind') IN (%s)" % ','.join('?' * len(kinds))
+                    statement += " AND read_kind IN (%s)" % ','.join('?' * len(kinds))
                     params.extend(kinds)
                 statement += ' ORDER BY id'
                 rows = self._db.execute(statement, tuple(params)).fetchall()
@@ -1542,7 +1591,8 @@ class Repository:
         historical = known_at is not None
         valid_at = normalize_time(valid_at)
         known_at = normalize_time(known_at) or now
-        selected_scope = normalize_applicability(applicability)
+        from .scoped_reads import applicability_predicates
+        scope_clauses, scope_params = applicability_predicates(applicability)
         valid_at_epoch_ms = _epoch_ms(valid_at) if valid_at is not None else None
         if kinds is not None and (not isinstance(kinds, (list, tuple, set)) or any(k not in {'document', 'entity', 'relation', 'attribute', 'chunk'} for k in kinds)):
             raise ValueError('无效的记录类型')
@@ -1568,15 +1618,9 @@ class Repository:
                                   ' AND (NOT valid_until_known OR valid_until_epoch_ms>?)')
                 if not _reference_mode and valid_at is not None:
                     params.extend((valid_at_epoch_ms, valid_at_epoch_ms))
-                for dimension, prefix in (
-                        ('platforms', 'platform'), ('businesses', 'business'),
-                        ('audiences', 'audience')):
-                    selected = selected_scope[dimension]
-                    if selected['mode'] == 'specific':
-                        statement += (
-                            f" AND ({prefix}_mode='all' OR ({prefix}_mode='specific'"
-                            f' AND {prefix}_values && ?::text[]))')
-                        params.append(selected['values'])
+                for clause in scope_clauses:
+                    statement += ' AND ' + clause
+                params.extend(scope_params)
                 # `kinds` 现在总是下推：jsonb 取值在 470 条记录的项目上约耗 78 ms，
                 # 但能省掉每个被排除行上的 json_remove 工作，实测解码量从
                 # 3.55 MB 降到 1.20 MB、耗时从 119 ms 降到 98 ms。
@@ -1955,7 +1999,7 @@ class Repository:
                       *(metadata.get('discovery_candidates') or [])]
         return next((row for row in candidates if row.get('id') == candidate_id), None)
 
-    def _recheck_ontology_publish_source(self, project_id, draft):
+    def _recheck_ontology_publish_source(self, project_id, draft, *, sources=None):
         context = draft.get('source_context') or {}
         direct_effect = context.get('publication_effects')
         if direct_effect and (not isinstance(direct_effect, dict)
@@ -1965,6 +2009,7 @@ class Repository:
         attached = context.get('intake_bindings') or []
         if draft['source_kind'] not in {'discovery', 'candidate'} and not attached:
             return
+        sources = {} if sources is None else sources
         runs, missing_run = [], None
         for binding in attached:
             try:
@@ -1993,7 +2038,7 @@ class Repository:
                 raise OntologyPublicationConflict('stale_source', '关联候选缺少不可变来源快照')
             self._recheck_ontology_publish_source(project_id, {
                 **draft, 'source_kind': 'discovery',
-                'source_context': {'documents': references}})
+                'source_context': {'documents': references}}, sources=sources)
             for expected in run.get('assertion_snapshots') or []:
                 try:
                     assertion = (self.get_assertion(project_id, expected['id'])
@@ -2008,7 +2053,9 @@ class Repository:
                 draft.get('source_context') or {}):
             document_id = reference.get('document_id') or reference.get('id')
             try:
-                document = self.get_record(project_id, document_id)
+                if document_id not in sources:
+                    sources[document_id] = (self.get_record(project_id, document_id), {}, {})
+                document, candidates, digests = sources[document_id]
             except KeyError as exc:
                 raise OntologyPublicationConflict(
                     'stale_source', 'ontology source document no longer exists',
@@ -2032,8 +2079,13 @@ class Repository:
                 candidate_ids.append(reference['candidate_id'])
             statuses = reference.get('candidate_statuses') or {}
             fingerprints = reference.get('candidate_fingerprints') or {}
+            if candidate_ids and not candidates:
+                metadata = document.get('metadata') or {}
+                for rows in (metadata.get('review_candidates'), metadata.get('discovery_candidates')):
+                    for row in rows or ():
+                        candidates.setdefault(row.get('id'), row)
             for candidate_id in dict.fromkeys(candidate_ids):
-                candidate = self._ontology_candidate(document, candidate_id)
+                candidate = candidates.get(candidate_id)
                 if candidate is None:
                     raise OntologyPublicationConflict(
                         'stale_source', 'ontology source candidate no longer exists',
@@ -2043,12 +2095,13 @@ class Repository:
                     raise OntologyPublicationConflict(
                         'stale_source', 'ontology source candidate status changed',
                         details={'candidate_id': candidate_id})
-                if (candidate_id in fingerprints
-                        and self._publish_fingerprint(candidate)
-                        != fingerprints[candidate_id]):
-                    raise OntologyPublicationConflict(
-                        'stale_source', 'ontology source candidate changed',
-                        details={'candidate_id': candidate_id})
+                if candidate_id in fingerprints:
+                    if candidate_id not in digests:
+                        digests[candidate_id] = self._publish_fingerprint(candidate)
+                    if digests[candidate_id] != fingerprints[candidate_id]:
+                        raise OntologyPublicationConflict(
+                            'stale_source', 'ontology source candidate changed',
+                            details={'candidate_id': candidate_id})
 
     def _recheck_governed_publish(self, prepared):
         project_id, draft_id = prepared['project_id'], prepared['draft_id']
@@ -2211,7 +2264,7 @@ class Repository:
         return ontology_id if value == '__PUBLISHED_ONTOLOGY_ID__' else value
 
 
-    def _apply_ontology_source_effects(self, prepared, draft, ontology):
+    def _apply_ontology_source_effects(self, prepared, draft, ontology, *, verified_records):
         plan = prepared.get('source_effect_plan')
         context = draft.get('source_context') or {}
         direct_effect = context.get('publication_effects')
@@ -2229,11 +2282,11 @@ class Repository:
                            if x['effects'].get('discovery_run_id') in expected_runs]
             if actual_runs != expected_runs:
                 raise OntologyPublicationConflict('stale_source', '复合来源绑定集合已变化')
-            current = self.current_records(prepared['project_id'],
-                kinds=['entity', 'relation', 'attribute'])
             # The discovery plan fingerprints only materialized, non-deleted facts.
-            current_versions = sorted((x['id'], x['version_id']) for x in current
-                                      if not x.get('metadata', {}).get('_deleted'))
+            current_versions = sorted(
+                (row['id'], row['version_id']) for row in verified_records
+                if row['kind'] in {'entity', 'relation', 'attribute'}
+                and not row.get('metadata', {}).get('_deleted'))
             # Validate every dependency against the same pre-write snapshot.
             for entry in entries:
                 child = entry['plan']
@@ -2441,19 +2494,23 @@ class Repository:
                 },
             }
             effect_plan = prepared.get('source_effect_plan') or {}
+            verified_records = ()
             if (draft.get('source_context') or {}).get('intake_bindings'):
                 formal = effect_plan.get('formal_write_plan')
                 if (not isinstance(formal, dict) or formal.get('operation') != 'adopt_discovery'
                         or formal.get('project_id') != prepared['project_id']
-                        or self._publish_fingerprint({k:v for k,v in formal.items() if k!='fingerprint'}) != formal.get('fingerprint')
-                        or self._formal_write_dependencies(self._formal_write_snapshot_data(prepared['project_id'])) != formal.get('dependencies')):
+                        or self._publish_fingerprint({k:v for k,v in formal.items() if k!='fingerprint'}) != formal.get('fingerprint')):
                     raise OntologyPublicationConflict('stale_source', 'canonical intake fact plan changed')
+                snapshot = self._formal_write_snapshot_data(prepared['project_id'])
+                if self._formal_write_dependencies(snapshot) != formal.get('dependencies'):
+                    raise OntologyPublicationConflict('stale_source', 'canonical intake fact plan changed')
+                verified_records = snapshot['records']
             ontology = self._insert_ontology_version(
                 prepared['project_id'], prepared['turtle'], prepared['summary'],
                 metadata, created_at=completed_at,
                 reuse_version=prepared['reuse_version'])
             effect_record_ids = self._apply_ontology_source_effects(
-                prepared, draft, ontology)
+                prepared, draft, ontology, verified_records=verified_records)
             self._record_ontology_publish_provenance(
                 prepared, draft, ontology, request, completed_at)
             cursor = self._db.execute(
@@ -2584,6 +2641,12 @@ class Repository:
 
     def get_discovery_run(self, project_id, run_id):
         return self._discovery_runs.get(project_id, run_id)
+
+    def intake_source_snapshots(self, project_id, run_ids):
+        return self._discovery_runs.source_snapshots(project_id, run_ids)
+
+    def overlapping_intake_bindings(self, project_id, candidate_ids):
+        return self._discovery_runs.overlapping_intake_bindings(project_id, candidate_ids)
 
     def list_discovery_runs(self, project_id):
         return self._discovery_runs.list(project_id)

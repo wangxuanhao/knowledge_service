@@ -58,13 +58,15 @@
   const make=(tag,text,className='')=>{const n=document.createElement(tag);n.textContent=text??'';n.className=className;return n;};
   const labels={heading:'标题',paragraph:'段落',table:'表格',list:'列表',code:'代码',blockquote:'引用',image:'图片',image_ocr:'图片 OCR',completed:'识别成功',partial:'部分完成',failed:'识别失败',pending:'待识别',processing:'识别中',low_confidence:'置信度不足',needs_attention:'需要处理',available:'已固化',missing:'缺失',ignored:'已人工忽略',external_unfrozen:'外部图片，未固化'};
   const dialog=make('dialog','','source-reader');dialog.id='source-reader';dialog.setAttribute('aria-labelledby','source-reader-title');
-  const header=make('header'),title=make('h2','固定版本原文');title.id='source-reader-title';
+  const header=make('header',undefined,'document-preview-header'),title=make('h2','固定版本原文');title.id='source-reader-title';
   const close=make('button','关闭 ×','secondary');close.type='button';close.onclick=()=>dialog.close();
-  header.append(title,close);
+  const headerActions=make('div',undefined,'document-preview-actions'),headerDownload=make('span');
+  const comparison=make('button','法规对照','secondary');comparison.type='button';comparison.hidden=true;
+  headerActions.append(comparison,headerDownload,close);header.append(title,headerActions);
   const note=make('p','','source-reader-note'),tabs=make('nav','','source-reader-tabs'),body=make('article','','source-reader-body');tabs.setAttribute('aria-label','来源视图');body.tabIndex=0;
   dialog.append(header,note,tabs,body);document.body.append(dialog);
   let controller=null,serial=0,viewSerial=0,returnFocus=null,selectedTab='reading',content=null,restoreFocus=true;
-  function clearContent(){content?.dispose();content=null;}
+  function clearContent(){content?.dispose();content=null;headerDownload.replaceChildren();}
   dialog.addEventListener('close',()=>{controller?.abort();serial++;viewSerial++;clearContent();if(restoreFocus&&returnFocus?.isConnected)returnFocus.focus();restoreFocus=true;});
   function invalidate(){restoreFocus=false;if(dialog.open)dialog.close();else{controller?.abort();clearContent();serial++;viewSerial++;}}
   document.getElementById('project')?.addEventListener('change',invalidate);
@@ -111,12 +113,59 @@
     }
     return marks[0]||null;
   }
-  async function renderParsed({host:body,projectId,versionId,view,location=null,onLocate,onRefresh}){
+  async function readVideoAsr(projectId,versionId,assetId,signal,runId){
+    const result=await get(sourceUrl(projectId,versionId,'assets/'+encodeURIComponent(assetId)+'/asr'),signal);
+    const run=(result.runs||[]).find(item=>item.id===runId)||result.run||{status:'pending'};
+    return {run,segments:run.segments||result.segments||[]};
+  }
+  function addVideoTranscript({host,projectId,versionId,doc,view,location}){
+    if(!view.active()||!window.SourceContent.isVideoSource(doc))return;
+    host.classList.add('source-standalone-video');
+    view.addCleanup(()=>host.classList.remove('source-standalone-video'));
+    const assetId=host.querySelector('video[data-asset-id]')?.dataset.assetId;
+    if(!assetId)return;
+    const transcript=make('details',undefined,'source-video-transcript');
+    const state=make('p',undefined,'source-reader-note');state.setAttribute('role','status');
+    transcript.append(make('summary','语音转写'),state);host.append(transcript);
+    let requested=false;
+    transcript.addEventListener('toggle',async()=>{
+      if(!transcript.open||requested||!view.active())return;
+      requested=true;state.textContent='正在读取语音转写…';
+      try{
+        const {run,segments}=await readVideoAsr(projectId,versionId,assetId,view.signal,location?.asr_run_id);
+        if(!view.active())return;
+        const entries=segments.filter(segment=>Number.isFinite(segment.start_ms)&&segment.start_ms>=0&&segment.normalized_text);
+        if(!entries.length){
+          state.textContent=run.public_error||(run.status==='completed'?'未识别到语音。':'语音转写 · '+(labels[run.status]||run.status));
+          return;
+        }
+        state.remove();
+        const buttons=entries.map(segment=>{
+          const seconds=Math.floor(segment.start_ms/1000);
+          const time=String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
+          const button=make('button',undefined,'secondary source-asr-segment');button.type='button';
+          button.setAttribute('aria-pressed',String(location?.asr_segment_id===segment.id));
+          button.append(make('span',time,'source-video-timestamp'),document.createTextNode(' '+segment.normalized_text));
+          button.onclick=()=>{
+            if(!view.seekVideo(assetId,segment.start_ms))return;
+            for(const item of buttons)item.setAttribute('aria-pressed',String(item===button));
+          };
+          return button;
+        });
+        transcript.append(...buttons);
+      }catch(error){
+        if(error.name!=='AbortError'&&view.active()){
+          requested=false;state.textContent='语音转写读取失败，请重新展开查看。';
+        }
+      }
+    });
+  }
+  async function renderParsed({host:body,projectId,versionId,view,location=null,initialDocument=null,onLocate,onRefresh}){
     const {signal}=view;
     const accepts=view.active;
     const pinned=location?.chunk_version_id||location?.spans?.[0]?.chunk_version_id;
     const query=pinned?'?'+new URLSearchParams({chunk_version_id:pinned}):'';
-    const doc=await get(sourceUrl(projectId,versionId)+query,signal);
+    const doc=pinned||!initialDocument?await get(sourceUrl(projectId,versionId)+query,signal):initialDocument;
     if(!accepts())return;
     body.replaceChildren();
     for(const chunk of doc.chunks||[]){
@@ -136,11 +185,10 @@
       const section=make('section','','source-parsed-block');section.append(make('h3',asset.original_path||'图片'),make('p','附件状态：'+(labels[asset.status]||asset.status||'未处理')));
       if(asset.provenance?.media_type==='video'){
         if(asset.kind==='external'){section.append(make('p','外部视频，未固化。请提供本地视频附件。'));body.append(section);continue;}
-        const result=await get(sourceUrl(projectId,versionId,'assets/'+encodeURIComponent(asset.id)+'/asr'),signal);
+        const {run,segments}=await readVideoAsr(projectId,versionId,asset.id,signal,location?.asr_run_id);
         if(!accepts())return;
-        const run=(result.runs||[]).find(item=>item.id===location?.asr_run_id)||result.run||{status:'pending'};
         section.append(make('p','ASR 状态：'+(labels[run.status]||run.status)),make('p',(run.engine||'SenseVoice / FSMN-VAD')+' '+(run.engine_version||'')));
-        for(const segment of run.segments||result.segments||[]){
+        for(const segment of segments){
           const seek=make('button',(segment.start_ms/1000).toFixed(2)+'–'+(segment.end_ms/1000).toFixed(2)+' 秒 · '+segment.normalized_text,'secondary source-asr-segment');seek.type='button';
           seek.onclick=()=>{onLocate({asset_id:asset.id,start_ms:segment.start_ms,end_ms:segment.end_ms,asr_run_id:run.id,asr_segment_id:segment.id,tab:'reading'},doc);};section.append(seek);
         }
@@ -197,6 +245,7 @@
     controller?.abort();clearContent();controller=new AbortController();const {signal}=controller,token=++serial;
     if(!dialog.open)returnFocus=document.activeElement;restoreFocus=true;body.textContent='正在加载固定版本原文…';note.textContent='';
     title.textContent='固定版本原文';
+    comparison.hidden=true;comparison.onclick=null;
     for(const button of Object.values(tabButtons)){
       button.disabled=true;
       button.setAttribute('aria-pressed','false');
@@ -213,6 +262,10 @@
     }
     try{
       let doc=await get(sourceUrl(projectId,versionId),signal);if(token!==serial)return;
+      if(doc.document_id&&window.RegulatoryComparison){
+        comparison.hidden=false;
+        comparison.onclick=()=>window.RegulatoryComparison.openFromReader(projectId,doc.document_id,versionId);
+      }
       title.textContent=window.SourceContent.isPdfSource(doc)?window.SourceContent.sourceInfo(doc).filename:doc.original_name||doc.title||'固定版本原文';const versionNote='固定版本 '+(doc.version||versionId)+' · '+(doc.sha256||doc.source_object?.sha256||'');note.textContent=versionNote;
       let locationMissing=false;
       const lookupAssertion=!location&&assertionId;
@@ -240,7 +293,7 @@
       if(location?.media_locations?.length&&!location.asset_id)location={...location,...location.media_locations[0]};
       const documentSignal=signal;
       let rendered=null,raw=null;
-      async function show(tab){
+      async function show(tab,initialDocument=null){
         if(token!==serial||!dialog.open)return;
         selectedTab=tab;clearContent();const display=++viewSerial;
         const accepts=()=>token===serial&&display===viewSerial&&selectedTab===tab&&dialog.open;
@@ -266,11 +319,16 @@
               await view.renderPdf(doc,pdfPage(doc,location),location);
               if(!accepts())return;
             }else{
+              const source=window.SourceContent.sourceInfo(doc);
               rendered??=await get(sourceUrl(projectId,versionId,'rendered'),signal,true);if(!accepts())return;
               view.mount(rendered);
+              const downloads=window.SourceContent.downloadOptions(doc);
+              const original=downloads.find(option=>option.suffix==='package')||downloads[0];
+              headerDownload.append(view.downloadLink({...original,label:source.packaged?'下载原始 ZIP':'下载原件'}));
+              addVideoTranscript({host:body,projectId,versionId,doc,view,location});
             }
           }else{
-            const source=await renderParsed({host:body,projectId,versionId,view,location,
+            const source=await renderParsed({host:body,projectId,versionId,view,location,initialDocument,
               onLocate(target){if(accepts()){location=target;return show('reading');}},
               onRefresh:()=>show('parsed')});
             if(!source||!accepts())return;
@@ -342,8 +400,10 @@
         b.onclick=()=>show(id);
         b.disabled=false;
       }
-      await show(location?.tab==='parsed'?'parsed':'reading');
+      // Later tab changes and recognition actions reread the current parse results.
+      if(location?.tab==='parsed')await show('parsed',doc);
+      else await show('reading');
     }catch(e){if(e.name!=='AbortError'&&token===serial&&dialog.open)showReadError(e,'未找到对应的冻结文件版本');}
   }
-  window.SourceReader={open,renderParsed,dispose:invalidate,boxStyle,sourceUrl,tableRowRange,characterRange,ocrProgress,pdfPage};
+  window.SourceReader={open,renderParsed,addVideoTranscript,dispose:invalidate,boxStyle,sourceUrl,tableRowRange,characterRange,ocrProgress,pdfPage};
 })();

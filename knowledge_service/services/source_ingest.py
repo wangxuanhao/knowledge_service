@@ -1,8 +1,13 @@
 """Build searchable streams while keeping frozen reading media independent of OCR."""
 from contextlib import nullcontext
+import logging
+
+from ..core.logging import log_context, log_operation
 from ..integrations.image_ocr import OCRError
 from ..integrations.video_asr import ASRError
 from .chunking import split_source_blocks,split_mapped_chunks
+
+LOG = logging.getLogger(__name__)
 
 
 def _table_fragment_payload(block,start,end):
@@ -71,7 +76,9 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
                 receipt=sources.asr(project_id,source['id'],asset['id']) if is_video else sources.ocr(project_id,source['id'],asset['id'])
                 run=receipt.get('run') or {'status':'pending'}
             else:
-                with ocr_semaphore if ocr_semaphore is not None and not is_video else nullcontext():
+                slot = ocr_semaphore if ocr_semaphore is not None and not is_video else nullcontext()
+                with log_context(project_id=project_id, asset_id=asset['id']), log_operation(
+                        LOG, '视频语音转写' if is_video else '图片文字识别'), slot:
                     run=processor.process_asset(project_id,source['id'],asset['id'])
         except (OCRError,ASRError) as exc:
             if not is_video and exc.code == 'source_asset_missing':

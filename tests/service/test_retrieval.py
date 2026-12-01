@@ -37,18 +37,22 @@ class SemanticEncoder(Encoder):
 
 def activate_index(repo, project, encoder):
     """Publish this fixture's index identity through the real PG lease guards."""
+    from keyword_index_fixture import SEARCH_CAPABILITIES
     from knowledge_service.domain.search_filter_catalog import default_catalog
+    from knowledge_service.domain.search_projection import PROJECTION_SCHEMA_VERSIONS
     from knowledge_service.services.projection_sync import ProjectionSync
 
-    sync = ProjectionSync(repo.projections, {}, schema_version=3)
+    version = PROJECTION_SCHEMA_VERSIONS['milvus']
+    sync = ProjectionSync(repo.projections, {}, schema_version=version)
     rebuild = repo.projections.begin_rebuild(
-        project, 'milvus', 3, 'retrieval-fixture', lease_guard=sync._rebuild_lease_guard,
+        project, 'milvus', version, 'retrieval-fixture', lease_guard=sync._rebuild_lease_guard,
         embedding_model=encoder.identity, dim=encoder.dimension)
-    state = {**rebuild['state'], 'catalog': default_catalog().to_dict()}
-    with repo.projections.activation_guard(project, rebuild['claim'], 3) as watermark:
+    state = {**rebuild['state'], 'catalog': default_catalog().to_dict(),
+             'search_capabilities': list(SEARCH_CAPABILITIES)}
+    with repo.projections.activation_guard(project, rebuild['claim'], version) as watermark:
         assert watermark == rebuild['snapshot_seq']
-        repo.projections.activate_index(rebuild['claim'], 3, watermark, state)
-    index = repo.projections.search_index(project, 3)
+        repo.projections.activate_index(rebuild['claim'], version, watermark, state)
+    index = repo.projections.search_index(project, version)
     assert (index['embedding_model'], index['dim'], index['watermark']) == (
         encoder.identity, encoder.dimension, repo.projections.project_watermark(project))
     assert index['catalog'] == default_catalog().to_dict()

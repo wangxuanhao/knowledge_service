@@ -44,7 +44,7 @@ class ApprovedDependencies:
         return list(dict.fromkeys(missing))
 
 
-def composite_plan(drafts, project_id, draft, turtle, approved):
+def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=None):
     context = draft.get('source_context') or {}
     entries = []
     direct_effect = context.get('publication_effects')
@@ -55,11 +55,12 @@ def composite_plan(drafts, project_id, draft, turtle, approved):
         view = {**draft, 'source_context': {**context, 'intake_bindings': []}}
         plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved)
         entries.append({'effects': direct_effect, 'source_kind': draft['source_kind'], 'plan': plan})
+    options = {'dependencies': dependencies} if dependencies is not None else {}
     for run_id in intake_run_ids(context):
         effects = {'kind': 'discovery', 'discovery_run_id': run_id}
         view = {**draft, 'source_kind': 'discovery',
                 'source_context': {**context, 'publication_effects': effects, 'intake_bindings': []}}
-        plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved)
+        plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved, **options)
         entries.append({'effects': effects, 'source_kind': 'discovery', 'plan': plan})
     seen = {}
     batches = []
@@ -89,7 +90,7 @@ def composite_plan(drafts, project_id, draft, turtle, approved):
         if record.get('kind') in {'entity', 'relation', 'attribute'}]
     existing = drafts.repository.current_records(
         project_id, kinds=['entity', 'relation', 'attribute'])
-    approved_ontology = Ontology(turtle)
+    approved_ontology = dependencies.ontology if dependencies is not None else Ontology(turtle)
     report = approved_ontology.validate_timeline(materialization_context(records, existing))
     if not report['conforms']:
         raise ValidationFailed(

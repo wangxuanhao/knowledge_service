@@ -17,7 +17,6 @@ _ACTIVITY_KINDS = {
     'retrieval', 'answer', 'ontology_draft', 'ontology_publish',
 }
 _TERMINAL_STATUSES = {'completed', 'failed', 'cancelled'}
-# Nine parameters per row keep each statement well below PostgreSQL's limit.
 _EDGE_INSERT_BATCH_SIZE = 1000
 _EDGE_RELATIONS = {
     'considered', 'used', 'offered', 'cites', 'supported-by', 'decided-by',
@@ -284,23 +283,28 @@ class ProvenanceStore:
                 if self._canonical_json(json.loads(row['payload'])) != encoded:
                     raise ValueError('版本冲突：溯源边已存在')
                 continue
-            missing.append((
-                edge.get('id') or str(uuid4()), project_id, edge['activity_id'],
-                edge['source_ref'], edge['relation'], edge['target_ref'],
-                edge['ordinal'], encoded,
-                edge.get('created_at') or default_created_at or utc_now()))
+            missing.append({
+                'id': edge.get('id') or str(uuid4()),
+                'source_ref': edge['source_ref'], 'relation': edge['relation'],
+                'target_ref': edge['target_ref'], 'ordinal': edge['ordinal'],
+                'payload': encoded,
+                'created_at': str(edge.get('created_at') or default_created_at or utc_now()),
+            })
 
         # Validate the entire frozen set before writing. The caller owns the
         # transaction, so a failure in any later batch rolls back every batch.
         for offset in range(0, len(missing), _EDGE_INSERT_BATCH_SIZE):
             batch = missing[offset:offset + _EDGE_INSERT_BATCH_SIZE]
-            placeholders = ','.join('(?,?,?,?,?,?,?,?,?)' for _ in batch)
             try:
                 self._db.execute(
-                    f'''INSERT INTO provenance_edges
+                    '''INSERT INTO provenance_edges
                         (id,project_id,activity_id,source_ref,relation,target_ref,
-                         ordinal,payload,created_at) VALUES {placeholders}''',
-                    [value for values in batch for value in values])
+                         ordinal,payload,created_at)
+                       SELECT id,?,?,source_ref,relation,target_ref,ordinal,payload,created_at
+                       FROM jsonb_to_recordset(?::jsonb) AS e(
+                           id text, source_ref text, relation text, target_ref text,
+                           ordinal integer, payload text, created_at timestamptz)''',
+                    (project_id, activity_id, _json(batch)))
             except IntegrityError as exc:
                 # A failed PostgreSQL statement aborts the transaction: do not
                 # issue a recovery SELECT. Only this exact PK violation is an

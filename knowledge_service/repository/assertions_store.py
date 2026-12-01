@@ -30,6 +30,12 @@ class AssertionStore:
         return item
 
     @staticmethod
+    def _origin(assertion):
+        return {key: assertion.get(key) for key in (
+            'id', 'kind', 'document_id', 'document_version_id', 'chunk_id',
+            'source_hash', 'start_char', 'end_char', 'quote', 'payload')}
+
+    @staticmethod
     def _validate_assertion(item):
         if not isinstance(item, dict):
             raise ValueError('断言必须是对象')
@@ -73,13 +79,8 @@ class AssertionStore:
             if initial_acceptance is not None:
                 raise ValueError('版本冲突：断言已存在')
             existing = self._assertion(old)
-            comparable = {
-                key: existing.get(key) for key in (
-                    'id', 'kind', 'document_id', 'document_version_id', 'chunk_id',
-                    'source_hash', 'start_char', 'end_char', 'quote', 'payload')
-            }
-            proposed = {key: item.get(key) for key in comparable}
-            if existing['project_id'] == project_id and comparable == proposed:
+            if (existing['project_id'] == project_id
+                    and self._origin(existing) == self._origin(item)):
                 return existing
             raise ValueError('断言出现 ID 冲突')
         now = recorded_at or utc_now()

@@ -44,6 +44,7 @@ async function fixture(viewport={width:1440,height:1000},options={}){
   await page.addScriptTag({path:path.join(web,'entity-mindmap-export.js')});
   await page.addScriptTag({path:path.join(web,'entity-mindmap-view.js')});
   await page.addScriptTag({path:path.join(web,'entity-mindmap-explorer.js')});
+  await page.addScriptTag({path:path.join(web,'entity-attribute-panel.js')});
   await page.evaluate(()=>{
     const get=id=>document.getElementById(id),host=get('mindmap-canvas');
     window.chart=echarts.init(host);window.inspectedEntities=[];
@@ -114,6 +115,76 @@ async function assertFitted(page){
     assert.ok(node.y-node.height/2>=23&&node.y+node.height/2<=result.height-23,JSON.stringify({node,result}));
   }
 }
+
+test('expand one layer reveals each loaded level without opening entity details',async()=>{
+  const page=await fixture();
+  try{
+    await page.getByRole('button',{name:'收起全部',exact:true}).click();
+    const expand=page.getByRole('button',{name:'展开一层',exact:true});
+    await expand.click();
+    assert.match(await page.locator('#mindmap-summary').innerText(),/已显示 3 \/ 4/);
+    await expand.click();
+    assert.match(await page.locator('#mindmap-summary').innerText(),/已显示 4 \/ 4/);
+    assert.equal(await expand.isDisabled(),true);
+    assert.deepEqual(await page.evaluate(()=>inspectedEntities),[]);
+  }finally{await page.close();}
+});
+
+test('relation arrowheads reverse for incoming edges and rotate with the layout',async()=>{
+  const page=await fixture();
+  try{
+    await page.evaluate(()=>mindmapView.render({tree:{id:'root',text:'根',children:[
+      {id:'incoming',text:'入向',predicate:'支持',direction:'incoming'},
+      {id:'outgoing',text:'出向',predicate:'排除',direction:'outgoing'},
+      {id:'legacy',text:'旧关系',predicate:'关联'},
+    ]}}));
+    const placements=()=>page.locator('.mindmap-edge-arrows polygon').evaluateAll(arrows=>{
+      const {nodes}=mindmapView.geometry();
+      const targets=[nodes.find(node=>node.id==='mindmap-root'),nodes.find(node=>node.id==='mindmap-root.1')];
+      return arrows.map((arrow,index)=>{
+        const {matrix}=arrow.transform.baseVal.consolidate(),target=targets[index];
+        const gap=Math.max(Math.abs(matrix.e-target.x)-target.width/2,Math.abs(matrix.f-target.y)-target.height/2);
+        return [matrix.a,matrix.b,gap];
+      });
+    });
+    await settle(page);
+    assert.equal((await placements()).length,2);
+    let [incoming,outgoing]=await placements();
+    assert.ok(incoming[0]<0&&outgoing[0]>0);
+    for(const [, ,gap] of [incoming,outgoing])assert.ok(gap>=0&&gap<=4,`horizontal card gap: ${gap}`);
+    await page.getByRole('button',{name:'纵向布局',exact:true}).click();await settle(page);
+    [incoming,outgoing]=await placements();
+    assert.ok(incoming[1]<0&&outgoing[1]>0);
+    for(const [, ,gap] of [incoming,outgoing])assert.ok(gap>=0&&gap<=4,`vertical card gap: ${gap}`);
+    await page.getByRole('button',{name:'收起全部',exact:true}).click();await settle(page);
+    assert.deepEqual(await placements(),[]);
+  }finally{await page.close();}
+});
+
+test('mindmap details dock beside the chart and preserve view controls',async()=>{
+  const page=await fixture();
+  try{
+    await page.evaluate(()=>EntityAttributePanel.open({entity:{id:'a',text:'实体详情名称'},projectId:'p',
+      dock:document.getElementById('tab-mindmap'),onLocateLedger:()=>{},
+      request:async()=>({entity:{id:'a'},groups:[],property_count:0,value_count:0})}));
+    const drawer=page.locator('.entity-attribute-dialog'),canvas=page.locator('#mindmap-canvas');
+    await settle(page);
+    const [drawerBox,canvasBox]=await Promise.all([drawer.boundingBox(),canvas.boundingBox()]);
+    assert.ok(canvasBox.x+canvasBox.width<=drawerBox.x,'entity details must not cover the diagram');
+    const action=await drawer.getByRole('button',{name:'在台账查看'}).boundingBox();
+    const close=await drawer.getByRole('button',{name:'关闭实体属性'}).boundingBox();
+    assert.ok(close.x-action.x-action.width<=12,'drawer actions should be grouped together');
+    await page.getByRole('button',{name:'全屏',exact:true}).click();
+    await page.getByRole('button',{name:'退出全屏',exact:true}).click();
+    await page.setViewportSize({width:390,height:844});await settle(page);
+    const layer=page.getByRole('button',{name:'展开一层',exact:true});
+    await layer.scrollIntoViewIfNeeded();
+    const layerBox=await layer.boundingBox(),sheet=await drawer.boundingBox();
+    assert.ok(layerBox.y+layerBox.height<=sheet.y,'bottom sheet must leave the expansion toolbar accessible');
+    await drawer.getByRole('button',{name:'关闭实体属性'}).click();
+    assert.equal(await drawer.isVisible(),false);
+  }finally{await page.close();}
+});
 
 test('blank canvas margins pan in both directions and keep dragging outside the host',async()=>{
   const page=await fixture();
@@ -458,7 +529,7 @@ test('route controls highlight only the loaded occurrence path and can clear it'
   const page=await fixture();
   try{
     await page.evaluate(()=>mindmapView.render({tree:{id:'a',text:'甲节点',children:[
-      {id:'b',text:'乙节点',predicate:'属于',children:[{id:'c',text:'丙节点',predicate:'关联'}]},
+      {id:'b',text:'乙节点',predicate:'属于',direction:'outgoing',children:[{id:'c',text:'丙节点',predicate:'关联'}]},
       {id:'d',text:'丁节点',predicate:'引用'}]}}));
     await page.locator('#mindmap-trace-panel summary').click();
     await page.getByLabel('路径起点').selectOption('mindmap-root.0.0');
@@ -466,7 +537,8 @@ test('route controls highlight only the loaded occurrence path and can clear it'
     await page.getByRole('button',{name:'追踪路径',exact:true}).click();
     const detail=await page.locator('#mindmap-trace-path').innerText();
     for(const fact of ['丙节点','乙节点','甲节点','丁节点','属于','关联','引用'])assert.ok(detail.includes(fact),detail);
-    assert.match(await page.locator('#mindmap-trace-status').innerText(),/不表示关系方向/);
+    assert.ok(detail.includes('甲节点 —属于→ 乙节点'),detail);
+    assert.match(await page.locator('#mindmap-trace-status').innerText(),/箭头指向关系客体/);
     const marked=await page.evaluate(()=>{
       const result=[];chart.getModel().getSeriesByIndex(0).getData().each(index=>{
         const row=chart.getModel().getSeriesByIndex(0).getData().getRawDataItem(index);

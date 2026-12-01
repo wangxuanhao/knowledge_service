@@ -2,7 +2,8 @@
 (function(root){
   'use strict';
   const tokens=Object.freeze({background:'#ffffff',edge:'#819db4',text:'#4e646c',outline:'#ffffff',selected:'#1689e9',
-    nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.35,edgeWidth:1,edgeCurveness:.1,selectedEdgeWidth:2});
+    nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.55,edgeWidth:1.2,edgeCurveness:.1,
+    edgeArrowSize:Object.freeze([5,8]),selectedEdgeWidth:2});
   const rgbCache=new Map();
   const attribute=record=>record?.kind==='attribute_value'||record?.virtual===true&&record?.type==='KS_ATTRIBUTE_VALUE';
   function categoryKey(record){return attribute(record)?'attribute:':'entity:'+String(record?.type||'');}

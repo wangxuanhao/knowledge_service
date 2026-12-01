@@ -118,6 +118,8 @@ def test_response_projection_requires_explicit_receipt_envelope():
 
 
 def test_review_view_routes_delegate_with_original_arguments_and_server_actors(monkeypatch):
+    from contextlib import nullcontext
+
     full = preview_fixture()
     engine = object.__new__(OntologyDrafts)
     calls = []
@@ -169,6 +171,7 @@ def test_review_view_routes_delegate_with_original_arguments_and_server_actors(m
         response = {'draft': full, **receipt} if envelope else full
         monkeypatch.setattr(engine, name, stub(name, response))
     monkeypatch.setattr(engine, 'get', stub('get', full))
+    monkeypatch.setattr(engine, 'read_view', lambda: nullcontext(engine))
     app = FastAPI()
     app.state.auth_disabled = True
     install(app, SimpleNamespace(ontology_drafts=lambda **_: engine))

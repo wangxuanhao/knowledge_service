@@ -130,7 +130,56 @@
   let refreshEpoch = 0;
   let gateEpoch = 0;
   let projectEpoch = 0;
+  const draftWrites = new Map();
+  const draftWriteLabels = {
+    edit: '正在保存本体草案', parents: '正在发现父类',
+    publish: '正在发布本体', review: '正在处理本体审核',
+  };
   const draftApi=(...args)=>window.OntologyDraftData?window.OntologyDraftData.request(...args):api(...args);
+
+  function draftWriteBlock(allowUnconfirmed = false) {
+    const active = draftWrites.get(current);
+    if (active) return draftWriteLabels[active.kind] + '，请等待完成后再操作。';
+    if (!allowUnconfirmed && window.OntologyPanel?.hasUnconfirmedPublication?.())
+      return '发布结果尚未确认，请先核对发布结果。';
+    return '';
+  }
+
+  function syncDraftWriteState() {
+    const parentButton = document.getElementById('om-discover-parents');
+    if (parentButton) {
+      const blocked = draftWriteBlock();
+      parentButton.disabled = !!(blocked || S.loading || S.preview || S.discoveringParents)
+        || (S.summary?.classes || []).filter(c => c.active !== false).length < 2;
+      parentButton.textContent = S.discoveringParents ? '正在发现父类…' : '发现父类';
+      parentButton.title = blocked || '根据当前草案或本体发现父类，只补充建议，审核发布后生效';
+    }
+  }
+
+  function beginDraftWrite(kind, allowUnconfirmed = false) {
+    if (draftWriteBlock(allowUnconfirmed)) return null;
+    const task = {project: current, kind};
+    draftWrites.set(current, task);
+    syncDraftWriteState();
+    emit('draft-write:changed');
+    return task;
+  }
+
+  function finishDraftWrite(task) {
+    if (!task || draftWrites.get(task.project) !== task) return;
+    draftWrites.delete(task.project);
+    if (current === task.project) {
+      syncDraftWriteState();
+      emit('draft-write:changed');
+    }
+  }
+
+  async function runDraftWrite(kind, operation) {
+    const task = beginDraftWrite(kind);
+    if (!task) throw new Error(draftWriteBlock());
+    try { return await operation(); }
+    finally { finishDraftWrite(task); }
+  }
   function acceptPublication(version,expected){
     if(current!==expected.projectId||S.draft?.id!==expected.draftId||S.draft.revision!==expected.revision||S.preview)return null;
     if(!version?.id)throw Error('发布回执缺少版本身份，请先核对发布结果。');
@@ -144,14 +193,18 @@
     S.gateLoadError=null;S.reviewLoadError=null;S.loading=false;S.error=null;inspectorOpen=false;
     window.OntologyWorkspace?.close({focus:false});compileGraph();render();return S.publication;
   }
-  async function refreshPublished(receipt){
+  async function refreshPublished(receipt,publishedRequest=null){
     if(!receipt||S.publication!==receipt||current!==receipt.projectId)return;
     if(receipt.promise)return receipt.promise;
     receipt.refreshState='loading';receipt.refreshError='';renderPublicationFeedback();
     const base=endpoint(''),isCurrent=()=>S.publication===receipt&&current===receipt.projectId;
     receipt.promise=(async()=>{
       try{
-        const [published,directory,discovery]=await Promise.all([api(base+'/ontology',undefined,'GET'),api(base+'/ontology-drafts',undefined,'GET'),api(base+'/ontology-discovery?compact=true',undefined,'GET')]);
+        const [published,directory,discovery]=await Promise.all([
+          publishedRequest??api(base+'/ontology',undefined,'GET'),
+          api(base+'/ontology-drafts',undefined,'GET'),
+          api(base+'/ontology-discovery?compact=true',undefined,'GET'),
+        ]);
         if(!isCurrent())return;
         if(!published?.id||!published.summary||!Array.isArray(directory.items))throw Error('页面同步响应不完整');
         receipt.refreshState='complete';
@@ -404,9 +457,23 @@
     return draft;
   }
 
-  // 发一条命令到当前草案：自动建草案 → 带乐观锁 revision → 返回更新后的草案并刷新
+  function applyDraftPreview(draft) {
+    S.draft = draft;
+    S.summary = draft.ontology;
+    S.showingDraft = true;
+    S.error = null;
+    compileGraph();
+    emit('graph:changed', { graph: S.graph });
+    emit('draft:changed', { draft });
+  }
+
+  // Save with the observed revision, then render the returned preview.
   async function sendCommand(command, source) {
     if (S.preview) throw new Error('历史版本只读：请先回到最新，或从版本管理创建新草案。');
+    return runDraftWrite('edit', () => commitDraftCommand(command, source));
+  }
+
+  async function commitDraftCommand(command, source) {
     const project = current;
     if (source) {
       const visibleDraft = S.showingDraft ? S.draft : null;
@@ -436,9 +503,20 @@
       : S.draft?.id !== draft.id || S.draft?.revision !== draft.revision;
     if(S.preview||draftChanged)
       throw new Error(`修改已保存到原草案 ${updated?.id || draft?.id}，当前查看目标已变化；请返回原草案核对，避免重复提交。`);
-    S.draft = updated;
-    emit('draft:changed', { draft: updated });
-    await refresh();
+    if (updated?.ontology && updated.base_ontology_id === (S.ontologyId ?? null)) {
+      ++refreshEpoch;
+      S.loading = false;
+      S.gatesLoading = true;
+      S.stageAvailability = null;
+      S.readiness = null;
+      applyDraftPreview(updated);
+      render();
+      refreshGatesInBackground();
+    } else {
+      S.draft = updated;
+      emit('draft:changed', { draft: updated });
+      await refresh();
+    }
     return updated;
   }
 
@@ -532,6 +610,33 @@
     if (iri && S.view !== 'cards') window.OntologyCanvas?.focus?.(iri);
   }
 
+  function guardDirectoryGestures(directory) {
+    if (!directory) return;
+    let press = null;
+    directory.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      press = {id:event.pointerId, x:event.clientX, y:event.clientY, dragged:false};
+    });
+    directory.addEventListener('pointermove', event => {
+      if (press?.id === event.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 6) {
+        press.dragged = true;
+      }
+    });
+    for (const eventName of ['pointercancel', 'pointerleave']) {
+      directory.addEventListener(eventName, event => {
+        if (press?.id === event.pointerId) press.dragged = true;
+      });
+    }
+    directory.addEventListener('click', event => {
+      const dragged = press?.dragged;
+      press = null;
+      if (!dragged || event.detail === 0 ||
+          !event.target.closest('.om-hierarchy-directory > summary, [data-tree-toggle], [data-sel], .om-catalog-item')) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+  }
+
   // ---- 渲染：骨架构建一次，其余只更新可变部分 --------------------------------
   let built = false;
   const collapsedBranches=new Set();
@@ -559,12 +664,7 @@
       const field=display.closest?.('.om-display-control');if(field)field.hidden=display.disabled;
     }
     setInspector(inspectorOpen);
-    const parentButton = document.getElementById('om-discover-parents');
-    if (parentButton) {
-      parentButton.disabled = !!(S.loading || S.preview || S.discoveringParents)
-        || (S.summary && S.summary.classes || []).filter(c => c.active !== false).length < 2;
-      parentButton.textContent = S.discoveringParents ? '正在发现父类…' : '发现父类';
-    }
+    syncDraftWriteState();
     renderSidebar();
     renderVersionContext();
     renderPublicationFeedback();
@@ -583,7 +683,8 @@
 
   function openWorkspace(tab) {
     if(typeof current==='undefined'||!current){status('请先选择项目。',true);return;}
-    render();window.OntologyWorkspace?.open(tab);
+    if(!document.getElementById('om-workspace-shell'))render();
+    window.OntologyWorkspace?.open(tab);
   }
   function renderPublicationFeedback(){
     const host=document.getElementById('om-publication-feedback');if(!host)return;
@@ -718,6 +819,7 @@
     document.getElementById('om-pending-intake')?.addEventListener('click',()=>openIntake());
     if (parentButton) parentButton.addEventListener('click', () => { void discoverParents(); });
     const display=document.getElementById('om-node-display');
+    guardDirectoryGestures(document.getElementById('om-directory-content'));
     const directoryToggle=el.querySelector?.('.om-directory-toggle');
     directoryToggle?.addEventListener('click',()=>{
       const open=directoryToggle.getAttribute('aria-expanded')!=='true';
@@ -794,7 +896,17 @@
           <span class="om-chip attr"></span>${escHtml(label(a))}
           <span class="om-dtype">${escHtml(dtypeOf(a) || '?')}</span></li>`).join('') || '<li class="om-none">（还没有属性）</li>'}</ul>
       `;
-    host.querySelectorAll('[data-tree-toggle]').forEach(button=>button.addEventListener('click',event=>{event.stopPropagation();const id=button.dataset.treeToggle;if(collapsedBranches.has(id))collapsedBranches.delete(id);else collapsedBranches.add(id);renderSidebar();}));
+    host.querySelectorAll('[data-tree-toggle]').forEach(button=>button.addEventListener('click',event=>{
+      event.stopPropagation();
+      const id=button.dataset.treeToggle;
+      const hadFocus=document.activeElement===button;
+      if(collapsedBranches.has(id))collapsedBranches.delete(id);else collapsedBranches.add(id);
+      renderSidebar();
+      if(hadFocus){
+        const replacement=Array.from(host.querySelectorAll('[data-tree-toggle]')).find(node=>node.dataset.treeToggle===id);
+        replacement?.focus({preventScroll:true});
+      }
+    }));
     host.querySelectorAll('[data-sel]').forEach(li => li.addEventListener('click', (e) => {
       e.stopPropagation(); // 树是嵌套 li：阻止子类点击冒泡到父类，否则点到子类却选中父类
       select(li.dataset.sel);
@@ -839,7 +951,7 @@
     let candidates;
     if(!d)candidates='<p class="om-task-error">候选待办读取失败，数量暂不可用。</p><button type="button" id="om-retry-candidate-tasks" class="om-btn">重新读取待办</button>';
     else if(pending===0)candidates=`<p>暂无待核对候选${d.published===false?' · 尚未发布本体':''}</p>`;
-    else candidates=`<p title="从资料候选补充本体">${pendingCandidateSummary(d)}</p><button type="button" ${candidateControl} class="om-btn primary" title="打开清单与预览不会创建草案；确认加入后仍需审核发布" ${S.preview||S.discoveringParents?'disabled':''}>按资料核对候选</button>`;
+    else candidates=`<p title="从资料候选补充本体">${pendingCandidateSummary(d)}</p><button type="button" ${candidateControl} class="om-btn primary" title="打开清单与预览不会创建草案；确认加入后仍需审核发布" ${S.preview?'disabled':''}>按资料核对候选</button>`;
     const hasDraft=!!S.draft?.id&&OPEN_STATES.includes(S.draft.status);
     const chooseDraft=!hasDraft&&S.draftChoices.length>0;
     let drafts='';
@@ -864,24 +976,47 @@
   async function discoverParents() {
     if (S.discoveringParents || S.loading || S.preview) return;
     if ((S.summary && S.summary.classes || []).filter(c => c.active !== false).length < 2) return;
-    const project = current;
+    const task = beginDraftWrite('parents');
+    if (!task) {
+      if (typeof status === 'function') status(draftWriteBlock());
+      return;
+    }
+    const project = current, epoch = projectEpoch;
+    const isCurrent = () => current === project && projectEpoch === epoch;
     S.discoveringParents = true; render();
     if (typeof status === 'function') status('正在根据当前结构发现父类（调用模型），已有父类关系会保留…');
     try {
       const draft = await ensureDraft();
-      if (current !== project || S.preview) return;
+      if (!isCurrent() || S.preview) return;
       const result = await draftApi(endpoint(`/ontology-drafts/${encodeURIComponent(draft.id)}/discover-parents`),
         { expected_revision: draft.revision }, 'POST');
-      if (current !== project || S.preview || !S.draft || S.draft.id !== draft.id) return;
-      S.draft = result.draft;
-      await refresh();
-      if (current !== project) return;
+      if (!isCurrent() || S.preview || S.draft?.id !== draft.id) return;
+      if (S.draft.revision !== draft.revision && S.draft.revision !== result.draft.revision) return;
+      if (result.added_count) {
+        if (S.loading || !result.draft.ontology) await refresh();
+        else {
+          applyDraftPreview(result.draft);
+          refreshGatesInBackground();
+        }
+      }
+      if (!isCurrent()) return;
       if (typeof status === 'function') status(result.added_count
         ? `已补充 ${result.added_count} 条父类建议到草案，请校验并审核、发布后生效。`
         : '没有发现新增的父类关系；已存在的关系不会重复添加，可稍后再次发现。');
     } catch (error) {
-      if (current === project && typeof status === 'function') status('发现父类失败：' + (error.message || error), true);
-    } finally { S.discoveringParents = false; render(); }
+      if (isCurrent() && typeof status === 'function') {
+        if (['revision_conflict', 'draft_immutable', 'stale_base'].includes(error.code)) {
+          status('本体草案或正式版本已变化。请核对最新内容后，再发现父类。', true);
+          void refresh().catch(() => {});
+        } else {
+          status('发现父类失败：' + (error.message || error), true);
+        }
+      }
+    } finally {
+      if (isCurrent()) S.discoveringParents = false;
+      finishDraftWrite(task);
+      if (isCurrent()) render();
+    }
   }
 
   // ---- 挂载：点「本体建模层」页签 / 切项目时加载 ------------------------------
@@ -983,6 +1118,7 @@
 
   window.OntologyModel = {
     S, on, emit, render, refresh, refreshDraftState, ensureDraft, sendCommand, createTerm, select, compileGraph,acceptPublication,refreshPublished,
+    beginDraftWrite, finishDraftWrite, draftWriteBlock, syncDraftWriteState, runDraftWrite,
     selectDraft, createDraft, closeDraft, openCreate,openIntake,openWorkspace,openDraftHistory,
     uid, previewVersion, clearPreview, forkFrom, discoverParents,setInspector,
     status: (m, e) => (typeof status === 'function' ? status(m, e) : console.log(m)),

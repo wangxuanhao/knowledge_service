@@ -127,11 +127,12 @@ MOCKS = r"""() => {
       if(body.query)filtered=filtered.filter(row=>(row.id+' '+row.text).includes(body.query));
       const offset=Number(body.cursor||0),limit=body.limit||50;
       const pageRows=filtered.slice(offset,offset+limit);
-      // Counter-only limit=1 reads do not change which rows are visible.
       if(body.kinds?.length&&body.limit===50&&!body.record_ids)window.__visibleRecordIds=pageRows.map(row=>row.id);
       return payload({total:filtered.length,records:pageRows,
         next_cursor:offset+limit<filtered.length?String(offset+limit):null});
     }
+    if(parsed.pathname.endsWith('/records/counts'))
+      return payload({counts:Object.fromEntries(body.kinds.map(kind=>[kind,records.filter(row=>row.kind===kind).length]))});
     if(parsed.pathname.endsWith('/ontologies')) return payload({versions:[{id:'o1',version:1,created_at:'2026-01-01T00:00:00Z'}]});
     if(parsed.pathname.endsWith('/assertions/batch')){
       const ids=body?.record_ids;
@@ -178,14 +179,12 @@ def browser():
             browser.close()
 
 
-def _open(browser, tmp_path, before=None):
+def _open(browser, before=None):
     page = browser.new_page()
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.on('dialog', lambda dialog: dialog.accept())
-    shell = tmp_path / 'structure-ui.html'
-    shell.write_text(SHELL, encoding='utf-8')
-    page.goto(shell.as_uri())
+    page.set_content(SHELL)
     page.evaluate(MOCKS)
     if before:
         page.evaluate(before)
@@ -195,7 +194,7 @@ def _open(browser, tmp_path, before=None):
     page.add_script_tag(content='\n'.join(helpers))
     for stylesheet in ('style.css', 'workspace.css', 'library-workspace.css', 'records-view.css'):
         page.add_style_tag(path=str(WEB / stylesheet))
-    for script in ('workspace-context.js', 'workspace-drawers.js', 'record-version-context.js',
+    for script in ('display-time.js', 'workspace-context.js', 'workspace-drawers.js', 'record-version-context.js',
                    'record-attribute-editor.js', 'record-create.js', 'records-view.js'):
         page.add_script_tag(path=str(WEB / script))
     page.evaluate("() => window.WorkspaceContext.enter('records')")
@@ -225,8 +224,8 @@ def _open(browser, tmp_path, before=None):
     return page
 
 
-def test_pending_check_comes_from_server_and_opens_the_inbox(browser, tmp_path):
-    page = _open(browser, tmp_path)
+def test_pending_check_comes_from_server_and_opens_the_inbox(browser):
+    page = _open(browser)
     assert '有 2 个概念待建模' in page.inner_text('#ledger-pending-feedback')
     assert page.evaluate('window.__pendingOpened') == 0
     page.click('#ledger-open-pending')
@@ -237,26 +236,26 @@ def test_pending_check_comes_from_server_and_opens_the_inbox(browser, tmp_path):
     page.close()
 
 
-def test_unreadable_inbox_says_unreadable_not_zero(browser, tmp_path):
+def test_unreadable_inbox_says_unreadable_not_zero(browser):
     """读不到就写"读不到"：0 与"读不到"必须是两件事 —— 数字骗人比没有数字更糟。"""
-    page = _open(browser, tmp_path, before='() => { window.mockPendingFail = true; }')
+    page = _open(browser, before='() => { window.mockPendingFail = true; }')
     assert '治理信息读取失败' in page.inner_text('#ledger-pending-feedback')
     assert page.locator('#ledger-open-pending').count() == 0
     assert page.locator('#ledger-check-pending').is_enabled()
     page.close()
 
 
-def test_zero_pending_is_a_real_zero_from_the_server(browser, tmp_path):
+def test_zero_pending_is_a_real_zero_from_the_server(browser):
     """真的 0（本体里概念齐了）要显示 0，并且不能被当成"读不到"。"""
-    page = _open(browser, tmp_path, before='() => { window.mockPendingEmpty = true; }')
+    page = _open(browser, before='() => { window.mockPendingEmpty = true; }')
     assert '当前没有待建模概念' in page.inner_text('#ledger-pending-feedback')
     assert page.locator('#ledger-open-pending').count() == 0
     page.close()
 
 
-def test_row_badges_use_server_state_only(browser, tmp_path):
+def test_row_badges_use_server_state_only(browser):
     """徽标只认服务端给的 row.structure_pending：待定实心、已解除留灰、没有标记就不显示。"""
-    page = _open(browser, tmp_path)
+    page = _open(browser)
     badges = page.locator('#records .ledger-pending-badge')
     assert badges.count() == 2, '三条记录里只有两条带状态，第三条不该凭空出现徽标'
     first = badges.nth(0)
@@ -269,9 +268,9 @@ def test_row_badges_use_server_state_only(browser, tmp_path):
     page.close()
 
 
-def test_ledger_static_contract_keeps_the_boundary_copy(browser, tmp_path):
+def test_ledger_static_contract_keeps_the_boundary_copy(browser):
     """静态契约：文案与出处不许回退（前端不得自己判断"类型在不在本体里"）。"""
-    page = _open(browser, tmp_path)
+    page = _open(browser)
     assert page.evaluate('window.__pendingRequests') == [{
         'method': 'GET', 'path': '/api/projects/p1/structure-pending', 'body': None,
     }], '待定统计只能从服务器按需只读获取，不能由前端推算或写入'

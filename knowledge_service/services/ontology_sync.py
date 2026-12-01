@@ -4,9 +4,11 @@ import logging
 import hashlib
 import json
 import threading
+from time import perf_counter
 from uuid import uuid4
 
 from ..core.time import utc_now
+from ..core.logging import failure_location, log_context
 from ..utils.diagnostics import redact
 
 LOG = logging.getLogger(__name__)
@@ -46,7 +48,7 @@ class OntologySync:
                 if self.run_once():
                     continue
             except Exception:
-                LOG.exception('Ontology outbox polling failed')
+                LOG.exception('本体索引同步轮询失败，稍后重试')
             self.stopped.wait(self.poll_seconds)
 
     def run_once(self):
@@ -54,6 +56,12 @@ class OntologySync:
                                     lease_seconds=300)
         if task is None:
             return False
+        with log_context(project_id=task['project_id'], task_id=task['id'], task_kind='ontology_sync'):
+            return self._sync_claimed(task)
+
+    def _sync_claimed(self, task):
+        started = perf_counter()
+        LOG.debug('开始同步本体索引 · 尝试次数=%s', task.get('attempts', '-'))
         heartbeat_stop = threading.Event()
 
         def heartbeat():
@@ -70,6 +78,7 @@ class OntologySync:
             if not self.configured:
                 self.repo.update_task('ontology_sync_job', task,
                     {'status': 'disabled', 'error': 'Milvus 未启用；索引未同步'})
+                LOG.info('未启用 Milvus，已跳过本体索引同步')
                 return True
             store = self.service.reconnect_vector_store()
             if store is None or not store.available:
@@ -99,6 +108,8 @@ class OntologySync:
                     'attempts':max(0,task['attempts']-1),
                     'next_attempt_at':(datetime.now(timezone.utc)+timedelta(seconds=5)).isoformat(
                         timespec='microseconds').replace('+00:00','Z')})
+                LOG.debug('本体索引同步等待投影就绪 · 耗时=%.1f ms',
+                          (perf_counter()-started)*1000)
                 return True
             current = self.repo.get_ontology(task['project_id'])
             latest_rows = [r for r in self.repo.current_records(task['project_id'])
@@ -129,6 +140,9 @@ class OntologySync:
                         'record_signature': signature,
                         'embedding_model': self.service.encoder.identity,
                         'updated_at': utc_now()})
+            if result is not None:
+                LOG.info('本体索引同步完成 · 记录数=%d 耗时=%.1f ms',
+                         len(rows), (perf_counter()-started)*1000)
         except Exception as exc:
             attempts = task['attempts']
             delay = min(300, 2 ** min(attempts, 8))
@@ -138,6 +152,9 @@ class OntologySync:
                 'status': 'failed' if attempts >= 5 else 'retry_wait',
                 'error': redact(exc), 'next_attempt_at': retry_at,
                 'error_type': type(exc).__name__})
+            LOG.warning('本体索引同步失败 · 尝试次数=%d 重试等待=%s 耗时=%.1f ms · %s',
+                        attempts, f'{delay} 秒' if attempts < 5 else '已停止重试',
+                        (perf_counter()-started)*1000, failure_location(exc))
         finally:
             heartbeat_stop.set()
         return True

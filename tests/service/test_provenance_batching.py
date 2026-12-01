@@ -114,10 +114,11 @@ def test_later_batch_integrity_failure_rolls_back_without_id_conflict(tmp_path, 
 
     def observe(sql, params=()):
         is_insert = ' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES')
-        if is_insert and params[0] == edges[-1]['id']:
+        if is_insert and json.loads(params[2])[0]['id'] == edges[-1]['id']:
             # Fail a real non-PK integrity constraint after batch one succeeds.
-            params = list(params)
-            params[4] = 'invalid-relation'
+            rows = json.loads(params[2])
+            rows[0]['relation'] = 'invalid-relation'
+            params = (params[0], params[1], json.dumps(rows))
         cursor = execute(sql, params)
         if is_insert:
             inserted.append(cursor.rowcount)
@@ -235,11 +236,13 @@ def test_logical_uniqueness_failure_is_not_translated_to_id_conflict(tmp_path, m
     def collide_after_read(sql, params=()):
         if ' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES'):
             # Simulate a logical-key insertion after the reconciliation read.
+            row = json.loads(params[2])[0]
             execute(
                 '''INSERT INTO provenance_edges
                    (id,project_id,activity_id,source_ref,relation,target_ref,
                     ordinal,payload,created_at) VALUES (?,?,?,?,?,?,?,?,?)''',
-                ['different-id', *params[1:9]])
+                ('different-id', params[0], params[1], row['source_ref'], row['relation'],
+                 row['target_ref'], row['ordinal'], row['payload'], row['created_at']))
         return execute(sql, params)
 
     monkeypatch.setattr(repo._db, 'execute', collide_after_read)

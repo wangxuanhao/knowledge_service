@@ -6,7 +6,7 @@ from test_frontend_retrieval_flow import browser, workbench  # noqa: F401
 def test_qa_formatting_state_history_and_responsive_layout(workbench, tmp_path):
     page = workbench.page
     page.click('[data-tab="qa"]')
-    assert page.locator('.qa-page-heading h2').inner_text() == '知识问答'
+    assert page.get_by_role('heading', name='知识问答', exact=True).is_visible()
     assert page.locator('.qa-hero').evaluate('(el)=>getComputedStyle(el).display') == 'block'
     assert page.locator('#qa-as-of').count() == 0
     assert not page.locator('#qa-include-references').is_visible()
@@ -38,7 +38,7 @@ def test_qa_formatting_state_history_and_responsive_layout(workbench, tmp_path):
     assert not page.evaluate('Boolean(window.qaInjected)')
     assert page.locator('.qa-answer button.provenance-citation').count() == 1
     assert '未调用模型' in page.locator('.qa-answer-status').inner_text()
-    assert '877 ms' in page.locator('.qa-answer-status').inner_text()
+    assert '877 ms' in page.locator('.qa-answer-status').get_attribute('title')
     assert not page.locator('.qa-evidence-panel').is_visible()
     page.locator('.qa-evidence-toggle').click()
     assert page.locator('.qa-evidence-panel').is_visible()
@@ -48,8 +48,9 @@ def test_qa_formatting_state_history_and_responsive_layout(workbench, tmp_path):
         assert page.locator('#qa-composer').evaluate('(el)=>el.scrollWidth<=el.clientWidth+1')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
     page.reload(wait_until='load')
+    page.click('#qa-app-menu-toggle')
     page.click('[data-tab="qa"]')
     page.wait_for_selector('.qa-answer-status')
     assert '未调用模型' in page.locator('.qa-answer-status').inner_text()
-    assert '877 ms' in page.locator('.qa-answer-status').inner_text()
+    assert '877 ms' in page.locator('.qa-answer-status').get_attribute('title')
     assert not workbench.errors

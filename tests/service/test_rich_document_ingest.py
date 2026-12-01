@@ -112,10 +112,26 @@ def test_single_upload_maps_indexed_chunks_even_when_extraction_fails(tmp_path,m
     service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'))
     path=tmp_path/'a.md';path.write_bytes(b'Article evidence')
     uploads=DocumentUploads(tmp_path)
-    with pytest.raises(RuntimeError):uploads.ingest(service,project,StagedUpload(path,'a.md',16,sha256(path.read_bytes()).hexdigest()),UploadOptions(extraction_mode='discovery'),sources=sources)
+    staged = StagedUpload(path, 'a.md', 16, sha256(path.read_bytes()).hexdigest())
+    settings = UploadOptions(extraction_mode='discovery')
+    with pytest.raises(RuntimeError):
+        uploads.ingest(service, project, staged, settings, sources=sources, task_id='retry-upload')
     document=repo.current_records(project,kinds=['document'])[0]
+    assert document['metadata']['status'] == 'failed'
     version=document['metadata']['source_document_version_id']
-    assert sources.get(project,version)['chunks']
+    chunks = sources.get(project,version)['chunks']
+    assert chunks
+    assert [row['text'] for row in repo.document_chunks(project, document['id'])] == ['Article evidence']
+    assert not repo.current_records(project, kinds=['entity', 'relation', 'attribute'])
+    retained, = chunks
+    assert retained['spans']
+    monkeypatch.setattr(SemanticaExtractor, 'discover', lambda *a, **kw: [])
+    uploads.ingest(service, project, staged, settings, sources=sources, task_id='retry-upload')
+    current, = sources.get(project, version)['chunks']
+    assert current['version_id'] != retained['version_id']
+    assert len(repo.document_chunks(project, document['id'])) == 1
+    pinned, = sources.get(project, version, chunk_version_id=retained['version_id'])['chunks']
+    assert pinned['version_id'] == retained['version_id']
 
 
 @pytest.mark.parametrize('task_id',[None,'durable-task'])

@@ -1,5 +1,6 @@
 """Offline UX regressions: primary work is visible and choices look interactive."""
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -14,6 +15,9 @@ OUTPUT.mkdir(parents=True, exist_ok=True)
 def test_pending_work_and_draft_choices_are_visible_without_hierarchy(redesign_page, width):
     page, errors = redesign_page
     page.set_viewport_size({'width': width, 'height': 950})
+    workspace_menu = page.get_by_role('button', name='工作区菜单', exact=True)
+    if workspace_menu.is_visible():
+        workspace_menu.click()
     page.locator('[data-tab="ontology-model"]').click()
     page.wait_for_selector('#om-side', state='attached')
     page.evaluate('''()=>{
@@ -22,6 +26,10 @@ def test_pending_work_and_draft_choices_are_visible_without_hierarchy(redesign_p
           candidate_status_counts:{pending:9,included_in_draft:0}}});
       OntologyModel.refresh=async()=>{};OntologyModel.render();window.scrollTo(0,0);
     }''')
+    directory = page.get_by_role('button', name='术语目录', exact=True)
+    if directory.is_visible():
+        assert page.locator('#om-pending-intake').is_visible()
+        directory.click()
     work = page.locator('#om-candidate-tasks')
     assert work.count() == 1, 'Pending work needs its own always-visible region.'
     assert work.is_visible()
@@ -60,6 +68,11 @@ def test_pending_work_and_draft_choices_are_visible_without_hierarchy(redesign_p
     drawer = page.locator('#ontology-intake-drawer')
     drawer.locator('.oi-document-toggle').first.click()
     drawer.locator('.oi-document-body input[type=checkbox]').first.check()
+    bulk_suggested = drawer.get_by_role('button', name='批量采用已有类型建议（0 条）', exact=True)
+    assert bulk_suggested.is_disabled()
+    assert drawer.locator('.ontology-intake').get_attribute('aria-busy') == 'false'
+    bulk_suggested.hover()
+    assert bulk_suggested.evaluate('node => getComputedStyle(node).cursor') == 'not-allowed'
     next_step = drawer.get_by_role('button', name='下一步：选择处理方式', exact=True)
     if next_step.count():
         next_step.click()
@@ -99,6 +112,87 @@ def test_pending_work_and_draft_choices_are_visible_without_hierarchy(redesign_p
     close_box = drawer.locator('.workspace-drawer-close').bounding_box()
     assert close_box['y'] >= 0 and close_box['y'] + close_box['height'] <= 950
     assert drawer.evaluate('(node)=>node.scrollWidth<=node.clientWidth+1')
+    assert not errors, errors
+
+
+@pytest.mark.parametrize('width', [1440, 390])
+def test_candidate_drawer_load_all_reads_remaining_scope_once(redesign_page, width):
+    page, errors = redesign_page
+    page.set_viewport_size({'width': width, 'height': 950})
+    total = 845
+    documents = [{'document_id': f'doc-{i}', 'document_title': f'资料{i}',
+                  'total': 844 if i == 0 else 1, 'pending_count': 844 if i == 0 else 1}
+                 for i in range(2)]
+    reads = []
+
+    def candidates(route):
+        query = parse_qs(urlsplit(route.request.url).query)
+        offset, limit = (int(query[key][0]) for key in ('offset', 'limit'))
+        reads.append((route.request.method, offset, limit))
+        items = [{'id': f'candidate-{i}', 'kind': 'entity', 'text': f'候选 {i}',
+                  'document_id': 'doc-0' if i < 844 else 'doc-1'}
+                 for i in range(offset, min(offset + limit, total))]
+        route.fulfill(json={'items': items, 'total': total, 'documents': documents,
+                            'published_terms': [], 'expected_ontology_id': None})
+
+    page.route('**/ontology-discovery/candidates*', candidates)
+    page.evaluate("() => OntologyIntake.open({projectId:'p'})")
+    drawer = page.locator('#ontology-intake-drawer')
+    drawer.get_by_role('button', name='选择当前列表（100 条）', exact=True).click()
+    drawer.get_by_role('button', name='加载全部候选', exact=True).click()
+    drawer.get_by_text('已加载全部候选', exact=True).wait_for()
+
+    assert reads == [('GET', 0, 100), ('GET', 100, 745)]
+    assert page.evaluate('OntologyIntake.state.selected.length') == 100
+    assert drawer.evaluate('(node) => node.scrollWidth <= node.clientWidth + 1')
+    assert not errors, errors
+
+
+def test_candidate_conflict_compares_both_sides_and_defers_the_named_candidate(redesign_page):
+    page, errors = redesign_page
+    facts = [{'id': 'relation', 'kind': 'relation', 'subject': '网信部门', 'object': '安全审查',
+              'proposed_type': '组织', 'evidence': '网信部门组织安全审查', 'document_id': 'doc'},
+             {'id': 'entity', 'kind': 'entity', 'text': '其他组织', 'proposed_type': '组织',
+              'document_id': 'doc'}]
+    draft = {'id': 'current-draft', 'title': '本轮结构补充', 'revision': 2, 'status': 'pending'}
+    page.route('**/ontology-drafts', lambda route: route.fulfill(json={'items': [draft]}))
+    page.route('**/ontology-discovery/candidates*', lambda route: route.fulfill(json={
+        'items': facts, 'total': 2, 'published_terms': [], 'expected_ontology_id': None}))
+    previews = []
+
+    def preview(route):
+        selected = route.request.post_data_json['candidate_ids']
+        previews.append(selected)
+        conflicts = [{'code': 'term_kind_conflict', 'candidate_id': 'relation',
+                      'other_candidate_id': 'entity', 'target_label': '组织',
+                      'definition_source': 'selection', 'existing_kinds': ['class']}] if len(selected) == 2 else []
+        route.fulfill(json={'can_add': not conflicts, 'conflicts': conflicts,
+                            'associated_fact_scope': [row for row in facts if row['id'] in selected],
+                            'fact_outcomes': [{'candidate_id': item, 'outcome': 'pending'} for item in selected]})
+
+    page.route('**/ontology-discovery/selection-preview', preview)
+    page.evaluate('''draft => {
+      OntologyModel.refresh = async () => {};
+      Object.assign(OntologyModel.S, {draft, ontologyId: null, preview: null});
+      return OntologyIntake.open({projectId: 'p'});
+    }''', draft)
+    drawer = page.locator('#ontology-intake-drawer')
+    drawer.get_by_role('button', name='选择当前列表（2 条）', exact=True).click()
+    drawer.get_by_role('button', name='预览选中内容（只读）', exact=True).click()
+    compare = drawer.locator('.oi-term-conflict-sides')
+    compare.wait_for()
+    assert compare.get_by_role('heading', name='实体类型「组织」', exact=True).is_visible()
+    assert compare.get_by_role('heading', name='关系类型「组织」', exact=True).is_visible()
+    assert compare.evaluate('node => getComputedStyle(node).gridTemplateColumns.split(" ").length') == 2
+
+    page.set_viewport_size({'width': 390, 'height': 950})
+    assert compare.evaluate('node => getComputedStyle(node).gridTemplateColumns.split(" ").length') == 1
+    compare.get_by_role('button', name='保留此实体，暂缓关系候选', exact=True).click()
+    compare.get_by_text('已暂缓 · 可恢复', exact=True).wait_for()
+    assert drawer.get_by_role('button', name='确认加入草案，等待发布', exact=True).is_disabled()
+    drawer.get_by_role('button', name='重新预览本批候选', exact=True).click()
+    compare.wait_for(state='detached')
+    assert previews == [['entity', 'relation'], ['entity']]
     assert not errors, errors
 
 

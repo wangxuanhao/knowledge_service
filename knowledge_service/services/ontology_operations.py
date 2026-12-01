@@ -585,9 +585,16 @@ def apply_operations(base_turtle: str, operations: Iterable[dict], *,
     display paths use it when they intentionally omit the (fingerprint-covered)
     evidence payload; write paths keep full verification.
     """
+    ontology = replay_operations(base_turtle, operations, verify=verify)
+    return ontology.graph.serialize(format='turtle')
+
+
+def replay_operations(base_turtle: str, operations: Iterable[dict], *,
+                      verify: bool = True) -> Ontology:
+    """Return the checked graph for callers that also inspect its vocabulary."""
     ontology = Ontology(base_turtle)
     _apply_operations(ontology, operations, verify=verify)
-    return ontology.graph.serialize(format='turtle')
+    return ontology
 
 
 def _apply_operations(ontology: Ontology, operations: Iterable[dict], *,
@@ -651,10 +658,16 @@ class _TurtleOperationReplay:
             return len(values) <= (0 if action.startswith('add_') else 1)
         return False
 
-    def apply(self, operation: dict) -> None:
+    def apply(self, operation: dict, *, in_place: bool = False) -> None:
+        """Advance the prefix. Request-owned graphs may be discarded on failure."""
         if self.named and self._locally_checked(operation):
             _mutate_operations(self.ontology.graph, [operation], verify=True)
             self._turtle = None
+            return
+        if in_place:
+            _apply_operations(self.ontology, [operation])
+            self._turtle = None
+            self.named = False
             return
         if self._rebuild or self._turtle is None:
             self._turtle = self.ontology.graph.serialize(format='turtle')

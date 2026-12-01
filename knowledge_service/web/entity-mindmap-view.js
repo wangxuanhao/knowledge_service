@@ -2,6 +2,7 @@
 (function(root,factory){
   const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.EntityMindmapView=api;
 })(typeof window==='object'?window:globalThis,()=>{
+  const edgeColor='#8aada7',pathColor='#bd742b';
   const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const richText=value=>String(value??'').replace(/[{}|]/g,c=>({'{':'｛','}':'｝','|':'｜'}[c]));
   const units=char=>char.codePointAt(0)>255?2:1;
@@ -33,7 +34,7 @@
     function copy(node,key,depth){
       const children=(node.children||[]).map((child,i)=>copy(child,key+'.'+i,depth+1));
       return {id:key,entityId:node.id,name:node.text||'未命名实体',type:node.type,
-        predicate:node.predicate,children,collapsed:children.length>0&&depth>=2};
+        predicate:node.predicate,direction:node.direction,children,collapsed:children.length>0&&depth>=2};
     }
     const tree=copy(source,'mindmap-root',0);
     const secondLevelLeaves=tree.children.reduce((n,node)=>n+Math.max(1,node.children.length),0);
@@ -72,10 +73,13 @@
     let indexed=null,focusedId=null,viewFrame=null,autoFit=true,drag=null,suppressClick=false,hoverSerial=0;
     const Model=globalThis.EntityMindmapModel;
     const nodes=new Map(),listeners=new Set(),pathNodes=new Set(),pathEdges=new Set();
+    const svgNS='http://www.w3.org/2000/svg',document=host.ownerDocument;
+    const arrows=document.createElementNS(svgNS,'svg');
+    arrows.classList.add('mindmap-edge-arrows');arrows.setAttribute('aria-hidden','true');host.append(arrows);
     function notify(type){listeners.forEach(listener=>listener({type}));}
     function changed(){
       if(!tree||viewFrame!==null)return;
-      viewFrame=requestAnimationFrame(()=>{viewFrame=null;notify('view');});
+      viewFrame=requestAnimationFrame(()=>{viewFrame=null;drawArrows();notify('view');});
     }
     function syncTools(){
       Object.values(buttons).forEach(button=>{button.disabled=!tree;});
@@ -91,7 +95,7 @@
         symbol:'path://M12 0H196Q208 0 208 12V90Q208 102 196 102H12Q0 102 0 90V12Q0 0 12 0Z',symbolSize:dimensions,
         itemStyle:{color:isRoot?'#15534f':marked?'#fff4df':'#ffffff',borderColor:marked?'#bd742b':isRoot?'#15534f':color+'80',borderWidth:marked?2.5*scale:isRoot?0:1.2*scale,
           shadowColor:'rgba(21,66,66,.08)',shadowBlur:10*scale,shadowOffsetY:3*scale},
-        lineStyle:{color:onPath?'#bd742b':'#b6cfcc',width:(onPath?2.8:1.6)*scale,opacity:(pathEdges.size&&!onPath)? .4:1},
+        lineStyle:{color:onPath?pathColor:edgeColor,width:(onPath?2.8:1.6)*scale,opacity:(pathEdges.size&&!onPath)? .4:1},
         label:{position:'inside',align:'center',verticalAlign:'middle',width:textWidth,
           formatter:`{relation|${richText(wrapName(relation,compact?14:27,1))}}\n{name|${richText(wrapName(node.name,compact?12:isRoot?26:22))}}\n{meta|${richText(wrapName(type+branches,compact?16:29,1))}}`,
           rich:{relation:{align:'left',width:textWidth,fontSize:11*scale,fontWeight:600,color:isRoot?'#cce3df':color,lineHeight:(compact?15:20)*scale},
@@ -122,7 +126,11 @@
         aria:{enabled:true},tooltip:{trigger:'item',confine:true,borderColor:'#d3e3e0',padding:14,
           textStyle:{fontFamily:'"Microsoft YaHei",sans-serif',fontSize:12,color:'#234e49'},
           formatter:({data},ticket,callback)=>{
-            const html=`<div style="max-width:280px;white-space:normal;overflow-wrap:anywhere"><b>${escapeHtml(data.name)}</b><br>${escapeHtml(labelOf(data.type)||'实体')}${data.predicate?'<br>关系：'+escapeHtml(labelOf(data.predicate)):''}${data.children.length?'<br>点击'+(data.collapsed?'展开':'收起')+' '+data.children.length+' 个分支':'<br>点击查看属性'}</div>`;
+            let relation=data.predicate?labelOf(data.predicate):'';
+            const parent=nodes.get(indexed.parents.get(data.id));
+            if(parent&&data.direction==='incoming')relation=`${data.name} —${relation}→ ${parent.name}`;
+            if(parent&&data.direction==='outgoing')relation=`${parent.name} —${relation}→ ${data.name}`;
+            const html=`<div style="max-width:280px;white-space:normal;overflow-wrap:anywhere"><b>${escapeHtml(data.name)}</b><br>${escapeHtml(labelOf(data.type)||'实体')}${relation?'<br>'+escapeHtml(relation):''}${data.children.length?'<br>点击'+(data.collapsed?'展开':'收起')+' '+data.children.length+' 个分支':'<br>点击查看属性'}</div>`;
             if(onHover&&typeof callback==='function'){
               const epoch=++hoverSerial,owner=tree;
               Promise.resolve(onHover({id:data.entityId,text:data.name,type:data.type})).then(summary=>{if(epoch===hoverSerial&&owner===tree)callback(ticket,html+(summary||''));}).catch(()=>{});
@@ -133,7 +141,7 @@
           left:geometry.left,top:geometry.top,width:geometry.width,height:geometry.height,
           right:null,bottom:null,roam:false,nodeScaleRatio:1,scaleLimit:{min:.01,max:2},zoom,center:prior?.center||null,
           expandAndCollapse:false,initialTreeDepth:-1,edgeShape:'curve',
-          lineStyle:{color:'#b6cfcc',width:1.6*zoom,curveness:.45},
+          lineStyle:{color:edgeColor,width:1.6*zoom,curveness:.45},
           emphasis:{focus:'none',scale:false,lineStyle:{color:'#428e84',width:2*zoom}},
         }]},{notMerge:true});
       summary.textContent=`已显示 ${geometry.visible} / ${geometry.total} 个节点${truncated?' · 部分结果，请缩小深度继续探索':''}`;
@@ -231,6 +239,47 @@
       });
       return result;
     }
+    function drawArrows(){
+      const series=chart.getModel()?.getSeriesByIndex(0);
+      if(!series)return;
+      const data=series.getData(),zoom=Number(series.get('zoom'))||1;
+      const axis=vertical?1:0,compact=host.clientWidth<=560;
+      const fragment=document.createDocumentFragment();
+      data.each(index=>{
+        const node=nodes.get(data.getRawDataItem(index)?.id);
+        if(node?.direction!=='incoming'&&node?.direction!=='outgoing')return;
+        // Use the rendered curve so arrows follow ECharts' zoom, pan and transitions.
+        const edge=data.getItemGraphicEl(index)?.__edge;
+        if(!edge?.pointAt)return;
+        const incoming=node.direction==='incoming';
+        const point=t=>edge.transformCoordToGlobal(...edge.pointAt(incoming?1-t:t));
+        const start=point(0),end=point(1);
+        const parentIsRoot=indexed.parents.get(node.id)===tree.id;
+        const [parentWidth,parentHeight]=cardSize(compact,parentIsRoot),[childWidth,childHeight]=cardSize(compact,false);
+        const span=vertical?parentHeight+childHeight:parentWidth+childWidth;
+        const gap=Math.abs(end[axis]-start[axis])-span*zoom/2;
+        if(gap<=0)return;
+        const pad=Math.min(2,gap*.15);
+        const halfWidth=(incoming?parentWidth:childWidth)*zoom/2+pad;
+        const halfHeight=(incoming?parentHeight:childHeight)*zoom/2+pad;
+        let outside=0,inside=1;
+        for(let i=0;i<12;i++){
+          const t=(outside+inside)/2,[x,y]=point(t);
+          if(Math.abs(x-end[0])>halfWidth||Math.abs(y-end[1])>halfHeight)outside=t;else inside=t;
+        }
+        const [x,y]=point(outside),[nextX,nextY]=point(Math.min(1,outside+.01));
+        const angle=Math.atan2(nextY-y,nextX-x)*180/Math.PI;
+        const scale=Math.min(1.25,Math.max(.65,Math.sqrt(zoom)),gap/9);
+        const arrow=document.createElementNS(svgNS,'polygon');
+        arrow.setAttribute('points','0,0 -7,-2.8 -5.25,0 -7,2.8');
+        arrow.setAttribute('transform',`translate(${x} ${y}) rotate(${angle}) scale(${scale})`);
+        const onPath=pathEdges.has(node.id);
+        arrow.setAttribute('fill',onPath?pathColor:edgeColor);
+        if(pathEdges.size&&!onPath)arrow.setAttribute('opacity','.4');
+        fragment.append(arrow);
+      });
+      arrows.replaceChildren(fragment);
+    }
     function pan(dx,dy){
       if(!tree||!Number.isFinite(dx)||!Number.isFinite(dy))return;
       chart.dispatchAction({type:'treeRoam',seriesIndex:0,dx,dy});
@@ -271,6 +320,20 @@
         nodes.forEach(node=>{node.collapsed=!expanded&&node.children.length>0;});
         autoFit=true;draw(false,false,true);fit();
       },
+      expandLayer(){
+        let layer=tree?[tree]:[];
+        while(layer.length){
+          const folded=layer.filter(node=>node.collapsed);
+          if(folded.length){
+            folded.forEach(node=>{
+              node.collapsed=false;
+              node.children.forEach(child=>{child.collapsed=child.children.length>0;});
+            });
+            autoFit=true;draw(false,false,true);fit();return;
+          }
+          layer=layer.flatMap(node=>node.children);
+        }
+      },
       isVertical(){return vertical;},
       toggleOrientation(){
         if(!tree)return;
@@ -300,12 +363,12 @@
         tree=null;indexed=null;focusedId=null;nodes.clear();pathNodes.clear();pathEdges.clear();
         if(roamFrame!==null){cancelAnimationFrame(roamFrame);roamFrame=null;}
         if(viewFrame!==null){cancelAnimationFrame(viewFrame);viewFrame=null;}
-        chart.clear();summary.textContent='选择根实体，开始探索关系';empty.hidden=false;syncTools();notify('clear');
+        chart.clear();arrows.replaceChildren();summary.textContent='选择根实体，开始探索关系';empty.hidden=false;syncTools();notify('clear');
       },
       destroy(){
         for(const pointerId of [...touches.keys()])endDrag({pointerId});
         if(drag)endDrag({pointerId:drag.id});input.abort();
-        observer?.disconnect();chart.off('click',onClick);chart.off('treeroam',onRoam);chart.off('rendered',changed);
+        observer?.disconnect();arrows.remove();chart.off('click',onClick);chart.off('treeroam',onRoam);chart.off('rendered',changed);
         if(roamFrame!==null)cancelAnimationFrame(roamFrame);if(viewFrame!==null)cancelAnimationFrame(viewFrame);listeners.clear();
       },
     };

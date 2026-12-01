@@ -1,4 +1,6 @@
 import hashlib
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 from fastapi.testclient import TestClient
@@ -6,6 +8,7 @@ from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
 from knowledge_service.integrations.embeddings import HashingEncoder
 from knowledge_service.repository import Repository
+from knowledge_service.repository.source_store import SourceStore
 from knowledge_service.services import evidence as evidence_module
 from knowledge_service.services.evidence import resolve_assertion_evidence
 from knowledge_service.services.service import KnowledgeService
@@ -24,10 +27,10 @@ def evidence_repo(tmp_path):
 
 def _document_and_chunk(repo, project_id, *, text='prefix Alpha suffix', chunk_id='chunk-1',
                         chunk_start=0, chunk_end=None, chunk_text=None,
-                        source_id='document-1', versioned=True):
+                        source_id='document-1', versioned=True, document_metadata=None):
     document = repo.put_record(project_id, {
         'id': 'document-1', 'kind': 'document', 'text': text,
-        'metadata': {'title': 'Pinned document'},
+        'metadata': {'title': 'Pinned document', **(document_metadata or {})},
     }, recorded_at=PINNED_AT)
     chunk_end = len(text) if chunk_end is None else chunk_end
     metadata = {'start_char': chunk_start, 'end_char': chunk_end}
@@ -421,6 +424,62 @@ def test_formal_serializer_reuses_trusted_pinned_document(
     evidence_module.evidence(service, project_id, 'entity-1', {})
 
     assert calls == [(project_id, document['version_id'])]
+
+
+def test_formal_evidence_reuses_pinned_reads_within_each_request(evidence_repo, monkeypatch):
+    repo, project_id = evidence_repo
+    service = KnowledgeService(repo, HashingEncoder())
+    source_version = 'pinned-source-version'
+    document, chunk = _document_and_chunk(
+        repo, project_id, document_metadata={'source_document_version_id': source_version})
+    other_chunk = repo.put_record(project_id, {
+        'id': 'chunk-2', 'kind': 'chunk', 'text': document['text'][:12],
+        'source_id': document['id'], 'metadata': {
+            'source_version_id': document['version_id'], 'start_char': 0, 'end_char': 12,
+        },
+    }, recorded_at=PINNED_AT)
+    assertions = [
+        _assertion(repo, project_id, document, chunk, assertion_id='a-chunk'),
+        _assertion(repo, project_id, document, chunk, assertion_id='b-mismatched-hash',
+                   start=7, end=12, source_hash='0' * 64),
+        _assertion(repo, project_id, document, chunk, assertion_id='c-exact',
+                   start=13, end=19),
+        _assertion(repo, project_id, document, other_chunk, assertion_id='d-other-chunk'),
+    ]
+    repo.put_record(project_id, {
+        'id': 'entity-1', 'kind': 'entity', 'text': 'Alpha', 'metadata': {}})
+    for assertion in assertions:
+        _accept_assertion(repo, project_id, assertion)
+
+    document_read = Mock(wraps=repo.get_record_version)
+    chunk_read = Mock(wraps=repo.history)
+    hash_document = Mock(wraps=hashlib.sha256)
+    spans = [{'block_id': 'block-1', 'chunk_start_char': 0, 'chunk_end_char': 19,
+              'block_start_char': 0, 'block_end_char': 19}]
+    locate = Mock(return_value={'status': 'available', 'spans': spans})
+    monkeypatch.setattr(repo, 'get_record_version', document_read)
+    monkeypatch.setattr(repo, 'history', chunk_read)
+    monkeypatch.setattr(evidence_module, 'hashlib', SimpleNamespace(sha256=hash_document))
+    monkeypatch.setattr(SourceStore, 'locate', locate)
+
+    for request_count in (1, 2):
+        documents = evidence_module.evidence(service, project_id, 'entity-1', {})['documents']
+
+        assert document_read.call_args_list == [call(project_id, document['version_id'])] * request_count
+        assert chunk_read.call_args_list == [
+            call(project_id, chunk['id']), call(project_id, other_chunk['id']),
+        ] * request_count
+        assert locate.call_args_list == [call(
+            project_id, source_version, chunk_version_id=chunk['version_id'])] * request_count
+        assert hash_document.call_args_list == [call(document['text'].encode('utf-8'))] * request_count
+        assert len(documents) == 1
+        selected = documents[0]
+        assert selected['assertion_id'] == 'c-exact'
+        assert selected['highlight'] == 'suffix'
+        assert selected['integrity']['complete'] is True
+        assert selected['source_location']['spans'] == [
+            {**spans[0], 'chunk_start_char': 13, 'block_start_char': 13},
+        ]
 
 
 def test_formal_evidence_does_not_expose_text_from_mismatched_document_version(

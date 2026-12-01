@@ -6,6 +6,7 @@ import re
 from threading import Event, Thread
 from uuid import uuid4
 
+from ..core.logging import project_operation
 from ..core.time import utc_now
 from ..domain.applicability import normalize_dimension
 from ..repository.community_store import ACTIVE_JOB_STATES, CommunityStore
@@ -243,6 +244,7 @@ class Communities:
         self.store.set_job(project, key, job)
         return job
 
+    @project_operation(LOG, '构建知识社区')
     def build(self, project, scope, *, retry_failed, vectorize=False):
         key = scope_key(scope)
         if vectorize and self._vectors()[1] is None:
@@ -658,6 +660,7 @@ class Communities:
             raise CommunitySnapshotStale('回答期间社区快照已更新，请重新提问。')
         return result
 
+    @project_operation(LOG, '执行社区问答')
     def ask(self, project, scope, community_ids, question, *, generate, expected_revision=None,
             mode='keyword', level=None, match_only=False, emit=None, conversation_context=(), plan=False):
         original_question = question

@@ -10,6 +10,8 @@ data/runtime/
 data/cache/
 data/log/
 data/sources/
+/data/platform_rules_v0_9/snapshot/
+/data/platform_rules_v0_9/snapshot-rebuild/
 .omo
 .codefree
 .venv

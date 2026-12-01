@@ -9,7 +9,7 @@ from test_ontology_draft_repository import _decision, _draft, _operation
 
 
 @pytest.mark.parametrize('size', [1, 48])
-def test_append_decisions_returns_committed_rows_with_one_statement_per_decision(
+def test_append_decisions_returns_committed_rows_in_one_batch(
         tmp_path, monkeypatch, size):
     path = tmp_path / 'decision-returning.sqlite'
     repo = Repository(path)
@@ -31,8 +31,8 @@ def test_append_decisions_returns_committed_rows_with_one_statement_per_decision
     with monkeypatch.context() as patch:
         patch.setattr(repo._db, 'execute', execute)
         returned = store.append_decisions(project, draft_id, decisions)
-    assert sum(n for q, n in counts.items() if 'ontology_review_decisions' in q) == size
-    assert sum(n for q, n in counts.items() if q.startswith('INSERT INTO ontology_review_decisions')) == size
+    assert sum(n for q, n in counts.items() if 'ontology_review_decisions' in q) == 1
+    assert sum(n for q, n in counts.items() if q.startswith('INSERT INTO ontology_review_decisions')) == 1
     assert [row['id'] for row in returned] == [item['id'] for item in decisions]
     assert [row['action'] for row in returned] == [item['action'] for item in decisions]
     assert all('seq' not in row for row in returned)

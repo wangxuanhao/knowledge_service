@@ -19,7 +19,7 @@ from knowledge_service.services.ontology import Ontology
 from keyword_index_fixture import ready_keyword_index
 
 INITIAL_GRAPH_HINT = '从左侧检索结果选择实体或关系'
-CHANNEL_LABELS = ['匹配实体', '原文片段', '关系链路']
+CHANNEL_LABELS = ['匹配实体', '属性值', '原文片段', '关系链路']
 SEARCH_BODY_FIELDS = {
     'query', 'retrieval_mode', 'filters', 'valid_at', 'known_at', 'include_unknown',
     'k_entities', 'k_chunks', 'k_relations',
@@ -137,11 +137,14 @@ def workbench(browser, tmp_path):
     server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='critical'))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    for _ in range(100):
+    for _ in range(600):
         if server.started:
             break
         time.sleep(.05)
-    assert server.started
+    if not server.started:
+        server.should_exit = True
+        thread.join(timeout=10)
+        pytest.fail('The workbench server did not start within 30 seconds')
 
     context = browser.new_context()
     page = context.new_page()
@@ -186,10 +189,10 @@ def workbench(browser, tmp_path):
 
 
 def _channel_sections(page):
-    # Applicability summaries precede the three ranked retrieval channels.
+    # Applicability summaries precede the ranked retrieval channels.
     return page.locator('#hits > section').filter(
         has=page.locator('.hit-kind').filter(
-            has_text=re.compile(r'^(匹配实体|原文片段|关系链路)')))
+            has_text=re.compile(r'^(' + '|'.join(map(re.escape, CHANNEL_LABELS)) + r')')))
 
 
 @pytest.fixture
@@ -384,7 +387,7 @@ def test_ontology_context_strip_knowledge_context_and_ledger_navigation(workbenc
     page.click('[data-tab="ontology-model"]')
     page.wait_for_function(
         "document.querySelector('.om-version-context-current')?.textContent === '正式本体 v2 · 已发布'")
-    assert page.locator('.om-version-context-viewed').inner_text() == '当前没有未发布的结构修改。'
+    assert page.locator('.om-version-context-viewed').count() == 0
 
     page.click('#om-history')
     page.wait_for_selector('#om-history-overlay:not([hidden])')
@@ -594,7 +597,8 @@ def test_search_updates_only_the_result_rail_and_ignores_graph_keys(workbench):
     summary_before = _settle_graph(page)   # 先等首屏渲染落定，再快照（否则会和异步渲染赛跑）
     page.evaluate('''() => {
       const series=wb.chart.getModel().getSeriesByIndex(0);
-      window.__searchGraphBefore={chart:wb.chart,series,data:series.option.data,links:series.option.links,
+      const links=(series.option.links||[]).map(({id,source,target})=>[id,source,target]);
+      window.__searchGraphBefore={chart:wb.chart,links,
         zoom:series.option.zoom,center:JSON.stringify(series.option.center),
         canvas:document.querySelector('#graph-canvas canvas')};
     }''')
@@ -607,7 +611,7 @@ def test_search_updates_only_the_result_rail_and_ignores_graph_keys(workbench):
 
     # Every channel owns a heading, a quota count and its own empty state.
     sections = _channel_sections(page)
-    assert sections.count() == 3
+    assert sections.count() == len(CHANNEL_LABELS)
     for index, label in enumerate(CHANNEL_LABELS):
         heading = sections.nth(index).locator('.hit-kind').inner_text()
         assert heading.startswith(label)
@@ -632,16 +636,17 @@ def test_search_updates_only_the_result_rail_and_ignores_graph_keys(workbench):
     page.wait_for_function("!document.querySelector('#search').disabled")
 
     assert '不应出现的节点' not in page.locator('#hits').inner_text()
-    # Opening the shared result pane resizes the existing canvas. Its graph,
-    # renderer and camera must survive; pixel dimensions may change.
+    # Resizing may recompute label overlap and replace ECharts option arrays.
+    # Check the graph structure, renderer and camera as observed by the user.
     assert _graph_node_ids(page) == graph_before
-    assert page.evaluate('''() => {
+    graph_state = page.evaluate('''() => {
       const before=window.__searchGraphBefore,series=wb.chart.getModel().getSeriesByIndex(0);
-      return wb.chart===before.chart&&series===before.series&&series.option.data===before.data&&
-        series.option.links===before.links&&series.option.zoom===before.zoom&&
-        JSON.stringify(series.option.center)===before.center&&
-        document.querySelector('#graph-canvas canvas')===before.canvas;
+      const links=(series.option.links||[]).map(({id,source,target})=>[id,source,target]);
+      return {chart:wb.chart===before.chart,links:JSON.stringify(links)===JSON.stringify(before.links),
+        zoom:series.option.zoom===before.zoom,center:JSON.stringify(series.option.center)===before.center,
+        canvas:document.querySelector('#graph-canvas canvas')===before.canvas};
     }''')
+    assert all(graph_state.values()), graph_state
     assert page.locator('#graph-detail').evaluate('(el) => el.outerHTML') == detail_before
     assert page.locator('#graph-summary').inner_text() == summary_before
     assert not any(path.endswith('/graph-neighborhood') for path in workbench.paths)
@@ -1103,7 +1108,7 @@ def test_entity_and_relation_hits_open_selected_hop_neighborhoods_without_unrequ
             if _is_graph_exchange(request) else None)
 
     for index, expected_id, expected_text, hops, seeds in (
-            (0, 'a', '退款商户', 2, ['a']), (2, 'r', '退款关系', 3, ['a', 'b'])):
+            (0, 'a', '退款商户', 2, ['a']), (3, 'r', '退款关系', 3, ['a', 'b'])):
         if not page.locator('#hits').is_visible():
             page.click('#graph-panel-tab-results')
         workbench.paths.clear()

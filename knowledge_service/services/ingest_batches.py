@@ -1,10 +1,14 @@
 """Batch limits and application operations; HTTP stays transport-only."""
 import hashlib
+import logging
 import os
 from pathlib import Path
+
+from ..core.logging import log_context, project_operation
 from ..models import IngestCapabilities, UploadOptions
 from ..integrations.document_parser import SUPPORTED_EXTENSIONS, MAX_TEXT_CHARS
 
+LOG = logging.getLogger(__name__)
 
 def _positive(name,default):
     value=int(os.getenv(name,str(default)))
@@ -57,12 +61,16 @@ class IngestBatches:
         self.service=service;self.store=store;self.limits=limits or capabilities();self.sources=sources
     def create(self,project_id,settings,actor=None):
         self.service.data.get_project(project_id)
-        return self.store.create_batch(project_id,settings,actor)
+        batch = self.store.create_batch(project_id,settings,actor)
+        with log_context(project_id=project_id, batch_id=batch['id']):
+            LOG.info('已创建摄取批次')
+        return batch
     def get(self,project_id,batch_id):
         self.service.data.get_project(project_id)
         row=self.store.get_batch(project_id,batch_id)
         if row is None:raise KeyError(batch_id)
         return row
+    @project_operation(LOG, '登记批量摄取文件')
     def upload(self,project_id,batch_id,upload,key,options=None):
         self.get(project_id,batch_id)
         name=Path(upload.filename or '').name
@@ -107,6 +115,8 @@ class IngestBatches:
                         self.store.set_source(project_id,batch_id,row['id'],source['id'])
                         row['source_version_id']=source['id']
                     result.append(public_item(row))
+            with log_context(batch_id=batch_id):
+                LOG.info('知识包已登记到批次 · 文件大小=%d 字节 资料数=%d', len(data), len(result))
             return {'items':result,'total':len(result),'id':result[0]['id'] if result else None}
         import mimetypes
         with self.sources.store.publication_guard():
@@ -114,15 +124,25 @@ class IngestBatches:
                 mimetypes.guess_type(name)[0] or 'application/octet-stream',digest))
             row=self.store.add_item(project_id,batch_id,name,None,digest,key or digest,
                 self.limits.max_batch_items,self.limits.max_batch_bytes,options=options,upload_object_id=obj['id'])
+        with log_context(batch_id=batch_id, item_id=row['id'], document_id=row.get('document_id')):
+            LOG.info('文件已登记到批次 · 文件大小=%d 字节', len(data))
         return public_item(row)
     def control(self,project_id,batch_id,action):
         batch=self.get(project_id,batch_id)
-        if action=='retry-failed':return self.store.retry(project_id,batch_id)
+        if action=='retry-failed':
+            result = self.store.retry(project_id,batch_id)
+            with log_context(project_id=project_id, batch_id=batch_id):
+                LOG.info('已重新排队批次中的失败条目')
+            return result
         if action in ('start','resume'):
             requested=batch['settings'].get('requested_concurrency','auto')
             actual=self.limits.server_concurrency_limit if requested=='auto' else min(requested,self.limits.server_concurrency_limit)
             self.store.set_concurrency(batch_id,actual)
-        return self.store.transition(project_id,batch_id,action)
+        result = self.store.transition(project_id,batch_id,action)
+        with log_context(project_id=project_id, batch_id=batch_id):
+            LOG.info('已执行批次状态操作 · 操作=%s 状态=%s', action, (result or {}).get('status', '-'))
+        return result
+    @project_operation(LOG, '重试批量摄取条目')
     def retry(self,project_id,batch_id,item_id,mode):
         self.get(project_id,batch_id)
         return self.store.retry(project_id,batch_id,item_id,mode)

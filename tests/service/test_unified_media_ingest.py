@@ -1,4 +1,4 @@
-"""Media upload behavior: one original file or ZIP always denotes one document."""
+"""Media upload behavior for standalone images and single-document ZIPs."""
 import io
 import json
 import zipfile
@@ -57,7 +57,7 @@ def test_multi_document_zip_is_rejected_before_preview_or_import(client):
     assert client.post(f'/api/projects/{project}/records/page', json={}).json()['records'] == []
 
 
-def test_ordered_image_zip_preview_is_one_document(client):
+def test_ordered_image_zip_requires_standalone_uploads(client):
     project = make_project(client)
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w') as archive:
@@ -67,12 +67,11 @@ def test_ordered_image_zip_preview_is_one_document(client):
         archive.writestr('assets/second.png', image_bytes(size=(120, 300)))
     response = client.post(f'/api/projects/{project}/documents/upload/preview',
                            files={'file': ('one-rule.zip', stream.getvalue())}, data={'preview_view': 'source'})
-    assert response.status_code == 200, response.text
+    assert response.status_code == 422, response.text
     body = response.json()
-    assert body['package']['document_count'] == 1
-    assert body['title'] == 'One rule'
-    assert len(body['source_preview']['images']) == 2
-    assert body['source_preview']['images'][0]['url'].endswith('second.png')
+    assert body['code'] == 'invalid_package'
+    assert '图片、视频请独立上传' in body['message']
+    assert list(client.app.state.document_uploads.root.iterdir()) == []
 
 
 def test_reprocessing_shorter_text_retires_old_tail_chunks_without_erasing_history(client):

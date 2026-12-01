@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from ..core.time import normalize_time
 
 
-RESOLVER_VERSION = 'document-temporal-v1'
+RESOLVER_VERSION = 'document-temporal-v2'
 TIMEZONE = 'Asia/Shanghai'
 _DATE = (r'\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2})'
          r'(?:[T \t]?\d{1,2}[:：]\d{2}(?:[:：]\d{2}(?:\.\d{1,6})?)?'
@@ -21,12 +21,24 @@ _DATE = (r'\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2})'
 _DATES = re.compile(_DATE)
 _FIELDS = ('published_at', 'valid_from', 'valid_until', 'revised_at')
 _HEADERS = {'发布日期': 'published_at', '发布时间': 'published_at',
+            '公布日期': 'published_at', '公布时间': 'published_at',
             '生效日期': 'valid_from', '生效时间': 'valid_from',
+            '施行日期': 'valid_from', '施行时间': 'valid_from',
+            '实施日期': 'valid_from', '实施时间': 'valid_from',
             '失效日期': 'valid_until', '失效时间': 'valid_until',
-            '修订日期': 'revised_at', '修订时间': 'revised_at'}
+            '废止日期': 'valid_until', '废止时间': 'valid_until',
+            '修订日期': 'revised_at', '修订时间': 'revised_at',
+            '修正日期': 'revised_at', '修正时间': 'revised_at'}
 _HEADER = re.compile(r'^[ \t]*(?:[-*]\s+)?(?:\*\*)?('
                      + '|'.join(_HEADERS) + r'|是否生效)(?:\*\*)?\s*[：:]\s*(?:\*\*)?')
-_SUBJECT = r'本(?:规则|表|规范|办法|细则|制度|公告|通知|规定|指引|协议|标准|说明)'
+_HEADER_SEPARATOR = re.compile(r'[，,；;、（）()]')
+_HEADER_DATE_PREFIX = re.compile(r'\s*(?:于|自)?\s*')
+_HEADER_ACTION = re.compile(
+    r'[ \t]*(?:起|开始)?[ \t]*(?:正式)?'
+    r'(?:(?P<published_at>发布|公布)|(?P<valid_from>施行|实施|生效|执行|试行)'
+    r'|(?P<valid_until>失效|废止|终止)|(?P<revised_at>修订|修正|修改))'
+    r'(?=\s*(?:$|[，,；;、。.（）()*]))')
+_SUBJECT = r'本(?:规则|表|规范|办法|细则|制度|公告|通知|规定|指引|协议|标准|说明|法律|法|条例)'
 _DISCOVERY_START = re.compile(
     rf'生效(?:日期|时间)\s*[：:]\s*(?P<header>{_DATE})(?!\d)'
     rf'|(?:于|自)\s*(?P<clause>{_DATE})\s*(?:起|开始)?\s*(?:正式)?(?:生效|施行|实施|执行|试行)')
@@ -164,6 +176,22 @@ def source_temporal_exclusions(source,*,chunks=None):
     return merged
 
 
+def _header_dates(line, header):
+    """Assign leading metadata dates using nearby labels and explicit annotations."""
+    field = _HEADERS[header[1]]
+    previous_end = header.end()
+    for date in _DATES.finditer(line, previous_end):
+        prefix = _HEADER_SEPARATOR.split(line[previous_end:date.start()])[-1]
+        previous_end = date.end()
+        label = _HEADER.fullmatch(prefix)
+        if label and label[1] in _HEADERS:
+            field = _HEADERS[label[1]]
+        if _TENTATIVE_START.search(prefix):
+            continue
+        action = _HEADER_ACTION.match(line, date.end()) if _HEADER_DATE_PREFIX.fullmatch(prefix) else None
+        yield action.lastgroup if action else field, date
+
+
 def _candidates(text, supplied_title, excluded_ranges):
     masked = temporal_evidence_text(text, excluded_ranges)
     result = {name: [] for name in _FIELDS}
@@ -195,8 +223,8 @@ def _candidates(text, supplied_title, excluded_ranges):
                 start = text.find(raw, offset + header.end(), offset + len(line))
                 source_status = {'raw': raw, 'start_char': start, 'end_char': start + len(raw)}
             else:
-                for date in _DATES.finditer(line, header.end()):
-                    add(_HEADERS[header[1]], date, 'header', base=offset)
+                for field, date in _header_dates(line, header):
+                    add(field, date, 'header', base=offset)
         offset += len(line)
 
     title = re.search(r'^#\s+([^\n]+)', masked[:2000], re.MULTILINE)

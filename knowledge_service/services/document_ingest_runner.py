@@ -1,6 +1,7 @@
 """One leased document, immutable source and raw slice receipts."""
 from contextlib import contextmanager,nullcontext
 import hashlib
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -10,8 +11,10 @@ from ..integrations.document_parser import DocumentParser
 from .chunking import split_source_blocks, split_mapped_chunks
 from .ingest_checkpoints import IngestCheckpoints
 from ..core.llm_config import current_llm
+from ..core.logging import log_operation
 from .llm_runtime import llm_operation
 
+LOG = logging.getLogger(__name__)
 
 class DocumentCheckpointContext:
     def __init__(self, store, checkpoints, item, owner, sources, chunks, halt=None, mode=None):
@@ -58,6 +61,7 @@ class DocumentCheckpointContext:
         self.store.update_progress(self.item['id'], self.owner, self.item['lease_token'],
                                    stage=stage, progress=progress)
         self._stage, self._progress = stage, progress
+        LOG.debug('摄取进度 · 阶段=%s 进度=%.1f%%', stage, progress)
 
     @contextmanager
     def formal_guard(self):
@@ -79,6 +83,7 @@ class DocumentCheckpointContext:
         old = self.checkpoints.get(self.item['document_id'], ordinal, fingerprint)
         if old:
             from copy import deepcopy
+            LOG.debug('已复用切片检查点 · 切片=%d/%d', ordinal+1, len(self.chunks))
             return deepcopy(old['output'])
         if self.checkpoints.has_other_configuration(self.item['document_id'],ordinal,
                 self.item.get('document_generation',0),fingerprint):
@@ -93,7 +98,8 @@ class DocumentCheckpointContext:
         # Report the work already completed before blocking on the model.
         self.update_progress('extracting', 15 + 60 * ordinal / len(self.chunks))
         try:
-            output = extract()
+            with log_operation(LOG, f'抽取切片 {ordinal+1}/{len(self.chunks)}'):
+                output = extract()
         except Exception as exc:
             exc.failed_chunk_ordinal = ordinal
             raise
@@ -106,6 +112,7 @@ class DocumentCheckpointContext:
                 chunk_sha256=hashlib.sha256(self.chunks[ordinal]['text'].encode()).hexdigest())
             if self.store.lease_valid(self.item['id'],self.owner,self.item['lease_token']):
                 self.update_progress('extracting', 15 + 60 * (ordinal + 1) / len(self.chunks))
+        LOG.debug('已保存切片检查点 · 切片=%d/%d', ordinal+1, len(self.chunks))
         from copy import deepcopy
         return deepcopy(output)
 
@@ -143,7 +150,8 @@ class DocumentIngestRunner:
         if item.get('source_version_id'):
             source = self.sources.get(item['project_id'], item['source_version_id'])
         else:
-            source=self._parse_source(item)
+            with log_operation(LOG, '解析并保存批次原始资料'):
+                source=self._parse_source(item)
             item['source_version_id'] = source['id']
             self.store.update_progress(item['id'], owner, item['lease_token'],
                 source_version_id=source['id'], source_document_id=item['document_id'])
@@ -165,9 +173,12 @@ class DocumentIngestRunner:
             chunks,text,warnings=prepared['chunks'],prepared['text'],prepared['warnings']
         else:
             from .source_ingest import prepare_source_ingest
-            chunks,text,warnings=prepare_source_ingest(self.sources,item['project_id'],source,options,
-                ocr_semaphore=self.ocr_semaphore, progress=lambda:self.store.update_progress(
-                    item['id'], owner, item['lease_token'], stage='ocr', progress=max(item.get('progress') or 0, 8)))
+            with log_operation(LOG, '准备可检索正文和切片'):
+                chunks,text,warnings=prepare_source_ingest(self.sources,item['project_id'],source,options,
+                    ocr_semaphore=self.ocr_semaphore, progress=lambda:self.store.update_progress(
+                        item['id'], owner, item['lease_token'], stage='ocr', progress=max(item.get('progress') or 0, 8)))
+        LOG.debug('摄取资料就绪 · 切片数=%d 字符数=%d 警告数=%d 复用准备结果=%s',
+                  len(chunks or ()), len(text or ''), len(warnings or ()), bool(prepared))
         metadata = {**options.pop('metadata', {}),**{k:v for k,v in source.get('parser_metadata',{}).items() if k!='provenance'},'warnings':warnings,'source_document_version_id':source['id'],
                     'batch_id':item['batch_id'], 'batch_item_id':item['id'], 'file_sha256':item['file_sha256'],
                     'document_generation':item.get('document_generation',0)}

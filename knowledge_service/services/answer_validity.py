@@ -1,7 +1,9 @@
 """Server-owned temporal eligibility for document QA; search semantics stay intact."""
 import re
 from ..core.time import normalize_time, utc_now
-from ..domain.applicability import matches_applicability, dimension_mode, dimension_values
+from ..domain.applicability import (
+    dimension_mode, dimension_values, matches_applicability, normalize_applicability,
+)
 from ..utils.filters import matches_filter
 from ..domain.entity_identity import source_qualified
 
@@ -280,11 +282,11 @@ def reference_candidates(service, project, request):
             ranked.append({**row, 'score': score, 'channel': 'reference_keyword'})
     ranked.sort(key=lambda row: (-row['score'], row['id']))
     grouped = []
+    selected = normalize_applicability(request.get('applicability'), query=True)['platforms']['values']
     for row in ranked:
         applicability = (row.get('metadata') or {}).get('applicability')
         mode = dimension_mode(applicability, 'platforms')
         platforms = dimension_values(applicability, 'platforms') if mode == 'specific' else [None]
-        selected = dimension_values(request.get('applicability'), 'platforms')
         for platform in platforms:
             if platform and selected and platform not in selected:
                 continue
@@ -373,6 +375,8 @@ def _prefetch_evidence_sources(repository, project, rows, request):
 
 def apply_validity(service, project, context, request):
     request = {**request, '_source_read_cache': {}}
+    selected_platforms = normalize_applicability(
+        request.get('applicability'), query=True)['platforms']['values']
     from ..domain.evidence_scope import source_scope
     strict_time = (request.get('include_unknown', True) is False
                    and request.get('_explicit_valid_at', request.get('valid_at') is not None))
@@ -454,7 +458,7 @@ def apply_validity(service, project, context, request):
     direct = list(context.get('evidence_rows', []))
     # Preserve retrieval's unknown-scope partition. Only the qualification
     # layer may use original chunks for a question without a platform scope.
-    if dimension_mode(request.get('applicability'), 'platforms') != 'specific':
+    if not selected_platforms:
         direct.extend(row for row in context.get('unknown_scope_rows', [])
                       if row.get('kind') == 'chunk')
     extra = []
@@ -481,8 +485,7 @@ def apply_validity(service, project, context, request):
         if item is None:
             continue
         classified.append(item)
-        if (row.get('source_scope') == 'unknown' and
-                dimension_mode(request.get('applicability'), 'platforms') == 'specific'):
+        if row.get('source_scope') == 'unknown' and selected_platforms:
             classified[-1].update(answer_eligible=False, usage='reference')
     if strict_time:
         # Reject the same unknown source from raw hits/context as from E/U/R/F
@@ -522,7 +525,6 @@ def apply_validity(service, project, context, request):
             warnings.append('命中来源含已失效或尚未生效内容，已排除；历史与未来参考展示已关闭。')
         context['historical_references'] = []
         context['future_references'] = []
-    selected_platforms = dimension_values(request.get('applicability'), 'platforms')
     if len(selected_platforms) > 20:
         warnings.append('本次检索预算仅覆盖前 20 个所选平台，其余平台尚未检索，不能推断其规则。')
     def occurrence(item, record_id):

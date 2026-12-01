@@ -131,11 +131,12 @@
 #tab-ontology-model.ontology-model .om-type-description{margin:0}
 #tab-ontology-model.ontology-model .om-type-members{margin-top:4px;padding-top:7px;gap:2px}
 #tab-ontology-model.ontology-model .om-type-counts{margin-top:auto}
+#tab-ontology-model.ontology-model #om-catalog-host{max-height:none;overflow:visible}
 @media(min-width:651px){
-  #tab-ontology-model.ontology-model .om-directory-content{display:flex;flex-direction:column;height:100%}
-  #tab-ontology-model.ontology-model #om-catalog-host{display:contents}
-  #tab-ontology-model.ontology-model :is(.om-directory-content,#om-catalog-host)>*{flex:none}
-  #tab-ontology-model.ontology-model #om-catalog-host>.om-catalog-list{flex:0 1 auto;min-height:4rem;max-height:none}
+  #tab-ontology-model.ontology-model #om-catalog-host>.om-catalog-list{max-height:min(300px,28dvh)}
+}
+#tab-ontology-model.ontology-model :is(.om-hierarchy-directory > summary,.om-tree-line button,#om-side [data-sel],.om-catalog-item){
+  user-select:none;
 }
 @media(max-width:650px){
   #tab-ontology-model.ontology-model .om-topbar{gap:5px;padding:7px 9px}
@@ -151,7 +152,6 @@
   #tab-ontology-model.ontology-model .om-directory-toggle[aria-expanded=true]::after{transform:rotate(225deg)}
   #tab-ontology-model.ontology-model:not(.om-directory-open) .om-directory-content{display:none}
   #tab-ontology-model.ontology-model .om-directory-content{max-height:48dvh;overflow:auto;padding:6px 12px 12px;border-top:1px solid var(--om-line)}
-  #tab-ontology-model.ontology-model #om-catalog-host{max-height:none;overflow:visible}
   #tab-ontology-model.ontology-model .om-catalog-title{display:none}
   #tab-ontology-model.ontology-model .om-stage{height:auto;min-height:320px;flex:1 0 320px}
   #tab-ontology-model.ontology-model .om-canvas-host,#tab-ontology-model.ontology-model .om-cards-host{height:100%;min-height:0}

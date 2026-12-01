@@ -7,6 +7,12 @@ from knowledge_service.services.retrieval import PROJECTION_SCHEMA_VERSIONS
 from test_production_projection_receipts import activate_legacy
 
 
+SEARCH_CAPABILITIES = (
+    'attributes_v1', 'attribute_windows_v1', 'source_contexts_v1',
+    'entity_source_contexts_v1', 'relation_source_contexts_v1', 'entity_fact_contexts_v1',
+)
+
+
 def install_keyword_store(service, monkeypatch):
     """Replace only external ranking I/O; authority and index guards stay real."""
     repo = service.repository
@@ -43,8 +49,7 @@ def activate_keyword_index(repo, project):
     repo._db.execute(f"""UPDATE projection_cursors SET schema_version=?,
         rebuild_state=(rebuild_state::jsonb || ?::jsonb) WHERE project_id=? AND target='milvus'""",
         (PROJECTION_SCHEMA_VERSIONS['milvus'],
-         json.dumps({'search_capabilities':['attributes_v1','attribute_windows_v1','source_contexts_v1',
-                    'entity_source_contexts_v1','relation_source_contexts_v1','entity_fact_contexts_v1']}),project))
+         json.dumps({'search_capabilities': SEARCH_CAPABILITIES}), project))
 
 
 def ready_keyword_index(service, project, monkeypatch):

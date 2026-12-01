@@ -170,7 +170,7 @@
             node:renderer.displayDataset.records[renderer.selected]?.id,edge:renderer.displayDataset.edges[renderer.selectedEdge]?.id,
             type:renderer.typeFilter,predicate:renderer.predicateFilter}:null;
           fixed=nextScope;loadedProject=selected;lastProgress=null;typePage=0;emptyNotice.hidden=true;targetNotice.hidden=true;
-          ownedLoader.renderer=renderer;renderer.setDataset(ownedLoader.dataset);
+          ownedLoader.renderer=renderer;renderer.setDataset(ownedLoader.dataset,{preserveView:!!preserved});
           renderer.setTypeFilter(preserved?preserved.type:nextScope.entity_type||null);
           renderer.setPredicateFilter(preserved?preserved.predicate:nextScope.predicate||null);
           renderer.setSessionManifest(ownedLoader.manifest);

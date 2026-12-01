@@ -10,6 +10,7 @@ import threading
 import time
 from uuid import uuid4
 
+from ..core.logging import failure_location, log_context, log_operation
 from ..integrations.document_parser import DocumentParser
 from ..integrations.document_package import SingleDocumentPackageReader
 from .preparations import fingerprint, recognition_error
@@ -56,7 +57,7 @@ class PreparationRunner:
         while not self.stop.is_set():
             try:self.run_once()
             except Exception:
-                if not self.stop.is_set():LOG.exception('Preparation dispatcher failed')
+                if not self.stop.is_set():LOG.exception('资料准备调度失败，稍后重试')
             self.stop.wait(.25)
 
     def run_once(self):
@@ -67,7 +68,10 @@ class PreparationRunner:
                 if future.done():
                     del self.active[identifier]
                 elif now-started>self.timeout:
-                    self.store.update(task,'failed','timeout',error='解析超过服务端时间上限，请重试或拆分原文件')
+                    if self.store.update(task,'failed','timeout',error='解析超过服务端时间上限，请重试或拆分原文件'):
+                        with log_context(project_id=task['project_id'], task_id=identifier):
+                            LOG.warning('资料准备超时 · 耗时=%.1f ms · 上限=%s 秒',
+                                        (now-started)*1000,self.timeout)
                 else:self.store.heartbeat(task)
             if now-self.last_cleanup>60:
                 if self.store.cleanup():self.sources.collect_unreferenced_objects()
@@ -83,8 +87,16 @@ class PreparationRunner:
         if current!=task['fingerprint']:raise ValueError('解析器或模型配置已变化，请重新开始解析')
 
     def _run(self,task):
+        with log_context(project_id=task['project_id'], task_id=task['id'],
+                         file_id=task['file_id'], task_kind='preparation'):
+            return self._prepare(task)
+
+    def _prepare(self, task):
+        started = time.monotonic()
+        LOG.info('资料准备开始')
         try:
             data=self.store.file(task['file_id'])
+            LOG.debug('已读取待解析文件 · 字节=%d', len(data))
             task['options']['_file_sha256']=hashlib.sha256(data).hexdigest()
             self._guard(task,'parsing')
             config=task['options'].get('parse_config',{})
@@ -107,18 +119,20 @@ class PreparationRunner:
             if Path(task['original_name']).suffix.lower()=='.zip':
                 reader=SingleDocumentPackageReader(parser=parser)
                 reader.validate_upload(data)
-                package=reader.read(data,task['original_name'])
+                with log_operation(LOG, '解析知识包'):
+                    package=reader.read(data,task['original_name'])
                 prepared=sources.prepare_package(data,task['original_name'],package['documents'][0],package.get('root_prefix',''))
             else:
                 with tempfile.TemporaryDirectory(prefix='preparation-') as directory:
                     path=Path(directory)/('source'+Path(task['original_name']).suffix.lower())
                     path.write_bytes(data)
                     slot=self.ocr_semaphore if path.suffix=='.pdf' and mode=='auto' and self.ocr_semaphore is not None else nullcontext()
-                    with slot:
+                    with log_operation(LOG, '等待解析资源并解析文档'), slot:
                         self._guard(task,'parsing')
                         parsed=parser.parse(path,task['original_name'])
                 prepared=sources.prepare(data,task['original_name'],text=parsed.text,assets=parsed.assets,metadata=parsed.metadata,provenance=parsed.provenance)
             self._guard(task,'preparing_source')
+            LOG.debug('文档解析完成，开始保存原文和附件')
             prepared['parsed'].setdefault('metadata',{})['preparation_task_id']=task['id']
             source=sources.publish(task['project_id'],'preparation-'+task['id'],prepared)
             self._guard(task,'preparing_text')
@@ -134,6 +148,8 @@ class PreparationRunner:
             chunks,text,warnings=prepare_source_ingest(sources,task['project_id'],source,parse_options,
                 ocr_semaphore=self.ocr_semaphore,progress=progress,strict_media=True)
             self._guard(task,'saving_result')
+            LOG.debug('资料切片完成 · 字符数=%d 切片数=%d 警告数=%d',
+                      len(text),len(chunks),len(warnings))
             error=recognition_error({'warnings':warnings})
             if error:
                 from ..integrations.document_parser import DocumentParseError
@@ -167,13 +183,19 @@ class PreparationRunner:
             else:
                 result['vectorization'] = {'status': 'unavailable'}
             self._guard(task, 'saving_result')
-            self.store.update(task,'completed','completed',result=result)
+            if self.store.update(task,'completed','completed',result=result):
+                LOG.info('资料准备完成 · 耗时=%.1f ms', (time.monotonic()-started)*1000)
+            else:
+                LOG.info('资料准备结果未保存，任务状态已变化 · 耗时=%.1f ms',
+                         (time.monotonic()-started)*1000)
         except InterruptedError:
             self.store.acknowledge_cancel(task)
+            LOG.info('资料准备中断 · 耗时=%.1f ms', (time.monotonic()-started)*1000)
         except Exception as exc:
-            from ..utils.diagnostics import redact
-            LOG.warning('Preparation parse failed (%s): %s',type(exc).__name__,redact(exc))
             public=classify_error(exc)
+            LOG.warning('资料准备失败 · 阶段=%s 错误码=%s 耗时=%.1f ms · %s',
+                        public.stage, public.code, (time.monotonic()-started)*1000,
+                        failure_location(exc))
             message=public.message
             from ..integrations.document_parser import DocumentParseError
             if isinstance(exc,DocumentParseError):message=exc.message

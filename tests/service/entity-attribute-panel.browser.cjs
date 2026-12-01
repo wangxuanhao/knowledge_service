@@ -19,6 +19,7 @@ async function fixture(viewport={width:1440,height:1000}){
   await page.addStyleTag({path:path.join(web,'entity-attribute-panel.css')});
   await page.addStyleTag({content:'*{box-sizing:border-box}body{margin:0;background:#f4f7f3;color:#193e32;font-family:"Microsoft YaHei",sans-serif;font-size:13px}#project{margin:14px}main{display:grid;grid-template-columns:minmax(0,1fr) 370px;margin:8px 20px;border:1px solid #dce8e2;background:#fff;height:calc(100dvh - 72px);min-height:0}.network{padding:24px;min-width:0}h2{font-size:19px}#network{height:620px}aside{border-left:1px solid #dce8e2;padding:18px;min-width:0;overflow:auto}button{cursor:pointer;border:1px solid #b8cebd;border-radius:4px;background:#276248;color:#fff}button.secondary{background:#fff;color:#315943}button:disabled{opacity:.5;cursor:default}@media(max-width:680px){main{display:block;margin:0 8px;height:auto}.network{padding:12px}#network{height:260px}aside{border-top:1px solid #dce8e2;border-left:0;padding:14px}}'});
   await page.addScriptTag({path:path.join(web,'vendor/echarts.min.js')});
+  await page.addScriptTag({path:path.join(web,'display-time.js')});
   await page.addScriptTag({path:path.join(web,'entity-attribute-panel.js')});
   await page.evaluate(()=>{
     window.calls=[];window.sourceOpens=[];window.active=true;window.Auth={isAdmin:()=>true};

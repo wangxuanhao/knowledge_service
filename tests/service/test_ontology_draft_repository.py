@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
+from psycopg import ProgrammingError
 
 import knowledge_service.repository as repository_module
 import knowledge_service.repository.core as repository_core
@@ -155,6 +156,44 @@ def test_ontology_history_repair_rows_reject_duplicate_insert(tmp_path, statemen
     assert repo._db.execute(
         'SELECT COUNT(*) FROM ontology_history_repairs WHERE repair_key=?',
         (repair_key,)).fetchone()[0] == 1
+
+
+def test_draft_operations_append_in_one_write_and_keep_review_order(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'batch-draft-operations.sqlite')
+    project_id = repo.create_project('batch draft operations')['id']
+    store = repo._ontology_drafts
+    store.create(project_id, _draft(project_id))
+    execute = repo._db.execute
+    operation_statements = []
+
+    def trace(statement, params=()):
+        if 'ontology_operations' in statement:
+            operation_statements.append(statement)
+        return execute(statement, params)
+
+    monkeypatch.setattr(repo._db, 'execute', trace)
+    proposed = [_operation('z-first'), _operation('a-second', supersedes='z-first'), _operation('m-third')]
+    saved = store.append_operations(project_id, 'draft-1', proposed)
+
+    assert len(operation_statements) == 1
+    assert 'INSERT INTO ontology_operations' in operation_statements[0]
+    assert [row['id'] for row in saved] == ['z-first', 'a-second', 'm-third']
+    assert [row['evidence'] for row in saved] == [row['evidence'] for row in proposed]
+    assert store.history(project_id, 'draft-1')[0] == saved
+
+
+def test_invalid_operation_reason_rolls_back_previous_write_batch(tmp_path):
+    repo = Repository(tmp_path / 'invalid-operation-reason.sqlite')
+    project_id = repo.create_project('invalid operation reason')['id']
+    store = repo._ontology_drafts
+    store.create(project_id, _draft(project_id))
+    proposed = [_operation(f'op-{index}') for index in range(500)]
+    proposed.append({**_operation('invalid-op'), 'reason': {'note': 'not text'}})
+
+    with pytest.raises(ProgrammingError, match='cannot adapt type'):
+        store.append_operations(project_id, 'draft-1', proposed)
+
+    assert store.history(project_id, 'draft-1')[0] == []
 
 
 def test_review_decisions_append_in_one_write_and_preserve_chain_order(tmp_path, monkeypatch):

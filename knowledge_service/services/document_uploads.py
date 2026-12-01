@@ -121,6 +121,7 @@ class DocumentUploads:
         from .document_temporal import source_temporal_exclusions
         data.update(text=text,metadata={**metadata,'warnings':warnings},_document_id=document_id,
                     _prepared_chunks=chunks,_source_span_mapper=map_chunks,
+                    _retain_parsed_on_extraction_failure=prior is None,
                     _document_temporal_exclusions=source_temporal_exclusions(source,chunks=chunks))
         return service.ingest(project_id,data)
 

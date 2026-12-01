@@ -61,5 +61,5 @@
     return date.toISOString().replace(/\.\d{3}Z$/,'.'+fraction+'Z');
   }
   const interval=(value={},format=displayTime.format)=>(value.valid_from?format(value.valid_from):'未知')+' → '+(value.valid_until?format(value.valid_until):'未设结束时间');
-  return {capture,restore,describe,provenance,interval};
+  return {capture,restore,describe,provenance,interval,formatLocalInput:localTime,parseLocalInput:utc};
 });

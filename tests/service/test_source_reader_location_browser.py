@@ -118,6 +118,42 @@ def test_reader_tabs_wait_until_initial_source_metadata_is_ready():
         browser.close()
 
 
+@pytest.mark.parametrize('chunk_version_id', [None, 'frozen-chunk'])
+def test_reader_initial_parsed_view_reuses_only_unpinned_source(browser, chunk_version_id):
+    page = browser.new_page()
+    base = 'http://reader.test/api/projects/p/source-documents/v'
+    reads = []
+
+    def respond(route):
+        url = route.request.url
+        if url == base or url.startswith(base + '?'):
+            reads.append(url.removeprefix(base))
+            return route.fulfill(json=dict(original_name='规则.md', assets=[], chunks=[], blocks=[
+                dict(block_id='body', kind='paragraph', normalized_text=f'正文 {len(reads)}')]))
+        if url == base + '/rendered':
+            return route.fulfill(content_type='text/html', body='<p>图文正文</p>')
+        return route.fulfill(content_type='text/html', body='<button>打开</button>')
+
+    page.route('http://reader.test/**', respond)
+    page.goto('http://reader.test/')
+    page.add_script_tag(path=str(WEB / 'source-content.js'))
+    page.add_script_tag(path=str(WEB / 'source-reader.js'))
+    location = {'tab': 'parsed'}
+    if chunk_version_id:
+        location['chunk_version_id'] = chunk_version_id
+    page.evaluate('(options)=>SourceReader.open(options)', dict(projectId='p', versionId='v', location=location))
+    expected_reads = ['', '?chunk_version_id=frozen-chunk'] if chunk_version_id else ['']
+    assert reads == expected_reads
+    assert page.locator('.source-parsed-block pre').inner_text() == f'正文 {len(expected_reads)}'
+    page.get_by_role('button', name='阅读视图').click()
+    page.get_by_text('图文正文').wait_for()
+    page.get_by_role('button', name='解析视图').click()
+    page.locator('.source-parsed-block pre').wait_for()
+    assert reads == [*expected_reads, expected_reads[-1]]
+    assert page.locator('.source-parsed-block pre').inner_text() == f'正文 {len(expected_reads) + 1}'
+    page.close()
+
+
 def test_reader_uses_each_assertion_verified_range_with_the_same_quote(browser):
     page = browser.new_page()
     page.set_default_timeout(5000)
@@ -236,6 +272,43 @@ if __name__ == '__main__':
 
 
 
+def test_standalone_video_transcript_seeks_in_the_reading_view(browser):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    clip = (WEB.parents[1] / 'tests/docs/cases/spoken-video.mp4').read_bytes()
+    url = '/api/projects/p/source-documents/v'
+    asset = dict(id='clip', kind='local', status='available', provenance={'media_type': 'video'})
+    doc = dict(original_name='clip.mp4', version=1, sha256='hash', assets=[asset], blocks=[], chunks=[])
+
+    def route(request):
+        path = request.request.url
+        if path.endswith('/rendered'):
+            request.fulfill(content_type='text/html', body=f'<video data-asset-id="clip" src="{url}/assets/clip"></video>')
+        elif path.endswith('/asr'):
+            request.fulfill(json={'run': {'status': 'completed', 'segments': [
+                {'id': 's1', 'start_ms': 4000, 'end_ms': 5500, 'normalized_text': '语音片段'}
+            ]}})
+        elif path.endswith('/assets/clip'):
+            request.fulfill(content_type='video/mp4', body=clip)
+        elif path.endswith(url):
+            request.fulfill(json=doc)
+        else:
+            request.fulfill(content_type='text/html', body='<body></body>')
+
+    page.route('http://test/**', route)
+    page.goto('http://test/')
+    page.add_script_tag(path=str(WEB / 'source-content.js'))
+    page.add_script_tag(path=str(WEB / 'source-reader.js'))
+    page.evaluate('SourceReader.open({projectId:"p",versionId:"v"})')
+    reader = page.get_by_role('dialog', name='clip.mp4')
+    reader.locator('header').get_by_role('link', name='下载原件').wait_for()
+    reader.get_by_text('语音转写', exact=True).click()
+    reader.get_by_role('button', name='00:04 语音片段').click()
+    page.wait_for_function("Math.abs(document.querySelector('#source-reader video').currentTime - 4) < 0.01")
+    assert reader.get_by_role('button', name='阅读视图').get_attribute('aria-pressed') == 'true'
+    page.close()
+
+
 def test_reader_can_switch_independent_video_locations_in_one_chunk(browser):
     page=browser.new_page()
     page.set_default_timeout(5000)
@@ -293,6 +366,61 @@ def test_reader_shows_filtered_ocr_as_completed_with_notice(browser):
     assert page.get_by_role('button',name='重试 OCR',exact=True).count()==0
     page.close()
 
+
+
+@pytest.mark.parametrize(('width', 'paragraphs'), [(1180, 25), (1180, 1), (390, 25)])
+def test_saved_markdown_pdf_attachments_open_from_body_without_losing_place(browser, width, paragraphs):
+    import base64
+    from source_test_images import png
+
+    page = browser.new_page(viewport={'width': width, 'height': 790})
+    page.set_default_timeout(5000)
+    doc = dict(original_name='rules.md', format='markdown', version=1, sha256='hash',
+               assets=[], blocks=[], chunks=[])
+
+    def route(request):
+        path = request.request.url
+        if path.endswith('/rendered'):
+            request.fulfill(content_type='text/html', body='<p>正文段落</p>' * paragraphs +
+                            '<p><a href="assets/100%done.pdf" data-pdf-attachment-id="1">Manual</a> '
+                            '<a href="https://example.com/news">News</a></p>' + '<p>后续段落</p>' * paragraphs)
+        elif path.endswith('/attachments'):
+            request.fulfill(json={'attachments': [{'id': 1, 'name': '100%done.pdf', 'status': 'available'}]})
+        elif path.endswith('/attachments/1/pdf-preview?page=1'):
+            request.fulfill(json={'page_number': 1, 'page_count': 1, 'width': 8, 'height': 8,
+                                  'mime_type': 'image/png', 'image_base64': base64.b64encode(png()).decode()})
+        elif '/source-documents/' in path:
+            request.fulfill(json=doc)
+        else:
+            request.fulfill(content_type='text/html', body='<body></body>')
+
+    try:
+        page.route('http://test/**', route)
+        page.goto('http://test/')
+        page.add_style_tag(path=str(WEB / 'source-reader.css'))
+        page.add_script_tag(path=str(WEB / 'source-content.js'))
+        page.add_script_tag(path=str(WEB / 'source-reader.js'))
+        page.evaluate('SourceReader.open({projectId:"p",versionId:"v"})')
+        inline = page.get_by_role('link', name='Manual', exact=True)
+        inline.scroll_into_view_if_needed()
+        attachments = page.get_by_role('dialog', name='PDF 附件')
+        before = inline.bounding_box()['y']
+        inline.click()
+        attachments.get_by_role('img', name='100%done.pdf · 第 1 页').wait_for()
+        assert attachments.evaluate("element => element.matches(':modal')")
+        if width >= 800:
+            attachments.get_by_role('button', name='对照正文', exact=True).click()
+            assert not attachments.evaluate("element => element.matches(':modal')")
+            assert attachments.bounding_box()['x'] > inline.bounding_box()['x']
+            assert abs(inline.bounding_box()['y'] - before) <= 2
+        else:
+            assert attachments.get_by_role('button', name='对照正文', exact=True).is_hidden()
+        attachments.get_by_role('button', name='关闭附件预览').click()
+        assert inline.evaluate('element => element === document.activeElement')
+        assert abs(inline.bounding_box()['y'] - before) <= 2
+        assert page.get_by_role('link', name='News', exact=True).is_visible()
+    finally:
+        page.close()
 
 
 def test_pdf_ocr_focus_uses_original_page_without_duplicate_scan(browser):

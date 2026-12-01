@@ -1,11 +1,12 @@
 from ontology_seed import seed_ontology
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
 
 from knowledge_service.api import create_app
 from knowledge_service.integrations.embeddings import HashingEncoder
+from knowledge_service.repository.core import Repository
 from knowledge_service.services.reclassify import Reclassify
 
 
@@ -18,24 +19,28 @@ ex:name a owl:DatatypeProperty .
 '''
 
 
-def _system(tmp_path, name='ontology-context.sqlite'):
-    app = create_app(tmp_path / name, HashingEncoder())
-    client = TestClient(app)
-    client.__enter__()
-    project_id = client.post('/api/projects', json={
-        'name': '本体知识上下文', 'use_default_ontology': False,
-    }).json()['id']
-    repository = app.state.service.repository
-    ontology = seed_ontology(repository, project_id, TTL, {})
-    return client, app.state.service, project_id, ontology
+@pytest.fixture
+def system_factory(tmp_path):
+    with ExitStack() as stack:
+        def create(name='ontology-context.sqlite'):
+            app = create_app(tmp_path / name, HashingEncoder())
+            client = stack.enter_context(TestClient(app))
+            project_id = client.post('/api/projects', json={
+                'name': '本体知识上下文', 'use_default_ontology': False,
+            }).json()['id']
+            repository = app.state.service.repository
+            ontology = seed_ontology(repository, project_id, TTL, {})
+            return client, app.state.service, project_id, ontology
+
+        yield create
 
 
 def _context_path(project_id, ontology_id):
     return f'/api/projects/{project_id}/ontologies/{ontology_id}/knowledge-context'
 
 
-def test_current_context_has_complete_shape_and_skips_plan(tmp_path, monkeypatch):
-    client, service, project_id, ontology = _system(tmp_path)
+def test_current_context_has_complete_shape_and_skips_plan(monkeypatch, system_factory):
+    client, service, project_id, ontology = system_factory()
     service.write(project_id, [{
         'id': 'e1', 'kind': 'entity', 'type': 'Thing', 'text': '甲',
         'ontology_id': ontology['id'],
@@ -62,8 +67,8 @@ def test_current_context_has_complete_shape_and_skips_plan(tmp_path, monkeypatch
     }
 
 
-def test_bound_counts_kinds_after_ontology_scope_removes_dangling_facts(tmp_path):
-    client, service, project_id, first = _system(tmp_path, 'bound-kinds.sqlite')
+def test_bound_counts_kinds_after_ontology_scope_removes_dangling_facts(system_factory):
+    client, service, project_id, first = system_factory('bound-kinds.sqlite')
     repository = service.repository
     second = seed_ontology(repository, project_id, TTL, {})
     rows = [
@@ -100,8 +105,8 @@ def test_bound_counts_kinds_after_ontology_scope_removes_dangling_facts(tmp_path
     }
 
 
-def test_history_counts_revisions_records_and_records_migrated_away(tmp_path):
-    client, service, project_id, first = _system(tmp_path, 'history.sqlite')
+def test_history_counts_revisions_records_and_records_migrated_away(system_factory):
+    client, service, project_id, first = system_factory('history.sqlite')
     repository = service.repository
     second = seed_ontology(repository, project_id, TTL, {})
     repository.put_record(project_id, {
@@ -133,8 +138,51 @@ def test_history_counts_revisions_records_and_records_migrated_away(tmp_path):
     assert body['current_bound']['total'] == 1
 
 
-def test_migrated_away_uses_only_current_visible_knowledge_rows(tmp_path):
-    client, service, project_id, first = _system(tmp_path, 'visible-history.sqlite')
+def test_ontology_history_transfers_only_matching_record_counts(tmp_path, monkeypatch):
+    repository = Repository(tmp_path / 'history-projection.sqlite')
+    project_id = repository.create_project('history')['id']
+    record = {'kind': 'entity', 'type': 'Thing', 'text': 'history evidence'}
+    repository.put_record(project_id, {**record, 'id': 'moving', 'ontology_id': '123'})
+    repository.put_record(project_id, {**record, 'id': 'moving', 'ontology_id': '123'},
+                          expected_version=1)
+    current = repository.put_record(project_id, {**record, 'id': 'moving', 'ontology_id': 'other'},
+                                    expected_version=2)
+    repository.put_record(project_id, {**record, 'id': 'legacy', 'ontology_id': '123'})
+    with repository._transaction():
+        repository._db.execute('''UPDATE record_versions
+            SET payload=jsonb_set(payload::jsonb,'{ontology_id}','123'::jsonb)::text
+            WHERE project_id=? AND id='legacy' ''', (project_id,))
+    repository.put_record(project_id, {**record, 'id': 'unrelated', 'ontology_id': 'other'})
+    repository.put_record(project_id, {**record, 'id': 'missing'})
+    original_execute = repository._db.execute
+    transferred = []
+
+    class WatchedHistoryCursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def fetchall(self):
+            rows = self.cursor.fetchall()
+            transferred.extend(dict(row) for row in rows)
+            return rows
+
+    def watch_history(statement, params=()):
+        cursor = original_execute(statement, params)
+        return WatchedHistoryCursor(cursor) if 'FROM record_versions' in statement else cursor
+
+    monkeypatch.setattr(repository._db, 'execute', watch_history)
+
+    assert repository.ontology_record_history(project_id, '123', [current]) == {
+        'revision_count': 2, 'record_count': 1, 'migrated_away': 1,
+    }
+    assert repository.ontology_record_history(project_id, 'absent', []) == {
+        'revision_count': 0, 'record_count': 0, 'migrated_away': 0,
+    }
+    assert transferred == [{'id': 'moving', 'revision_count': 2}]
+
+
+def test_migrated_away_uses_only_current_visible_knowledge_rows(system_factory):
+    client, service, project_id, first = system_factory('visible-history.sqlite')
     repository = service.repository
     second = seed_ontology(repository, project_id, TTL, {})
     repository.put_record(project_id, {
@@ -168,8 +216,8 @@ def test_migrated_away_uses_only_current_visible_knowledge_rows(tmp_path):
     assert body['history']['migrated_away'] == 0
 
 
-def test_migration_counts_group_record_counts_for_only_the_target(tmp_path, monkeypatch):
-    client, service, project_id, first = _system(tmp_path, 'migration-counts.sqlite')
+def test_migration_counts_group_record_counts_for_only_the_target(monkeypatch, system_factory):
+    client, service, project_id, first = system_factory('migration-counts.sqlite')
     second = seed_ontology(service.repository, project_id, TTL, {})
 
     def plan(self, requested_project_id):
@@ -186,8 +234,8 @@ def test_migration_counts_group_record_counts_for_only_the_target(tmp_path, monk
     assert body['migration'] == {'pending': 4, 'blocked': 3}
 
 
-def test_unreadable_migration_plan_does_not_hide_other_context(tmp_path, monkeypatch):
-    client, service, project_id, first = _system(tmp_path, 'plan-failure.sqlite')
+def test_unreadable_migration_plan_does_not_hide_other_context(monkeypatch, system_factory):
+    client, service, project_id, first = system_factory('plan-failure.sqlite')
     seed_ontology(service.repository, project_id, TTL, {})
     service.repository.put_record(project_id, {
         'id': 'old', 'kind': 'entity', 'type': 'Thing', 'text': '旧知识',
@@ -206,8 +254,8 @@ def test_unreadable_migration_plan_does_not_hide_other_context(tmp_path, monkeyp
     assert response.json()['history']['revision_count'] == 1
 
 
-def test_context_moves_from_old_to_new_after_reclassification(tmp_path):
-    client, service, project_id, first = _system(tmp_path, 'migration-change.sqlite')
+def test_context_moves_from_old_to_new_after_reclassification(system_factory):
+    client, service, project_id, first = system_factory('migration-change.sqlite')
     repository = service.repository
     for record_id in ('one', 'two'):
         repository.put_record(project_id, {
@@ -236,8 +284,8 @@ def test_context_moves_from_old_to_new_after_reclassification(tmp_path):
     assert new_after['current_bound']['total'] == 2
 
 
-def test_unknown_and_cross_project_ontologies_are_404_without_history_leak(tmp_path):
-    client, service, project_id, _ = _system(tmp_path, 'project-scope.sqlite')
+def test_unknown_and_cross_project_ontologies_are_404_without_history_leak(system_factory):
+    client, service, project_id, _ = system_factory('project-scope.sqlite')
     repository = service.repository
     other_project = repository.create_project('其他项目')
     foreign = seed_ontology(repository, other_project['id'], TTL, {})
@@ -255,8 +303,8 @@ def test_unknown_and_cross_project_ontologies_are_404_without_history_leak(tmp_p
     assert set(unknown_response.json()) == {'detail'}
 
 
-def test_every_context_read_runs_inside_one_repository_snapshot(tmp_path, monkeypatch):
-    client, service, project_id, first = _system(tmp_path, 'snapshot-spy.sqlite')
+def test_every_context_read_runs_inside_one_repository_snapshot(monkeypatch, system_factory):
+    client, service, project_id, first = system_factory('snapshot-spy.sqlite')
     repository = service.repository
     repository.put_record(project_id, {
         'id': 'old', 'kind': 'entity', 'type': 'Thing', 'text': '旧知识',
@@ -314,8 +362,8 @@ def test_every_context_read_runs_inside_one_repository_snapshot(tmp_path, monkey
     assert any(scope.get('ontology_scope', 'all') == 'all' for scope in scopes)
 
 
-def test_read_snapshot_propagates_exceptions_and_closes_transaction(tmp_path):
-    client, service, _, _ = _system(tmp_path, 'snapshot-error.sqlite')
+def test_read_snapshot_propagates_exceptions_and_closes_transaction(system_factory):
+    client, service, _, _ = system_factory('snapshot-error.sqlite')
     repository = service.repository
 
     with pytest.raises(RuntimeError, match='read failed'):
@@ -327,8 +375,8 @@ def test_read_snapshot_propagates_exceptions_and_closes_transaction(tmp_path):
 
 
 def test_read_snapshot_uses_repeatable_read_without_changing_write_transactions(
-        tmp_path, monkeypatch):
-    client, service, _, _ = _system(tmp_path, 'snapshot-isolation.sqlite')
+        monkeypatch, system_factory):
+    client, service, _, _ = system_factory('snapshot-isolation.sqlite')
     repository = service.repository
     statements = []
     original_execute = repository._db.execute

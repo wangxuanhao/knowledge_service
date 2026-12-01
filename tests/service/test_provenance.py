@@ -12,6 +12,14 @@ from knowledge_service.repository import Repository
 from knowledge_service.services.formal_writes import FormalFactWriter
 
 
+def _edge_relations(sql, params):
+    if not ' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES'):
+        return ()
+    if len(params) == 3:
+        return tuple(row['relation'] for row in json.loads(params[2]))
+    return tuple(params[4::9])
+
+
 def test_provenance_service_module_exists():
     assert importlib.util.find_spec('knowledge_service.services.provenance') is not None
 
@@ -384,8 +392,7 @@ def test_partial_source_graph_failure_rolls_back_entire_retrieval(provenance, mo
 
     def fail(sql, params=()):
         cursor = execute(sql, params)
-        if (' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES')
-                and relation in params[4::9]):
+        if relation in _edge_relations(sql, params):
             raise RuntimeError('source insert failed')
         return cursor
 
@@ -727,14 +734,9 @@ def test_same_answer_captures_consistent_frozen_ingest_state(provenance):
     assert captured() == {'queued'}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'PostgreSQL MVCC：READ COMMITTED 下并发提交不会阻塞捕获期间的读取，'
-    '同一答案的两次读取可能看到不同的摄取状态。需要重复读隔离级别，'
-    '或让一次捕获只取一次摄取运行快照。'
-    '若实现了快照共享，本用例会 XPASS，请移除该标记。'))
 def test_concurrent_ingest_update_cannot_produce_mixed_captured_states(
         provenance, monkeypatch):
-    """并发写入交错时，同一答案仍必须捕获一致状态（PG 下的已知缺口）。"""
+    """并发写入交错时，同一答案仍必须捕获一致的摄取状态。"""
     import psycopg
 
     repo, service, project = provenance
@@ -749,12 +751,12 @@ def test_concurrent_ingest_update_cannot_produce_mixed_captured_states(
             # 用**独立的 PostgreSQL 连接**做真正的并发写入：MVCC 下它不会被
             # 阻塞（这正是与 SQLite 文件锁的区别）。必须设 lock_timeout，
             # 否则若该行已被捕获事务锁定，这里会一直等待导致用例挂死。
-            with psycopg.connect(
-                    repo._db.raw.info.dsn, autocommit=True,
-                    options='-c lock_timeout=200 -c statement_timeout=2000') as connection:
-                connection.execute(
-                    "UPDATE ingest_runs SET status='completed' WHERE id=%s",
-                    (ingest['id'],))
+            with psycopg.connect(repo._db.raw.info.dsn, autocommit=True) as connection:
+                connection.execute("SET lock_timeout = '200ms'")
+                connection.execute("SET statement_timeout = '2s'")
+                updated = connection.execute("UPDATE ingest_runs SET status='completed' WHERE id=%s",
+                                             (ingest['id'],))
+                assert updated.rowcount == 1
         return snapshot
 
     monkeypatch.setattr(repo, 'get_ingest_run', concurrent_change)
@@ -764,6 +766,7 @@ def test_concurrent_ingest_update_cannot_produce_mixed_captured_states(
                'ingest_run')[0]['details']['status_at_capture']
         for citation in ('E1', 'E2')
     } == {'queued'}
+    assert original(project, ingest['id'])['status'] == 'completed'
 
 
 def test_retrieval_errors_are_bounded_public_reason_summaries(provenance):
@@ -929,8 +932,7 @@ def test_sse_retrieval_write_failure_rolls_back_before_evidence(provenance, monk
 
     def broken_insert(sql, params=()):
         cursor = execute(sql, params)
-        if ' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES'):
-            relations = params[4::9]
+        if relations := _edge_relations(sql, params):
             inserted.extend(relations)
             if relation in relations:
                 raise psycopg.OperationalError('injected write failure')
@@ -1008,8 +1010,7 @@ def test_sse_answer_commit_failure_never_emits_done(provenance, monkeypatch):
 
     def broken_cite(sql, params=()):
         cursor = execute(sql, params)
-        if (' '.join(sql.split()).upper().startswith('INSERT INTO PROVENANCE_EDGES')
-                and 'cites' in params[4::9]):
+        if 'cites' in _edge_relations(sql, params):
             raise psycopg.OperationalError('injected cite failure')
         return cursor
 
@@ -1056,6 +1057,12 @@ def test_sse_async_cancel_marks_answer_cancelled_and_reraises_original(provenanc
 
 def test_sse_provider_error_persists_only_public_message_and_type(provenance, monkeypatch, caplog):
     repo, _, project = provenance
+    from logging import getLogger
+    from knowledge_service.core.logging import LogFormatter
+
+    qa_logger = getLogger('knowledge_service.qa')
+    monkeypatch.setattr(qa_logger, 'handlers', [*qa_logger.handlers, caplog.handler])
+    monkeypatch.setattr(caplog.handler, 'formatter', LogFormatter())
     _llm_response(monkeypatch, error=RuntimeError(
         'Authorization: Bearer private-key; full_response=PROVIDER_SECRET'))
     stream, _ = _qa_stream(provenance, monkeypatch, generate=True)
@@ -1067,7 +1074,9 @@ def test_sse_provider_error_persists_only_public_message_and_type(provenance, mo
     assert activity['status'] == 'failed'
     assert set(activity['payload']['error']) == {'type', 'message'}
     assert activity['payload']['error']['type'] == 'RuntimeError'
-    assert caplog.records[-1].exc_info is not None
+    assert items[-1][1]['detail'] == activity['payload']['error']['message']
+    assert '知识问答流失败' in caplog.text
+    assert all(secret not in caplog.text for secret in ('private-key', 'PROVIDER_SECRET', 'Authorization'))
 
 
 def test_sse_empty_evidence_commits_empty_offered_and_completes(provenance, monkeypatch):

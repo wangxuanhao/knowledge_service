@@ -119,7 +119,7 @@ def test_search_and_qa_keep_hits_and_adjacent_context_inside_release_scope(
     monkeypatch.setattr(ScopedReads, 'by_ids', hydrate)
     monkeypatch.setattr(encoder, 'encode', forbidden_encode)
     request = {'query': 'refund', 'retrieval_mode': 'keyword',
-               'k_entities': 0, 'k_relations': 0, 'k_chunks': 10,
+               'k_entities': 0, 'k_relations': 0, 'k_attributes': 0, 'k_chunks': 10,
                'valid_at': '2025-01-01T00:00:00Z', 'include_unknown': False, **scope}
     if not connected:
         for retrieve in (service.search, lambda project, body: question_context(service, project, body)):
@@ -144,8 +144,12 @@ def test_search_and_qa_keep_hits_and_adjacent_context_inside_release_scope(
     assert {row['id'] for row in context['evidence_rows']} == primary | supplementary
     for key in ('historical_references', 'future_references', 'uncertain_references'):
         assert context[key] == []
-    document = documents['document' if scope['ontology_scope'] == 'ids' else 'unknown-document']
-    assert source_reads == [(project, [document['version_id']])]
+    document, reference_document = (documents['document'], documents['unknown-document'])
+    if scope['ontology_scope'] == 'unknown':
+        document, reference_document = reference_document, document
+    # Reference qualification reads the other candidate's exact source once.
+    assert source_reads == [(project, [document['version_id']]),
+                            (project, [reference_document['version_id']])]
     assert len(reference_reads) == 1
     reference = reference_reads[0]
     assert reference['_reference_limit'] == 501

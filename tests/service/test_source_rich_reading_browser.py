@@ -12,7 +12,8 @@ EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 HOST = 'http://rich-reader.test'
 
 
-def reader_page(browser, width=1440, include_ocr=False):
+def reader_page(browser, width=1440, include_ocr=False, include_pdf=False, include_video=False, link_pdf=True,
+                first_attachment_read_unavailable=False):
     page = browser.new_page(viewport={'width': width, 'height': 960})
     calls, errors = [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -29,9 +30,20 @@ def reader_page(browser, width=1440, include_ocr=False):
             '<p><img data-asset-id="outside" src="https://outside.invalid/leak.png" alt="外部未固化图片"></p>'
             '<p>' + '后续正文。' * 800 + '</p>'
             '<p><img data-asset-id="lazy" width="960" height="320" src="/api/projects/p/source-documents/v/assets/lazy" alt="后文图片"></p>')
+    if include_pdf:
+        rich = '<span hidden data-package-pdf-list></span>' + rich
+        if link_pdf:
+            rich += '<p><a href="assets/manual.pdf" data-pdf-attachment-id="1">查看规则附件</a></p>'
+        rich += '<p>正文后半部分。</p>' * 30
+        pdf_image = io.BytesIO()
+        Image.new('RGB', (680, 1500), '#ede8df').save(pdf_image, format='PNG')
     record = {'id': 'one', 'text': '已保存纯文本 BEFORE AFTER', 'metadata': {
         'title': '平台图文规则', 'source_file': 'guide.md', 'source_format': 'md',
         'status': 'completed', 'source_document_version_id': 'v'}}
+    if include_video:
+        record['metadata'].update(source_file='clip.mp4', source_format='mp4')
+        rich = '<video data-asset-id="clip" src="/api/projects/p/source-documents/v/assets/clip"></video>'
+        clip = (WEB.parents[1] / 'tests/docs/cases/spoken-video.mp4').read_bytes()
 
     def respond(route):
         url = route.request.url
@@ -45,6 +57,12 @@ def reader_page(browser, width=1440, include_ocr=False):
             return route.fulfill(json={'run': {'id': 'ocr-v1', 'status': 'completed', 'blocks': [
                 {'text': '图中文字', 'x': .1, 'y': .2, 'width': .4, 'height': .2},
             ]}})
+        if include_video and path.endswith('/assets/clip/asr'):
+            return route.fulfill(json={'run': {'status': 'completed', 'segments': [
+                {'id': 's1', 'start_ms': 4000, 'end_ms': 5000, 'normalized_text': '资料视频片段'},
+            ]}})
+        if include_video and path.endswith('/assets/clip'):
+            return route.fulfill(content_type='video/mp4', body=clip)
         if '/assets/' in path:
             if path.endswith('/failed'):
                 return route.fulfill(status=404, body='missing')
@@ -53,6 +71,15 @@ def reader_page(browser, width=1440, include_ocr=False):
             return route.fulfill(content_type='text/markdown', body='# 原始 Markdown\nBEFORE AFTER')
         if path.endswith('/package'):
             return route.fulfill(content_type='application/zip', body=b'PK\x03\x04fixture-package')
+        if include_pdf and path.endswith('/attachments'):
+            if first_attachment_read_unavailable and sum(url.endswith('/attachments') for url in calls) == 1:
+                return route.fulfill(json={'attachments': [], 'package_unavailable': True})
+            return route.fulfill(json={'attachments': [{'id': 1, 'name': 'manual.pdf', 'status': 'available',
+                                                         'package_path': 'assets/manual.pdf'}]})
+        if include_pdf and path.endswith('/attachments/1/pdf-preview?page=1'):
+            return route.fulfill(json={'page_number': 1, 'page_count': 1, 'width': 680, 'height': 1500,
+                                       'mime_type': 'image/png',
+                                       'image_base64': base64.b64encode(pdf_image.getvalue()).decode()})
         if '/source-documents/' in path:
             return route.fulfill(json={'original_name': 'guide.md', 'format': 'markdown',
                                        'mime_type': 'application/zip', 'version': 1,
@@ -77,7 +104,8 @@ def reader_page(browser, width=1440, include_ocr=False):
           .workspace-drawer-heading{display:flex;justify-content:space-between;gap:12px;padding:20px;border-bottom:1px solid #d9e1e1}
           .workspace-drawer-body{padding:24px;overflow:auto;height:calc(100vh - 130px)}
           </style></head><body><select id="project"><option>p</option><option>other</option></select>
-          <section id="tab-sources"><button id="load-sources">刷新</button><button id="upload-source">上传</button>
+          <section id="tab-sources"><div class="source-actions-row">
+          <button id="load-sources">刷新</button><button id="upload-source">上传</button></div>
           <div class="source-layout"><div id="source-list"></div><article><h3 id="source-title"></h3><div id="source-body"></div></article></div></section></body></html>''')
 
     page.route('**/*', respond)
@@ -91,12 +119,83 @@ def reader_page(browser, width=1440, include_ocr=False):
       const originalCreate=URL.createObjectURL.bind(URL),originalRevoke=URL.revokeObjectURL.bind(URL);window.liveUrls=new Set();
       URL.createObjectURL=blob=>{const url=originalCreate(blob);liveUrls.add(url);return url};URL.revokeObjectURL=url=>{liveUrls.delete(url);originalRevoke(url)};
     }""")
-    for name in ('library-workspace.css', 'source-reader.css', 'sources-library.css'):
+    for name in ('library-workspace.css', 'source-reader.css', 'sources-library.css', 'document-preview.css'):
         page.add_style_tag(path=str(WEB / name))
     for name in ('display-time.js', 'workspace-drawers.js', 'source-content.js', 'source-reader.js', 'sources-view.js'):
         if (WEB / name).exists():
             page.add_script_tag(path=str(WEB / name))
     return page, calls, errors
+
+
+def test_library_reads_video_transcript_without_opening_a_second_reader():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=EDGE)
+        page, calls, errors = reader_page(browser, width=390, include_video=True)
+        page.set_default_timeout(5000)
+        page.locator('.source-item').click()
+        body = page.locator('#source-detail-drawer #source-body')
+        body.get_by_text('语音转写', exact=True).click()
+        body.get_by_role('button', name='00:04 资料视频片段').click()
+        page.wait_for_function("Math.abs(document.querySelector('#source-body video').currentTime - 4) < 0.01")
+        assert body.locator('video').evaluate("(node) => getComputedStyle(node).objectFit === 'contain'")
+        assert not page.locator('#source-reader').is_visible()
+        assert sum(path.endswith('/asr') for path in calls) == 1
+        assert not errors
+        browser.close()
+
+
+def test_library_opens_unlinked_pdf_from_package_list():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=EDGE)
+        page, calls, errors = reader_page(browser, include_pdf=True, link_pdf=False,
+                                          first_attachment_read_unavailable=True)
+        page.set_default_timeout(5000)
+        page.locator('.source-item').click()
+        drawer = page.locator('#source-detail-drawer')
+        disclosure = drawer.get_by_text('包内附件', exact=True)
+        disclosure.wait_for()
+        assert not any(url.endswith('/attachments') for url in calls)
+        disclosure.click()
+        drawer.get_by_text('无法读取包内附件，请重新展开重试。', exact=True).wait_for()
+        disclosure.click()
+        disclosure.click()
+        drawer.get_by_role('button', name='查看 manual.pdf', exact=True).click()
+        drawer.get_by_role('dialog', name='PDF 附件').get_by_role(
+            'img', name='manual.pdf · 第 1 页').wait_for()
+        assert sum(url.endswith('/attachments') for url in calls) == 2
+        assert not errors
+        browser.close()
+
+
+def test_library_body_and_pdf_pane_scroll_independently():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=EDGE)
+        page, _, errors = reader_page(browser, include_pdf=True)
+        page.set_default_timeout(5000)
+        page.locator('.source-item').click()
+        drawer = page.locator('#source-detail-drawer')
+        link = drawer.get_by_role('link', name='查看规则附件', exact=True)
+        link.scroll_into_view_if_needed()
+        article = drawer.locator('.source-pdf-article')
+        assert article.evaluate('node => node.scrollHeight > node.clientHeight')
+        before = link.bounding_box()['y']
+        link.click()
+        pane = drawer.get_by_role('dialog', name='PDF 附件')
+        preview = pane.get_by_role('img', name='manual.pdf · 第 1 页')
+        preview.wait_for()
+        assert pane.evaluate("element => element.matches(':modal')")
+        pane.get_by_role('button', name='对照正文', exact=True).click()
+        assert not pane.evaluate("element => element.matches(':modal')")
+        page.wait_for_function("document.querySelector('.source-pdf-attachments img').naturalHeight === 1500")
+        surface = pane.locator('.source-pdf-attachment-body')
+        surface.evaluate('node => {node.scrollTop = 120;}')
+        assert surface.evaluate('node => node.scrollTop > 0')
+        assert abs(link.bounding_box()['y'] - before) <= 2
+        pane.get_by_role('button', name='关闭附件预览').click()
+        assert link.evaluate('node => node === document.activeElement')
+        assert abs(link.bounding_box()['y'] - before) <= 2
+        assert not errors
+        browser.close()
 
 
 def test_library_shows_parsing_alongside_rich_and_plain_reading():

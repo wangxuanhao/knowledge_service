@@ -21,10 +21,12 @@ HIERARCHICAL = FLAT + '''
 
 class OntologyExpansionDiagnosticsTest(unittest.TestCase):
     def search_diagnostic(self, turtle):
-        repository = SimpleNamespace(list_ontologies=lambda _project:
-            [{'id': 'published', 'turtle': turtle}] if turtle else [])
+        published = {'id': 'published', 'turtle': turtle} if turtle else None
+        repository = SimpleNamespace(get_ontology=lambda _project: published,
+                                     ontology_version_signature=lambda _project: ('published',) if published else ())
         encoder = SimpleNamespace(identity='unit-test', semantic=False)
-        service = KnowledgeService(repository, encoder)
+        with patch('knowledge_service.services.llm_models.LLMModels', return_value=None):
+            service = KnowledgeService(repository, encoder)
         # Ranking and provenance readers are external to this diagnostic seam.
         result = {'hits': [], 'candidate_count': 0, 'active_mode': 'keyword',
                   '_backend': 'milvus', 'backends': {}, 'complete': True}
