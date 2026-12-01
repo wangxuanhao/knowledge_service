@@ -1,4 +1,5 @@
 """Bounded semantic source recall using qualified chunks and PG parent summaries."""
+# 先用符合资格的资料切片进行有限召回，再从 PostgreSQL 补齐父资料摘要。
 import base64
 import hashlib
 import json
@@ -35,6 +36,7 @@ class SourceSemanticSearch:
                 'search_mode':retrieval_mode,'result_limit':100,'matched_chunk_count':0,
                 'total_is_exact':False,'complete':True}
         engine=RetrievalEngine(self.repo,self.encoder,self.milvus)
+        # 先确定原始资料资格，再在其切片内检索。切片命中后回到父资料汇总，最终列表展示资料以及最相关的命中位置。
         chunk_scope={key:scope[key] for key in ('valid_at','known_at','applicability','include_unknown') if key in scope}
         chunk_scope.update(filters=None,_source_document_scope=scope)
         from ..domain.retrieval_policy import retrieval_policy
@@ -79,6 +81,7 @@ class SourceSemanticSearch:
             try:
                 token=json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
                 offset=token['offset']
+                # 游标与本次范围、查询和当前结果绑定。范围或候选变化后要求重新读取第一页，防止用旧偏移跳过或重复展示资料。
                 if token['fingerprint']!=fingerprint or type(offset) is not int or not 0<offset<len(docs):
                     raise ValueError()
             except (ValueError,KeyError,TypeError,UnicodeError):

@@ -1,4 +1,5 @@
 """Finite applicability contexts for ontology checks; unknown is conservative."""
+# 将适用性转换为有限的本体验证上下文。未知范围保留保守判断，以免跳过可能受影响的记录。
 from itertools import product
 
 from .applicability import DIMENSIONS,normalize_applicability

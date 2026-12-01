@@ -1,4 +1,5 @@
 """Persisted, reproducible retrieval/QA ablations over real service execution."""
+# 实验固定查询、对照配置与执行记录，指标来自对应的真实检索和问答运行。
 from __future__ import annotations
 
 from contextlib import nullcontext

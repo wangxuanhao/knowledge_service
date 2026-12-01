@@ -31,6 +31,7 @@ class ProjectedRows:
             yield from build_projections(value,self.catalog,index_version=self.index_version)
 
 
+# 外部索引写入耗时可能超过租约周期，独立续租让执行者能在继续写入前发现接管。
 class LeaseHeartbeat:
     """Renew a maintenance lease while encoding or an external RPC blocks."""
 
@@ -184,6 +185,7 @@ class MilvusProjectionAdapter:
                                         index_version=state['index_version'], catalog=catalog)
         return catalog, ProjectedRows(inputs, catalog, state['index_version'], count)
 
+    # 重建按批编码、写入并登记可核验的结果，避免一次在内存中持有整套索引。
     def load_rows(self, project_id, rows, state, catalog, *, lease_is_current,
                   receipt_page=None):
         def check_lease():

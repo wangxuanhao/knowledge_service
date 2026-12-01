@@ -1,3 +1,4 @@
+// 编辑条件先更新草稿，页面发请求时只读取已经应用的条件。
 /* The existing condition builder edits a draft; requests only read the store. */
 (()=>{
   const context=window.WorkspaceContext,store=context.store,get=id=>document.getElementById(id);

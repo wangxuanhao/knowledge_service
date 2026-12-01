@@ -1,3 +1,4 @@
+/* 局部图和全量图使用同一画布布局轨道，工具展开只调整所属区域。 */
 /* Both renderers share a canvas track; optional controls only size their own rows. */
 body main #tab-search .search-graph-workspace,
 body main #tab-search .search-graph-workspace:has(>#graph-stage[data-graph-mode="full"]){height:auto;min-height:0;grid-template-rows:auto;align-items:stretch}

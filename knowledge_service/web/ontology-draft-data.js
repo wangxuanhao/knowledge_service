@@ -1,3 +1,4 @@
+// 草案响应把共用的证据数组集中传输，浏览器再按引用还原给各条操作。
 /* Lossless browser transport. Evidence arrays are shared in memory, never copied per operation on the wire. */
 (function(root,factory){const value=factory();if(typeof module==='object'&&module.exports)module.exports=value;else root.OntologyDraftData=value;
 })(typeof window==='undefined'?globalThis:window,function(){

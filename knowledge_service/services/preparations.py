@@ -220,6 +220,7 @@ class Preparations:
 
     def public_item(self,item,parser_runtime=None,*,task=None,store=None):
         store = store if store is not None else self.store
+        # 对外返回条目的当前阶段和结果是否可用。内部预览快照、重放标识和原始结果缓存在这里收口，界面另走结果接口读取内容。
         private_fields = {'upload_key', 'upload_request', 'published_snapshot', 'task_id',
                           'source_result', 'cancelled_task_id'}
         value = {key: deepcopy(val) for key, val in item.items() if key not in private_fields}
@@ -227,6 +228,7 @@ class Preparations:
         if task is None and item.get('task_id'):
             task=store.task_status(item['task_id'])
         value['parse_task_id']=task['id'] if task else None
+        # 只有与当前文件和解析配置对应的任务才能提供进度。取消、过期和已提交的条目保留自己的业务状态。
         if task and task['fingerprint']==item['parser_fingerprint'] and item['status'] not in ('cancelled','stale','published'):
             value.update(status='reused' if item['status']=='reused' and task['status']=='completed' else task['status'],
                 stage=task['stage'],started_at=str(task['started_at']) if task.get('started_at') else None,
@@ -326,6 +328,7 @@ class Preparations:
         item['metadata_version']+=1
         item['parser_fingerprint']=current
         item['chunk_version']=chunk_version(item)
+        # 解析输入改变时把现有结果标为过期，使稍后确认不会使用旧内容。仅改业务描述字段时仍可保留相符的解析结果。
         if old!=current:
             item['status']='stale'
         # A published snapshot is immutable. A new publication needs an explicit identity decision.
@@ -347,6 +350,7 @@ class Preparations:
         with self.store.guard(project):
             session=self._get(project,identifier,owner)
             selected=[self.item(session,i) for i in ids]
+            # 批量设置先检查全部所选条目的修订。只要有一项被修改，就返回冲突清单，用户刷新后可以按相同选择再提交。
             conflicts=[{'item_id':item['id'],'expected_version':versions.get(item['id']),'actual_version':item['metadata_version']}
                 for item in selected if versions.get(item['id'])!=item['metadata_version']]
             if conflicts:raise PreparationConflict('配置版本冲突，请刷新所选文件',conflicts)
@@ -361,9 +365,11 @@ class Preparations:
             self.store.save(session)
             return self.public(session)
 
+    # 前端可能重发确认或解析请求。操作键用来复用原结果，并核对重发内容是否相同。
     def _operation(self,session,action,key,body):
         if not key:raise ValueError('需要 idempotency_key')
         token=action+':'+key
+        # 幂等键用来识别同一次操作。摘要把会话和请求内容绑定在一起，防止客户端重用旧键时意外确认另一批条目。
         digest=hashlib.sha256(encoded([session['id'],body]).encode()).hexdigest()
         operation=self.store.db.execute('SELECT request_hash FROM preparation_operations WHERE project_id=? AND operation=? AND idempotency_key=?',
             (session['project_id'],action,key)).fetchone()
@@ -376,6 +382,7 @@ class Preparations:
         return token,digest,prior
 
     @project_operation(LOG, '提交资料解析')
+    # 开始解析时固定选中条目和配置版本，后台结果可据此判断是否还适用于当前草稿。
     def parse(self,project,identifier,owner,ids,versions,key,retry=False):
         with self.store.guard(project):
             session=self._get(project,identifier,owner)
@@ -400,6 +407,7 @@ class Preparations:
                 if any(item['options'].get(key) != value for key, value in chunk_fields.items()):
                     self._change(item, chunk_fields)
                 # A changed parser/model runtime is a new explicit parse request.
+                # 解析指纹绑定文件内容、名称与解析配置，重试可以复用有效的任务。切片版本另外用于判断预览是否仍与当前切片设置一致。
                 item['parser_fingerprint']=fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'])
                 item['chunk_version']=chunk_version(item)
                 # A cancelled item can share a healthy completed task. Reset
@@ -585,6 +593,7 @@ class Preparations:
             return pdfs.read(attachment_id, archive, primary, members)
 
     @project_operation(LOG, '发布已准备资料')
+    # 提交时同时核对配置、条目和解析结果版本，以免发布用户尚未检查的新结果。
     def publish(self,project,identifier,owner,ids,versions,result_versions,settings,key,settings_version=None,independent_item_ids=None):
         independent_item_ids=independent_item_ids or []
         with self.store.guard(project):
@@ -613,6 +622,7 @@ class Preparations:
                 self._version(item,versions.get(item['id']))
                 task=self.store.task_status(item['task_id']) if item.get('task_id') else None
                 parsed=results[item['id']]
+                # 发布阶段重新核对先前读出的任务、来源与解析结果，因为用户确认期间后台可能完成一次替换，或其他操作已取消该项。
                 if (not task or task['id']!=parsed['parse_task_id'] or not task.get('result')
                         or task['result']['source_version_id']!=parsed['source_version_id']
                         or not self.public_item(item,parser_runtime,task=task)['result_ready']):
@@ -627,6 +637,7 @@ class Preparations:
             duplicates=[]
             for item in pending:
                 existing_docs=self.store.existing_documents(project,item['file_sha256'])
+                # 相同字节可能是同一资料的重复上传，也可能用户确有单独入库需要。要求显式选择独立资料，避免重复计数或静默覆盖旧资料。
                 if (existing_docs or item['file_sha256'] in seen) and item['id'] not in independent_item_ids:
                     duplicates.append({'item_id':item['id'],'code':'explicit_independent_required','existing_documents':existing_docs})
                 seen.add(item['file_sha256'])
@@ -642,6 +653,7 @@ class Preparations:
                     row=self.batches.store.add_item(project,batch['id'],item['original_name'],self.store.file(item['id']),item['file_sha256'],
                         'preparation:'+item['id'],self.batches.limits.max_batch_items,self.batches.limits.max_batch_bytes,options=config)
                     parsed=results[item['id']]
+                    # 预览来源属于准备任务。把它克隆到真正的资料 ID 后，需同时重映射切片和附件引用，后续证据才能指向已入库的固定版本。
                     source_id,mapping=self.sources.store.clone_version(project,parsed['source_version_id'],row['document_id'],original_name=item['original_name'])
                     def remap(value):
                         if isinstance(value,str):return mapping.get(value,value)

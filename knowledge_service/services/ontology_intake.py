@@ -833,6 +833,7 @@ class OntologyIntake:
                                 if source not in separate and target not in separate}
                 request = {**request, 'type_equivalences': equivalences}
         state = None
+        # 用同一读取快照核对选中候选、目标草案、已发布术语与原文版本。返回的指纹用于稍后确认画面上看到的内容。
         with log_operation(LOG, '候选预览本地计算'), self.repository.read_snapshot():
             prepared = self._plan(p, request, compared_candidates=compared_candidates)
             result = prepared[0]
@@ -851,6 +852,7 @@ class OntologyIntake:
         if not key:
             raise ValueError('idempotency_key 不能为空')
         identity = actor_identity or actor
+        # 幂等标识包含项目、审核账号与请求键。发生网络重试时可以识别同一人的原操作，另用请求摘要判断是否重用了键但更换了内容。
         run_id = 'intake-' + hashlib.sha256(f'{p}\0{identity}\0{key}'.encode()).hexdigest()
         return run_id, _fingerprint({'project_id': p, 'request': request,
                                     'actor_identity': identity, 'intent': intent})
@@ -864,6 +866,7 @@ class OntologyIntake:
             raise DiscoveryRunConflict('同一请求身份已用于不同写入意图', run_id=run_id)
         return deepcopy(run['intake_result'])
 
+    # 确认时基于已经预览的输入重取计划，避免将新出现的候选混入原有选择。
     def _frozen_plan(self, p, request):
         equivalences = _preview_equivalences(request.get('preview_fingerprint') or '', self._preview_key)
         if prepared := self._recall_preview(p, request):
@@ -902,6 +905,7 @@ class OntologyIntake:
 
     def add(self, p, request, *, actor, actor_identity=None, compact_response=False):
         run_id, request_hash = self._request_identity(p, request, actor, 'add', actor_identity)
+        # 在正式确认事务内先检查已有回执，重复请求可直接复用成功结果。没有回执时再按照当前状态核验预览。
         with log_operation(LOG, '候选确认事务'), self.repository.intake_transaction():
             if replay := self._replay(p, run_id, request_hash):
                 return replay
@@ -918,6 +922,7 @@ class OntologyIntake:
                 suggestions = [x for x in suggestions if x['fingerprint'] in selection]
             new_context = self.drafts._refresh_source_context(p, source_context(result['associated_fact_scope']))
             if draft is None:
+                # 确认阶段才可能创建新草案。审核人浏览候选或取消预览时，项目不会因此多出草案。
                 draft = self.drafts.create(p, request.get('expected_ontology_id'), 'manual',
                     request.get('name') or '本轮结构补充', actor)
             context = deepcopy(draft.get('source_context') or {})
@@ -937,6 +942,7 @@ class OntologyIntake:
             working, previous = inputs.overlay, inputs.draft_operations
             # The draft guards every accumulated source, but new operations are
             # attributed only to this explicitly confirmed selection.
+            # 新操作只关联本轮明确选中的自由发现候选。草案仍累积历次来源用于发布校验，逐条证据则只归到对应本体术语。
             source_draft = {**draft, 'source_kind': 'discovery', 'source_context': new_context}
             # Scope each operation's evidence to the candidates bound to its
             # target term instead of attaching the entire confirmed batch to
@@ -955,6 +961,7 @@ class OntologyIntake:
                 if reference.startswith('document-version:'):
                     document_evidence.setdefault(reference.split(':', 2)[1], []).append(reference)
 
+            # 由每个目标术语绑定的候选回溯资料版本。这样审核人查看某项变更时，能定位相关候选与原文，而无需在整批资料中逐条寻找。
             def scoped_evidence(candidate_ids):
                 keep = {f'candidate:{candidate_id}' for candidate_id in candidate_ids}
                 documents = {candidates_by_id[candidate_id].get('document_id')

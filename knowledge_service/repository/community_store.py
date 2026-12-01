@@ -1,4 +1,5 @@
 """Current approved graph inputs and durable community snapshots in PostgreSQL."""
+# 从当前已批准的图读取社区构建输入，发布后的社区快照在 PostgreSQL 中独立保存。
 import json
 
 from .scoped_reads import ScopedReads

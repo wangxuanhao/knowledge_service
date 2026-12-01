@@ -1,4 +1,5 @@
 """Milvus projection for community reports, independent of fact records."""
+# 社区报告向量有自己的投影和覆盖清单，检索社区报告时可以单独核对索引状态。
 from hashlib import sha256
 import json
 from math import isfinite

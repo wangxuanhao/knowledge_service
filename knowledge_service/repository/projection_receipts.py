@@ -1,4 +1,5 @@
 """Bounded, generation-scoped PostgreSQL receipts for confirmed Milvus rows."""
+# 确认写入 Milvus 的行按索引代际记账，完整性检查可以直接比较同一代际的回执。
 from __future__ import annotations
 
 from collections.abc import Mapping

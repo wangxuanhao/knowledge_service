@@ -4,6 +4,7 @@ No services are stopped/started, no Compose file is changed, and no source or
 volume is deleted. See docs/2026-10-19-Docker-Linux-volume-migration.md.
 """
 
+# 复制前检查源端已停止、目标卷为空。复制后的校验结果用于核对迁移是否完成。
 import argparse
 from datetime import datetime, timezone
 import json

@@ -1,3 +1,4 @@
+// 回答渲染按允许的文本结构组装节点，引用文字与可点击链接分别处理。
 /* Restricted answer formatting: source text never becomes HTML or a URL. */
 (() => {
   function inline(text) {

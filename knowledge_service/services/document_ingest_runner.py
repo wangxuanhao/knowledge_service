@@ -44,6 +44,7 @@ class DocumentCheckpointContext:
     def guard(self):
         if self.halt is not None and self.halt.is_set():
             raise InterruptedError('ingest worker shutdown')
+        # 长任务运行期间可能切换模型或识别配置。发现配置变更时终止当前代际，避免把不同设定的切片混在同一个处理结果里。
         if self._runtime_identity()!=self.runtime_identity:
             error=ValueError('ingest configuration changed during execution')
             error.code='checkpoint_incompatible'
@@ -64,6 +65,7 @@ class DocumentCheckpointContext:
         LOG.debug('摄取进度 · 阶段=%s 进度=%.1f%%', stage, progress)
 
     @contextmanager
+    # 耗时阶段之后，在正式写入边界重新校验文档租约。
     def formal_guard(self):
         self.guard()
         with self.commit_guard():
@@ -78,6 +80,7 @@ class DocumentCheckpointContext:
             yield
             self.guard()
 
+    # 按切片序号和输入指纹复用成功的抽取回执，故障恢复时可跳过已完成的模型调用。
     def execute(self, ordinal, fingerprint, extract):
         self.guard()
         old = self.checkpoints.get(self.item['document_id'], ordinal, fingerprint)
@@ -85,6 +88,7 @@ class DocumentCheckpointContext:
             from copy import deepcopy
             LOG.debug('已复用切片检查点 · 切片=%d/%d', ordinal+1, len(self.chunks))
             return deepcopy(old['output'])
+        # 同一处理代际下的切片若发现另一配置留下的回执，就要求调用方明确重启或检查设置，避免错用旧输出。
         if self.checkpoints.has_other_configuration(self.item['document_id'],ordinal,
                 self.item.get('document_generation',0),fingerprint):
             error=ValueError('checkpoint configuration changed')
@@ -105,6 +109,7 @@ class DocumentCheckpointContext:
             raise
         if self.halt is not None and self.halt.is_set():
             raise InterruptedError('ingest worker shutdown')
+        # 模型调用期间可能丢失租约。写入抽取回执前重新锁定并核验领取权，成功的输出才为后续重试所用。
         with self.store.checkpoint_guard(self.item['id'],self.owner,self.item['lease_token']):
             self.checkpoints.put(self.item['document_id'], ordinal, fingerprint, output,
                 batch_item_id=self.item['id'], attempt=self.item['attempt'],
@@ -144,6 +149,7 @@ class DocumentIngestRunner:
         self.store.update_progress(item['id'], owner, item['lease_token'],
                                    stage='reusing_chunks' if prepared else 'parsing',
                                    progress=max(item.get('progress') or 0, 3))
+        # 批次为大量文件提供默认设置，单个文件的选项可以覆盖默认值，例如文档标题、适用范围和解析方式。
         options = {**settings, **(item.get('options') or {})}
         options.pop('requested_concurrency', None)
         title = options.pop('title', None) or item['original_name']
@@ -157,6 +163,7 @@ class DocumentIngestRunner:
                 source_version_id=source['id'], source_document_id=item['document_id'])
         # A failed OCR still has a document receipt and a source-reader entry point.
         from ..core.ingest_context import ingest_commit_guard
+        # 先在本次租约保护下建立资料回执。即使随后 OCR 或抽取失败，用户仍能在资料详情打开原件并重试。
         provisional=DocumentCheckpointContext(self.store,self.checkpoints,item,owner,self.sources,[],self.halt,options.get('extraction_mode'))
         guard_token=ingest_commit_guard.set(provisional.formal_guard)
         try:
@@ -164,10 +171,12 @@ class DocumentIngestRunner:
                 existing=self._ensure_receipt(item,source,options,title,prepared=bool(prepared))
         finally:
             ingest_commit_guard.reset(guard_token)
+        # 同一代际已写入就直接复用回执，可处理正式写入成功后进程在保存任务状态之前中断的情况。
         if (existing and existing.get('metadata',{}).get('status')=='ready'
                 and existing.get('metadata',{}).get('document_generation',0)==item.get('document_generation',0)):
             return {'document':existing,'records':[],'replayed':True}
         if prepared:
+            # 预览结果包含用户确认过的正文、切片和警告。复用时核对固定来源版本，防止把一份文件的结果用于另一份资料。
             if prepared['source_version_id']!=source['id']:
                 raise ValueError('Prepared source version mismatch')
             chunks,text,warnings=prepared['chunks'],prepared['text'],prepared['warnings']
@@ -190,6 +199,7 @@ class DocumentIngestRunner:
             payload = Ingest.model_validate(dict(options, title=title, text=text, metadata=metadata)).model_dump()
         context = DocumentCheckpointContext(self.store,self.checkpoints,item,owner,self.sources,chunks,self.halt,payload.get('extraction_mode'))
         from .document_temporal import source_temporal_exclusions
+        # 保留供内部摄取使用的固定文档 ID、切片与检查点上下文。识别文档时间时还会避开附图等不应参与日期判断的区域。
         payload.update(_document_id=item['document_id'], _checkpoint_context=context, _prepared_chunks=chunks,
             _document_temporal_exclusions=source_temporal_exclusions(source,chunks=chunks))
         token=ingest_commit_guard.set(context.formal_guard)
@@ -198,6 +208,7 @@ class DocumentIngestRunner:
         finally:
             ingest_commit_guard.reset(token)
 
+    # 先固定本次处理所依据的文档回执，让失败状态与后续重试都有对应的来源版本。
     def _ensure_receipt(self,item,source,options,title,*,prepared):
         # Formal table locks precede the lease lock; keep one order across document workers.
         try:document=self.service.repository.get_record(item['project_id'],item['document_id'])

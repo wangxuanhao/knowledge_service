@@ -1,4 +1,5 @@
 """Download Docling PDF models before deployment; requests only use local files."""
+# 在部署前准备 PDF 解析所需的模型权重，使服务收到请求时可以直接使用本地文件。
 from __future__ import annotations
 import argparse
 from pathlib import Path

@@ -1,4 +1,5 @@
 """Repeatable bounded reads of the immutable versions captured for one build."""
+# 新代际构建使用已捕获的不可变记录版本，从同一快照逐批读取。
 from __future__ import annotations
 
 from .projection_inputs import ProjectionInputs

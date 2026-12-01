@@ -1,4 +1,5 @@
 """Asset-scoped immutable ASR receipts, retries and project-only reuse."""
+# ASR 结果按来源附件记不可变回执，同一项目内的相同内容才可能复用已有结果。
 import hashlib
 import threading
 from uuid import uuid4

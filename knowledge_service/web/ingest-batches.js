@@ -1,3 +1,4 @@
+// 浏览器负责提交文件和控制指令，持久化的批次状态由后台处理并回传。
 /* Durable batch control: browser uploads bytes; server owns processing state. */
 (() => {
   async function pool(items,limit,run){

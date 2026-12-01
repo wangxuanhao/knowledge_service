@@ -1,3 +1,4 @@
+// 任务结果可跳到后续处理界面，跳转时先核对项目，避免在别的项目打开同名对象。
 /* Project-safe deep links from durable task results to their follow-up views. */
 (()=>{
   const targets=new Set(['records','reviews','ontology-model','sources','jobs']);

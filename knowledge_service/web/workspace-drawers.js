@@ -1,3 +1,4 @@
+// 抽屉复用原页面节点和绑定事件，打开新的工作抽屉时交接当前焦点。
 /* One owned work drawer at a time; keep original controls, handlers and drafts. */
 (function(root,factory){
   const api=factory();

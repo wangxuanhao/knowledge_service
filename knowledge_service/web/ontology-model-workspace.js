@@ -1,3 +1,4 @@
+// 按需挂载草案审查与定义检查区域，编辑状态仍集中在本体建模主控。
 /* On-demand draft review presentation; OntologyModel remains the only editing owner. */
 (() => {
   const tabs=new Set(['definitions','facts','sources','archive']);

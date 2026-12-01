@@ -1,4 +1,5 @@
 """PostgreSQL preparation drafts, immutable bytes and fenced parse leases."""
+# 保留上传字节、可编辑暂存状态和解析租约，后台写回结果时按当前租约约束。
 from contextlib import contextmanager, nullcontext
 import json
 from time import monotonic

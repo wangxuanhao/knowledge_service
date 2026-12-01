@@ -1,4 +1,5 @@
 """Private offline worker. Importing this module never imports model runtimes."""
+# 模型依赖在子进程进入识别流程后加载，导入本模块时可保持轻量。
 import json
 import os
 from pathlib import Path

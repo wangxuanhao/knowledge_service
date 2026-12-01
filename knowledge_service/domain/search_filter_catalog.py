@@ -4,6 +4,7 @@ This module deliberately has no SDK, repository or runtime dependencies. JSON
 numbers must reach ``native_value`` as Decimal (or as unmodified JSON scalars);
 ``parse_filter_json`` preserves their source decimal value.
 """
+# 目录声明页面允许筛选的字段及其类型。输入过滤条件时，以这里的列映射和数值转换为准。
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass

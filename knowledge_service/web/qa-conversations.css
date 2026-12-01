@@ -1,3 +1,4 @@
+/* 会话导航只在问答工作区内打开，外层应用导航仍由工作台壳层控制。 */
 /* Private conversation navigation shares the QA viewport, not the outer page. */
 #tab-qa .qa-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;max-width:1360px;margin:0 auto;min-width:0;align-items:start}
 #tab-qa .qa-workspace[data-history-open="true"]{grid-template-columns:230px minmax(0,1fr)}

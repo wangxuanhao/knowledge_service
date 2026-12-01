@@ -1,3 +1,4 @@
+// 属性编辑归属类型，变更统一通过可审核的草案命令提交。
 /* Type-owned property editing. Writes remain governed atomic draft commands. */
 (() => {
   const RDFS='http://www.w3.org/2000/01/rdf-schema#',XSD='http://www.w3.org/2001/XMLSchema#';

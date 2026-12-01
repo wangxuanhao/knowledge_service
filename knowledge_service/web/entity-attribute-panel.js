@@ -1,3 +1,4 @@
+// 实体属性独立读取并按范围展示，图谱仍由自己的节点和边数据驱动。
 /* Shared scoped property reader. It never adds nodes or edges to a graph. */
 (function(root,factory){
   const displayTime=typeof module==='object'&&module.exports?require('./display-time.js'):root.DisplayTime;

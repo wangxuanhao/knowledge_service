@@ -1,4 +1,5 @@
 """Bounded OCR crops and evidence merging in canonical image coordinates."""
+# 长图分块前后坐标统一回到原图坐标系，证据界面可直接在原图上定位文字。
 from difflib import SequenceMatcher
 
 

@@ -1,4 +1,5 @@
 """One boundary for uploaded document parsing and provenance normalization."""
+# 各格式的解析结果在这里统一正文、附件和来源位置，供预览与后续切片共用。
 from __future__ import annotations
 
 from dataclasses import dataclass, field

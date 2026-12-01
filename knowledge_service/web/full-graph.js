@@ -960,6 +960,7 @@
     }
     return payload;
   }
+  // 分页数据和图布局任务绑定当前会话。切换会话时，上一批异步结果不能再合入画布。
   class SessionLoader{
     constructor(renderer,{onProgress=()=>{},batchSize=400}={}){
       this.renderer=renderer;this.onProgress=onProgress;this.epoch=0;this.state='idle';
@@ -1036,7 +1037,7 @@
       const id=this.layoutSequence=(this.layoutSequence||0)+1;
       return new Promise((resolve,reject)=>{
         let worker;
-        try{if(!this.worker)this.worker=new Worker('/assets/full-graph-worker.js?v=clear-graph-layout-20261126-1');worker=this.worker;}catch(error){reject(error);return;}
+        try{if(!this.worker)this.worker=new Worker('/assets/full-graph-worker.js?v=clear-graph-layout-20261126-1-zh1');worker=this.worker;}catch(error){reject(error);return;}
         const cleanup=()=>{signal.removeEventListener('abort',abort);for(const [type,listener] of [['message',receive],['error',failure],['messageerror',failure]])worker.removeEventListener(type,listener);};
         const fail=error=>{cleanup();worker.terminate();if(this.worker===worker)this.worker=null;reject(error);};
         const abort=()=>fail(new DOMException('加载已取消','AbortError'));

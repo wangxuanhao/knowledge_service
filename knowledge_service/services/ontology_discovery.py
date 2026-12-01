@@ -1,4 +1,5 @@
 """Current candidate projections, lifecycle and governed fact materialization."""
+# 发现运行的候选视图与正式事实分别处理，只有通过受治理流程的候选才进入正式知识。
 from collections import Counter,defaultdict
 from copy import deepcopy
 import hashlib

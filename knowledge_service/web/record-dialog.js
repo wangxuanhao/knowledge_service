@@ -1,3 +1,4 @@
+// 表格、图谱详情与引用共用记录操作弹窗，修订操作对应用户实际打开的记录版本。
 /* Visible record actions, shared by table rows, graph inspector and citations. */
 (() => {
   const dialog=document.createElement('dialog');

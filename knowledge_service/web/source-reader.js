@@ -241,6 +241,7 @@
     view.hydrateImages();
     return doc;
   }
+  // 每次打开绑定项目、固定资料版本和定位信息，关闭或切换时取消之前的加载。
   async function open({projectId,versionId,location=null,assertionId=null,chunkVersionId=null,focusText=null,matchKind=null,fallbackEvidence=null}){
     controller?.abort();clearContent();controller=new AbortController();const {signal}=controller,token=++serial;
     if(!dialog.open)returnFocus=document.activeElement;restoreFocus=true;body.textContent='正在加载固定版本原文…';note.textContent='';

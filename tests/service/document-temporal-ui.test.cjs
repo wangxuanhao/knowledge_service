@@ -105,7 +105,7 @@ test('time helper is versioned and loaded before preview and saved-source consum
   assert.match(html,/手工填写（兼容发布时间推定）/);
   assert.match(html,/id="doc-upload-package-help"/);
   assert.match(fs.readFileSync('knowledge_service/web/ingest-mode.js','utf8'),/ZIP[^\n]*相对目录/);
-  const helper=html.indexOf('/assets/document-temporal-ui.js?v=current-status-20261123-1');
+  const helper=html.indexOf('/assets/document-temporal-ui.js?v=current-status-20261123-1-zh1');
   assert.ok(helper>=0);
   for(const file of ['ingest-mode','workbench','sources-view','ingest-batches','library-workspace','ingest-results']){
     const tag=new RegExp(`<script src="/assets/${file}\\.js\\?v=[^"\\s]+"></script>`).exec(html);

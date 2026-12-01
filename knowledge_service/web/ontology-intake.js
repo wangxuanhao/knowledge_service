@@ -1,3 +1,4 @@
+// 浏览和预览只读，显式确认之后才进入草案加入或已发布术语复用流程。
 /* Explicit candidate intake. Reading and previewing never prepare a draft. */
 (function(root,factory){
   const api=factory();

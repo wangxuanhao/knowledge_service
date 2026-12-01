@@ -1,3 +1,4 @@
+/* 邻域筛选样式根据检索模式显隐，避免覆盖普通知识检索控件。 */
 body main #tab-search[data-retrieval-mode="neighborhood"] .neighborhood-lookup-field {
   display: none;
 }

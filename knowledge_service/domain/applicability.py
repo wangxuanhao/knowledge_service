@@ -1,5 +1,6 @@
 """Pure applicability normalization, identity and query selection."""
 
+# 统一处理指定范围、全部适用和暂不确定三种语义，写入、身份识别与查询可复用同一套定义。
 from __future__ import annotations
 
 from dataclasses import dataclass

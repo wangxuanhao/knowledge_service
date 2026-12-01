@@ -1,3 +1,4 @@
+// 逐步筛选由项目范围和当前条件共同决定，可以撤销一个步骤后重新检查结果。
 /* Project-scoped neighborhood searches and reversible filter stages. */
 (function (root) {
   'use strict';

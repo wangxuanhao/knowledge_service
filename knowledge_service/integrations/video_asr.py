@@ -1,4 +1,5 @@
 """Bounded local video recognition in one short-lived, offline model process."""
+# 视频的语音识别在短生命周期离线进程中执行，调用方按超时和输入限额处理失败。
 from contextlib import contextmanager
 from importlib.metadata import version, PackageNotFoundError
 import hashlib

@@ -1,4 +1,5 @@
 """Unchanged manual saves and bounded planning for an existing entity text edit."""
+# 仅在满足适用条件的实体文本编辑上使用有界写入规划，其余修改继续走通用正式写入。
 from __future__ import annotations
 
 import json

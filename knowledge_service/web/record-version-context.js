@@ -1,3 +1,4 @@
+// 记录修订号和本体发布版本使用独立的显示标识，以便在台账与证据视图中分别追踪。
 /* Shared display semantics: record revisions rN, immutable ontology releases vN. */
 (() => {
   function build(versions=[]){

@@ -1,6 +1,7 @@
 """Fail-closed validation for repository projection restores."""
 
 
+# 恢复投影快照前检查版本和引用关系，有不一致时拒绝继续恢复。
 FULL_TOP_LEVEL = {
     'namespace', 'schema_version', 'governance_history_included', 'project',
     'records', 'ontologies', 'artifacts', 'governance', 'provenance',

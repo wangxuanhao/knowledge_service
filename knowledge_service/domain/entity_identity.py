@@ -1,4 +1,5 @@
 """Published identity policy, separate from source time and applicability."""
+# 实体身份依据已发布规则与来源边界计算，覆盖范围和时间由各自的规则单独处理。
 from dataclasses import asdict, dataclass
 import json
 

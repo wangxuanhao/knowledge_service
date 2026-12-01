@@ -1,4 +1,5 @@
 """Deterministic, auditable ontology slices for controlled extraction."""
+# 受控抽取按本体切片收敛模型输入，同一选择可回溯到已发布版本和纳入的术语。
 from __future__ import annotations
 
 from rdflib import RDFS, URIRef

@@ -1,5 +1,6 @@
 """Pure identities and value rules used by formal fact writes."""
 
+# 关系、属性的规范键和断言 ID 在这里生成，计划与执行可以用相同的规则判断是否为同一事实。
 from __future__ import annotations
 
 import hashlib

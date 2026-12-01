@@ -1,3 +1,4 @@
+// PDF 附件视图使用本地 PDF.js，页码跳转和文内搜索沿用同一已打开的文档实例。
 import * as pdfjs from './vendor/pdfjs/6.4.299/build/pdf.min.mjs';
 import {EventBus, FindState, PDFFindController, PDFLinkService, PDFViewer} from './vendor/pdfjs/6.4.299/web/pdf_viewer.mjs';
 

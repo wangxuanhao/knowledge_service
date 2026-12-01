@@ -1,5 +1,6 @@
 """Fail closed until the source-qualified native generation is audited and live."""
 
+# 涉及来源限定的实体身份需要可用且已核验的投影，未达到条件时阻止依赖该能力的读取。
 from ..domain.search_projection import PROJECTION_SCHEMA_VERSIONS
 
 

@@ -1,4 +1,5 @@
 """Local-only RapidOCR adapter. Validation completes before engine construction."""
+# 本地与远程 OCR 统一返回文本、块与坐标，下游无需依赖具体提供方的响应格式。
 import hashlib
 import io
 import json

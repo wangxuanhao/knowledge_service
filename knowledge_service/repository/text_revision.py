@@ -3,6 +3,7 @@
 The integrity probe returns one boolean. Its database work can scale with the
 project's edges; unrelated records are never transferred or decoded in Python.
 """
+# 实体文本修订先在事务内确定适用资格，再使用该事务读取写入所需的权威数据。
 from __future__ import annotations
 
 from threading import get_ident

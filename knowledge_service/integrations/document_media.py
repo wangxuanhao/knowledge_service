@@ -1,4 +1,5 @@
 """Bounded picture extraction from the native Docling document tree."""
+# 从 Docling 的原生文档结构提取图片，归一化后的媒体记录仍能定位原始页面。
 from io import BytesIO
 from pathlib import Path
 

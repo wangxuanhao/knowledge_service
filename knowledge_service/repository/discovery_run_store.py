@@ -1,5 +1,6 @@
 """Insert-only discovery-run snapshots stored in the shared artifacts table."""
 
+# 每次本体发现以独立快照追加到制品表，后续选中的候选可以追溯到原始运行。
 from __future__ import annotations
 
 import json

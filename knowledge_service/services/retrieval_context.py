@@ -1,4 +1,5 @@
 """Small, bounded helpers for retrieval scope and neighboring source context."""
+# 为检索结果补充有限的相邻来源上下文，避免一次命中扩大为整份文档读取。
 from __future__ import annotations
 import secrets
 

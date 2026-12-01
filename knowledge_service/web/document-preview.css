@@ -1,3 +1,4 @@
+/* 原文和切片预览共用抽屉布局，正文区域承担滚动，操作区保持可访问。 */
 .document-preview-header,
 .document-preview-actions {
   display: flex;

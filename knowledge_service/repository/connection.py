@@ -65,6 +65,8 @@ def resolve_dsn(explicit: Optional[str] = None) -> str:
     规划 §5.1：旧 `KG_DATABASE` 若仍配置为 SQLite 路径，必须**明确拒绝**并给出
     迁移提示，绝不能把它当数据库路径使用（否则会静默建出本地 SQLite 文件）。
     """
+    # DSN 是数据库连接信息。调用方给出的配置优先，便于测试和维护命令指定自己的数据库。
+    # 其次使用完整环境连接串，最后才尝试组装部署参数，保证同一实例有确定的连接目标。
     dsn = (explicit or os.environ.get('KG_DATABASE_URL') or '').strip()
     if dsn:
         _reject_sqlite(dsn)
@@ -293,6 +295,8 @@ class Session:
         if self._closed:
             raise UnitOfWorkClosed('工作单元已结束，不能继续执行 SQL')
 
+    # 借出连接时设置三种上限：执行 SQL、等其他事务放锁、事务打开后长时间空闲。
+    # 分开约束是因为三种情况都会长期占用连接，原因和后续排查方向各不相同。
     def _apply_timeouts(self, statement_timeout_ms: int, lock_timeout_ms: int) -> None:
         with self._conn.cursor() as cur:
             cur.execute('SELECT set_config(%s, %s, false)',
@@ -348,6 +352,8 @@ class Session:
         局部回滚而不牵连外层。
         """
         self._ensure_open()
+        # 连接默认逐条提交。多条 SQL 必须一起成功时，从最外层 BEGIN，正常退出后 COMMIT。
+        # 异常（包括取消等退出信号）沿异常路径回滚，再传给调用方处理。
         if self._depth == 0:
             self._depth = 1
             with self._conn.cursor() as cur:
@@ -365,6 +371,8 @@ class Session:
                 self._depth = 0
             return
 
+        # 保存点给同一事务内的一组操作设恢复位置。内层成功只释放保存点，最终提交仍由外层决定。
+        # 内层失败回退到这里，调用方能决定处理中间错误还是让整个操作失败。
         # 嵌套：使用保存点，名字按深度生成，避免并发/重入冲突
         name = pg_sql.Identifier(f'sp_{self._depth}')
         self._depth += 1
@@ -416,6 +424,8 @@ class Database:
         self.dsn = resolve_dsn(dsn)
         self.statement_timeout_ms = statement_timeout_ms
         self.lock_timeout_ms = lock_timeout_ms
+        # 池统一限制每个进程可以同时使用的连接数，借出等候也有明确上限。
+        # 新连接初始化行格式和 JSON/时间适配，保证业务存储代码读取到一致的值。
         self._pool = ConnectionPool(
             conninfo=self.dsn,
             min_size=min_size,
@@ -442,6 +452,8 @@ class Database:
         self.close()
         return False
 
+    # 工作单元限定一次连接的借用周期，一般覆盖请求或后台处理中的一组数据库操作。
+    # 它负责归还连接。多条业务写入的提交边界由 session.transaction() 明确指定。
     @contextmanager
     def unit_of_work(self) -> Session:
         """借出一个连接，构成一个工作单元。退出时归还并结束会话。"""
@@ -456,6 +468,8 @@ class Database:
         try:
             yield session
         finally:
+            # 先让当前会话对象失效，再回滚任何遗留事务并归还连接。
+            # 后续借用者从干净的连接开始，旧会话继续执行 SQL 会立即报错。
             session.close()
             try:
                 if not conn.closed:

@@ -38,6 +38,8 @@ from .error_responses import database_unavailable_response
 LOG = logging.getLogger('knowledge_service')
 
 # 无需登录即可访问的 API 路径（精确匹配）。
+# 登录和启动策略必须在客户端还没有令牌时可用。健康检查留给探针读取服务状态。
+# 这里按完整路径匹配，新增到同一前缀下的业务接口仍需独立作出公开决定。
 PUBLIC_API_PATHS = frozenset({
     '/api/health',
     '/api/auth/login',
@@ -48,6 +50,8 @@ PUBLIC_API_PATHS = frozenset({
 # 两类都列在这里，判据是同一条 —— **它不碰项目数据**：
 #   1. 只读 POST：检索/问答/图谱/预览/干跑（用 POST 只是为了带 Scope 之类的过滤体）；
 #   2. 自助动作：改**自己**的口令（登录了就该能改自己的口令，与写权限无关）。
+# 此名单按业务效果授权。需要接收多条记录 ID、时间区间或适用范围时，用 POST 传结构化请求体。
+# 暂存查询结果、计算预览和提交正式业务变更的路由有各自的路径。新增例外时只匹配对应动作。
 _READ_ONLY_POST_PATTERNS = (
     # ── auth.py：改自己的口令（任何已登录用户都可做）──
     r'^/api/auth/password$',
@@ -97,6 +101,8 @@ _READ_ONLY_POST = tuple(re.compile(p) for p in _READ_ONLY_POST_PATTERNS)
 
 # Authenticated viewers may edit their private QA snapshots and duplicate deferrals.
 # The routers derive ownership from the verified identity.
+# 私有问答响应快照和个人的重复项暂缓标记由路由按当前验证身份绑定所有者。
+# 允许只读账号维护这些个人数据。匹配限定到指定方法及完整路径，共享知识仍走管理员写入规则。
 _PRIVATE_QA_COLLECTION = re.compile(r'^/api/projects/[^/]+/qa/conversations$')
 _PRIVATE_QA_ITEM = re.compile(r'^/api/projects/[^/]+/qa/conversations/[^/]+$')
 _PRIVATE_DUPLICATE_DEFERRAL = re.compile(r'^/api/projects/[^/]+/duplicates/deferred/(defer|restore)$')
@@ -104,6 +110,8 @@ _PRIVATE_DUPLICATE_DEFERRAL = re.compile(r'^/api/projects/[^/]+/duplicates/defer
 # 例外：这几个路径即使方法是 GET 也**需要管理员（admin/superadmin）**。
 # 理由：它不是"读知识"，而是"读账号"——属于管理面。GET 默认放行那条规则
 # 是为"只读用户能检索/问答/看脑图"服务的，不该顺带把用户清单也开放出去。
+# 账号、权限和法规对照的审核列表属于管理面，先匹配这些路径再处理 GET 等普通读取方法。
+# 平台级模型设置还有更严格的要求，由模型路由的共享依赖检查当前角色是否为超级管理员。
 _MANAGER_ONLY_PATTERNS = (
     r'^/api/users$',
     r'^/api/users/[^/]+$',
@@ -134,8 +142,10 @@ def requires_write_access(method: str, path: str) -> bool:
     # 管理面例外：方法不是写方法，但同样只有管理员能碰。
     if any(pattern.match(path) for pattern in _MANAGER_ONLY):
         return True
+    # 认证通过的 viewer 可以使用普通读取方法。其余例外都按完整路径和方法逐项判断。
     if method in ('GET', 'HEAD', 'OPTIONS'):
         return False
+    # 新建会话和维护个人暂缓标记使用集合或动作路径，已有会话的编辑与删除使用单条会话路径。
     if method == 'POST' and (_PRIVATE_QA_COLLECTION.fullmatch(path) or _PRIVATE_DUPLICATE_DEFERRAL.fullmatch(path)):
         return False
     if method in ('PUT', 'PATCH', 'DELETE') and _PRIVATE_QA_ITEM.fullmatch(path):
@@ -151,6 +161,7 @@ def requires_write_access(method: str, path: str) -> bool:
 
 def _bearer_token(request: Request):
     """从 Authorization 头提取 Bearer 令牌；格式不符返回 None。"""
+    # 访问令牌从公开约定的请求头读取，处理全空或缺少 Bearer 前缀的情况后再交给验签逻辑。
     header = request.headers.get('authorization') or ''
     if not header.startswith('Bearer '):
         return None
@@ -173,6 +184,8 @@ def install_auth_middleware(app, *, users, jwt_secret: str):
     :param jwt_secret: JWT 验签密钥
     """
 
+    # 对 API 请求依次判断公开范围、校验令牌、核对账号现状、判断操作权限，再进入具体路由。
+    # 这使 401 指向会话或身份问题，403 指向当前角色无法执行请求，客户端可据此选择登录或提示权限不足。
     @app.middleware('http')
     async def authenticate_and_authorize(request: Request, call_next):
         path = request.url.path
@@ -186,6 +199,7 @@ def install_auth_middleware(app, *, users, jwt_secret: str):
         token = _bearer_token(request)
         if token is None:
             return _unauthorized('未登录或缺少令牌，请先登录', code='not_authenticated')
+        # 校验服务端签名和有效期后才可读取令牌里的用户 ID，用它查询当前账号。
         try:
             payload = decode_access_token(token, secret=jwt_secret)
         except TokenError as exc:
@@ -193,6 +207,8 @@ def install_auth_middleware(app, *, users, jwt_secret: str):
 
         # 3) 回查数据库：token 有效不代表账号仍有效（可能登录后被禁用/删除，
         #    也可能口令已被改或被管理员重置 —— 后者靠令牌里的口令指纹识别）。
+        # 账号查询使用独立的数据库读连接获取已提交的状态。仓储是同步调用，因此在线程池等待查询。
+        # 连接故障返回 503，为客户端保留重试信号。记录日志时只保留异常类型。
         try:
             row = await run_in_threadpool(users.get_for_authentication, payload.get('sub'))
         except (InterfaceError, OperationalError) as exc:
@@ -206,6 +222,8 @@ def install_auth_middleware(app, *, users, jwt_secret: str):
                                  code='stale_credentials')
 
         # 4) 注入精简身份供路由 / /me 使用（不含口令哈希）。
+        # 以数据库的当前角色授权，登录后发生的角色变动会在下一次请求体现。
+        # 后续路由和审计从同一份状态取用户编号及展示信息，敏感凭据留在认证过程内。
         user = {
             'id': row['id'],
             'username': row['username'],

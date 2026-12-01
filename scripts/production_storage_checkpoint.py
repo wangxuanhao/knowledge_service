@@ -2,6 +2,7 @@
 
 Loads credentials internally. Never starts the application or rebuilds vectors.
 """
+# 把权威记录数、索引代际和投递回执记录为可对比的部署检查点。
 from __future__ import annotations
 
 import argparse

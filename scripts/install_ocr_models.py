@@ -1,4 +1,5 @@
 """Install verified local OCR weights; downloading requires explicit --download-url."""
+# 先核对 OCR 权重，再安装到运行时目录。只有传入显式下载地址时才下载。
 import argparse
 import hashlib
 import json

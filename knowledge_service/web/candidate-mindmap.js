@@ -1,3 +1,4 @@
+// 这里只绘制抽取候选及其连接，正式知识的确认仍走本体接收和审核。
 /* Candidate-only graph: visual clustering is never written as canonical knowledge. */
 (()=>{
   const get=id=>document.getElementById(id);

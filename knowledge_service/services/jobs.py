@@ -4,6 +4,7 @@ Application jobs use registered handlers and durable inputs. The callable
 submit/_run seam remains for old in-process diagnostic consumers only.
 SSE is local to an instance; persisted receipts remain the shared truth.
 """
+# PostgreSQL 管理任务领取和续租，本地执行器限制同时处理的任务数量。
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import queue as queue_lib

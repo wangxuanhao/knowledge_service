@@ -1,3 +1,4 @@
+// 索引面板复用项目级状态。构建由后台自动推进，面板仅在需要刷新进度时轮询。
 /* Shared index status; normal updates are automatic. */
 (function(global){
   function shouldPoll({open,hidden,state}){return Boolean(open&&!hidden&&['building','leased','not_built','requires_rebuild','failed'].includes(state));}

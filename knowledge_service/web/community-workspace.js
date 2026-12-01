@@ -1,3 +1,4 @@
+// 社区列表、构建状态和社区问答共享项目及平台范围，切换范围时按新的选择加载。
 /* Shared community browsing, background build status and report-based questions. */
 (() => {
   'use strict';

@@ -5,6 +5,7 @@ when called within a READ COMMITTED business transaction. Streaming builds use
 one independent repeatable read view across all keyset batches. Payload numbers
 are parsed from PostgreSQL text as Decimal before any native type conversion.
 """
+# 构建、增量投递和核验从同一入口收集权威依赖，便于比较预期投影与实际行。
 from __future__ import annotations
 from dataclasses import replace
 

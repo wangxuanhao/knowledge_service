@@ -1,3 +1,4 @@
+// 工作台布局复用原有上传控件及提交处理，移动节点时保留已经绑定的交互。
 /* Layout adapter only: original upload nodes and server submission remain authoritative. */
 (function(root,factory){
   const api=factory(root);

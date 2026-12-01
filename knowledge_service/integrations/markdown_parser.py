@@ -1,4 +1,5 @@
 """Token based Markdown source mapping and inert, allowlisted HTML rendering."""
+# 正文与安全 HTML 都从解析结果生成，来源范围用于随后定位原文及跳过不应参与时间识别的区域。
 import base64
 import hashlib
 from html import escape

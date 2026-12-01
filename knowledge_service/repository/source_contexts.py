@@ -1,4 +1,5 @@
 """Bounded reads and resumable rebuild of correlated assertion support."""
+# 将断言的关联支撑读取为来源上下文，回填流程分批推进，便于中断后继续。
 import json
 
 from ..core.time import normalize_time

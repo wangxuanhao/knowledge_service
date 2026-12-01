@@ -1,4 +1,5 @@
 """Restartable jobs use persisted inputs rather than request closures."""
+# 可恢复任务通过已保存的参数重新执行，避免依赖已经结束的 HTTP 请求上下文。
 from pathlib import Path
 from time import perf_counter
 

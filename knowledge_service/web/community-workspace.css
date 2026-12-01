@@ -1,3 +1,4 @@
+/* 社区导航、构建进度和社区问答共用布局样式，选择器保留各自面板范围。 */
 .community-nav,
 .community-action-row {
   display: flex;

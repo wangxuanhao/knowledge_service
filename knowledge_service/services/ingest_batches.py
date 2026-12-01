@@ -1,4 +1,5 @@
 """Batch limits and application operations; HTTP stays transport-only."""
+# 在应用层统一批次限额、对外状态和控制操作，HTTP 层只传递请求和响应。
 import hashlib
 import logging
 import os
@@ -41,6 +42,7 @@ def _asr_available():
     from ..integrations.video_asr import FunASRAdapter
     return FunASRAdapter().available()
 
+# 条目的公开表示去掉原文件字节、对象存储键和租约信息。界面状态按用户动作命名，例如 failed 显示为 needs_attention。
 def public_item(row):
     row={k:v for k,v in row.items() if k not in ('content','upload_object_id','storage_key','upload_storage_key','lease_owner','lease_token','lease_until')}
     row['status']={'pending':'queued','succeeded':'completed','failed':'needs_attention'}.get(row['status'],row['status'])
@@ -50,6 +52,7 @@ def public_batch(row):
     row=dict(row)
     counts=row.get('counts',{})
     row['counts']={ {'pending':'queued','succeeded':'completed','failed':'needs_attention'}.get(k,k):v for k,v in counts.items()}
+    # 批次没有剩余执行项时可能仍有失败文件。单独标记 completed_with_errors，使“处理结束”和“所有文件成功”在页面上可区分。
     if row['status']=='completed' and counts.get('failed'):
         row['status']='completed_with_errors'
     row['actual_concurrency']=row.get('effective_concurrency',1)
@@ -136,6 +139,7 @@ class IngestBatches:
             with log_context(project_id=project_id, batch_id=batch_id):
                 LOG.info('已重新排队批次中的失败条目')
             return result
+        # 开始或继续时才计算实际并发。用户选的并发是请求值，系统上限可因部署资源而不同。
         if action in ('start','resume'):
             requested=batch['settings'].get('requested_concurrency','auto')
             actual=self.limits.server_concurrency_limit if requested=='auto' else min(requested,self.limits.server_concurrency_limit)

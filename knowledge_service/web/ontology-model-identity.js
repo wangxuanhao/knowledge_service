@@ -1,3 +1,4 @@
+// 实体身份规则存成草案标注，发布后才成为该类型的正式判定依据。
 /* Class identity settings use exact, atomic draft annotations and reviewed releases. */
 (() => {
   const NS='https://knowledge.local/schema/';

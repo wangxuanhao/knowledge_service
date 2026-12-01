@@ -1,4 +1,5 @@
 """Hydrate ranked windows only after exact authority/support qualification."""
+# 排序返回窗口标识，补齐正文前需要核对权威版本及满足范围的来源支撑。
 from math import isfinite
 
 from ..domain.applicability import build_scope_predicate, dimension_mode

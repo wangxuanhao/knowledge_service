@@ -33,6 +33,7 @@ def _writable(record):
         'project_id', 'version', 'version_id', 'recorded_at', 'superseded_at'}}
 
 
+# 正式记录可被多份资料共同支撑，来源关联由断言保存，避免正文字段把记录绑定到单一资料。
 def _canonical_record(record):
     canonical = copy.deepcopy(record)
     if canonical['kind'] in {'entity', 'relation', 'attribute'}:
@@ -181,6 +182,7 @@ class _Planner:
             raise ValueError('版本冲突：事实键已变更')
         active['canonical_record_id'] = target
 
+    # 把单次来源出现转成可以单独审核的断言，保存正文位置和对应记录。多份资料指向同一规范事实时，各自的来源仍能独立追溯。
     def _source_assertion(self, record, expected_version, ordinal, *, attached_version_id=None):
         metadata = record.get('metadata', {})
         raw_terms = [str(record.get(key, '')) for key in
@@ -284,6 +286,7 @@ class _Planner:
         self.assertions[assertion['id']] = resulting
         self.assertion_result_ids.append(assertion['id'])
 
+    # 审核动作针对断言的当前版本。计划记录从旧状态到新状态的变化及操作理由，执行时核对预期版本后再更新账本。
     def _queue_transition(self, decision, *, ledger=False, include_result=True):
         current = self.assertions.get(decision['id'])
         if current is None:
@@ -355,6 +358,7 @@ class _Planner:
                 raise ValueError('版本冲突：记录已变更')
             if (self.operation == 'manual_write' and expected_version is not None
                     and unchanged_source_attachment(original, saved)):
+                # 现有规范事实的字段完全相同时，可以继续使用它的现有修订，只补此前缺少的来源支持。这样重复出现不会把同一事实拆成多条。
                 record_ref = self._return_existing(canonical_id)
                 self.canonical_by_input[original['id']] = canonical_id
                 if not self.policy.get('suppress_auto_assertions'):
@@ -370,6 +374,7 @@ class _Planner:
                         or record.get('metadata', {}).get('_quarantined')):
                     self._retire_key(record['id'])
                 else:
+                    # 事实键表示关系的端点、谓词等身份，或属性的所属实体、谓词和类型化值等身份。新记录可按同一规则找到已有规范事实。
                     fact_key = (canonical_relation_key(record)
                                 if record['kind'] == 'relation'
                                 else canonical_attribute_key(record))
@@ -379,6 +384,7 @@ class _Planner:
                         if mapped_id not in self.records:
                             raise RuntimeError('事实键指向不存在的规范记录')
                         if self.operation == 'merge_rewrite' and expected_version:
+                            # 合并实体重定向端点后，两条关系或属性可能变成同一个事实。用确定的记录 ID 选保留项，计划同时迁移支撑与重定向，便于反复核验。
                             winner = min(mapped_id, record['id'])
                             if old_key:
                                 self._retire_key(record['id'])
@@ -518,6 +524,7 @@ class _Planner:
             self.actions.append({
                 'kind': 'resolution_review_decide', **copy.deepcopy(decision)})
 
+    # 资料撤回时逐项处理关联断言，是否调整正式记录取决于剩余来源支撑。
     def _plan_source_retraction(self):
         if self.operation != 'retract_source':
             return
@@ -758,6 +765,7 @@ class _Planner:
                 if current['status']=='accepted' and current.get('canonical_record_id')==record_id:
                     current['_planned_accept_ref']=copy.deepcopy(new_ref)
 
+    # 部分实体按来源确定身份。接收或撤回断言后重新计算有效支撑，确保实体资格与实际仍生效的来源对应。
     def _plan_identity_support(self):
         """Validate final accepted identity bindings, then learn their keys once.
 
@@ -875,6 +883,7 @@ class _Planner:
                     or target.get('datatype')!=datatype or _fingerprint(actual)!=_fingerprint(target.get('value'))):
                 raise ValueError('属性断言的原生值和数据类型必须与规范属性值一致')
 
+    # 按依赖顺序生成一组动作。记录引用、断言与审计共享计划中的稳定引用，交由仓储在正式写入中统一分配和提交版本。
     def build(self):
         auto = self._plan_records()
         self._plan_assertions(auto)
@@ -910,6 +919,7 @@ class FormalFactWriter:
             raise ValueError(f'不能使用已停用的本体术语创建新事实：{term}')
 
     @staticmethod
+    # 快照中的版本和依赖作为计划的执行前提。准备期间可以运行校验，提交时再确认其间没有发生会改变判断的写入。
     def _dependencies(snapshot):
         return {
             'snapshot_fingerprint': snapshot['fingerprint'],
@@ -925,6 +935,7 @@ class FormalFactWriter:
                 for row in snapshot['resolution_reviews']},
         }
 
+    # 先按权威快照生成动作清单，再交给仓储核对依赖并在事务中应用。
     def prepare(self, operation, project_id, assertions, expected, policy,
                 recorded_at=None, operation_context=None, *, snapshot=None, publication_ontology=None,
                 _parsed_ontology=None):

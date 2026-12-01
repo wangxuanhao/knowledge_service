@@ -1,3 +1,4 @@
+// 检索和问答按项目共享已应用范围，资料库和台账在各自的页面状态中保存范围。
 /* Search and QA share one applied scope per project. Other pages own their scopes. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.WorkspaceContext=api;})(typeof window==='object'?window:globalThis,function(){
   const pages=new Set(['sources','qa','search','records']);

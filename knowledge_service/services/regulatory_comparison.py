@@ -1,4 +1,5 @@
 """Retrieve platform evidence for a regulation and preserve reviewed decisions."""
+# 先从平台资料中查找与监管要求相关的证据，再保留审核人的确认与未找到裁决。
 from ..repository.regulatory_comparison import RegulatoryComparisonStore
 from ..utils.filters import matches_filter
 

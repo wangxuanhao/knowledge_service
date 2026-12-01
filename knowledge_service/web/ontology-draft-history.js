@@ -1,3 +1,4 @@
+// 历史区只展示已保存的草案版本，当前编辑对象由建模主控维护。
 /* Read-only draft history. Saved drafts never enter the model's editing state. */
 (() => {
   let host = null, model = null, onVersion = null, cache = null;

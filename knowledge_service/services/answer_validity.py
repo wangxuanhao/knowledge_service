@@ -27,6 +27,7 @@ def freeze_request(request):
             'known_at': normalize_time(request.get('known_at')) or now}
 
 
+# 在请求开始时固定问答所用的时间条件，候选、正文与引用资格以同一组条件判定。
 def freeze_qa_request(service, project, request, *, reader=None):
     """Pin the current index before freezing an implicit QA knowledge time.
 
@@ -381,6 +382,7 @@ def apply_validity(service, project, context, request):
     strict_time = (request.get('include_unknown', True) is False
                    and request.get('_explicit_valid_at', request.get('valid_at') is not None))
     qualifications = {}
+    # 先按实体批量读取同一时间视图下的来源上下文，后续按每条命中的范围确认支撑证据。
     if hasattr(service.repository,'current_source_contexts'):
         from ..repository.projection_contexts import ProjectionContexts
         from ..domain.applicability import build_scope_predicate
@@ -408,6 +410,7 @@ def apply_validity(service, project, context, request):
             qualifications[key] = classify(service, project, row, selected)
         return qualifications[key]
 
+    # 锚点是支持上下文扩展的直接命中。同一版本在多个平台分组中可能有不同来源资格，因此键还包含平台和来源范围。
     anchors = {}
     for container in [context, *context.get('platform_groups', [])]:
         for row in container.get('hits', []):
@@ -424,6 +427,7 @@ def apply_validity(service, project, context, request):
         _prefetch_evidence_sources(service.repository, project, list(anchors.values()), request)
     authorizations = context.get('_source_context_authorizations') or {}
 
+    # 普通候选按自己的范围核验。相邻片段若借用已命中片段的来源资格，需要核对系统提供的授权凭据才能沿用。
     def qualification_request(row):
         token = row.get('_source_context_authorization')
         if token is None:
@@ -458,6 +462,7 @@ def apply_validity(service, project, context, request):
     direct = list(context.get('evidence_rows', []))
     # Preserve retrieval's unknown-scope partition. Only the qualification
     # layer may use original chunks for a question without a platform scope.
+    # 用户未指定平台时，范围未填写的正文可进入证据资格判定。指定了平台后未知范围只作参考，避免把无法核实归属的规则当成该平台的正式结论。
     if not selected_platforms:
         direct.extend(row for row in context.get('unknown_scope_rows', [])
                       if row.get('kind') == 'chunk')
@@ -473,6 +478,7 @@ def apply_validity(service, project, context, request):
         evidence.extend(row for container in [context, *context.get('platform_groups', [])]
                         for key in public_row_arrays for row in container.get(key, []))
     _prefetch_evidence_sources(service.repository, project, evidence, request)
+    # 合并直接证据和额外参考后，按版本与平台去重。直接命中优先，后续仍用该集合区分主答案证据与补充参考。
     direct_keys = {(row.get('version_id') or row['id'], row.get('query_platform')) for row in direct}
     seen, classified = set(), []
     for row in [*direct, *extra]:
@@ -488,6 +494,7 @@ def apply_validity(service, project, context, request):
         if row.get('source_scope') == 'unknown' and selected_platforms:
             classified[-1].update(answer_eligible=False, usage='reference')
     if strict_time:
+        # 严格日期视图同步过滤引用、命中详情和上下文。否则引用列表看似已经排除日期未知的资料，正文仍可能经其他响应字段流入界面。
         # Reject the same unknown source from raw hits/context as from E/U/R/F
         # evidence. Filtering only citations leaves its text in the QA response.
         for container in [context, *context.get('platform_groups', [])]:

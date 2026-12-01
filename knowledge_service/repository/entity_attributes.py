@@ -1,4 +1,5 @@
 """Scoped property rows and bounded source evidence for an entity."""
+# 按实体范围读取属性值，再限制来源证据的读取量以适配详情面板。
 from __future__ import annotations
 
 from .scoped_reads import ScopedReads, _support_matches_record

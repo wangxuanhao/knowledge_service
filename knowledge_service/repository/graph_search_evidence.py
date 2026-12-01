@@ -1,4 +1,5 @@
 """Authoritative attribute and source predicates for graph neighborhood search."""
+# 图谱邻域搜索的来源和属性资格由权威数据判定，图上展示仍使用对应的候选结果。
 from ..core.time import normalize_time
 
 

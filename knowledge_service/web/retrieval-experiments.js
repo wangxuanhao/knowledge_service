@@ -1,3 +1,4 @@
+// 对照实验固定问题与检索方案，创建后通过公共接口查询实际任务结果。
 /* Fixed-question retrieval and QA experiments, using the shared authenticated API. */
 (()=>{
   'use strict';

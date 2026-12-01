@@ -1,4 +1,5 @@
 """Pure, complete native Milvus rows from one authority dependency snapshot."""
+# 从同一个权威快照生成 Milvus 的文本窗口和筛选字段，构建与核验可以使用相同的投影规则。
 from __future__ import annotations
 
 from dataclasses import dataclass, replace

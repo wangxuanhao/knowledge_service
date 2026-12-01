@@ -1,3 +1,4 @@
+// 预览和已保存资料共同使用这套显示规则，分别呈现时间值和识别依据。
 /* Shared date, status, and evidence summary for previews and saved documents. */
 (function(root,factory){
   const api=factory(typeof module==='object'&&module.exports?require('./display-time.js'):root.DisplayTime);

@@ -1,5 +1,6 @@
 """Read-only knowledge context for one immutable ontology version."""
 
+# 指定本体版本后的知识上下文只读，历史版本可用于核对过去的术语和关联记录。
 from .reclassify import Reclassify
 
 

@@ -65,11 +65,17 @@ def install(app, *, users):
 
     router = APIRouter(prefix='/api/users')
 
+    # 给「用户与权限」页面加载账号编号、用户名、角色及启用状态等管理信息。
+    # 认证启用时，中间件要求管理员身份。仓储返回按创建时间排列的全部账号摘要，统一剔除口令哈希。
+    # 状态和角色用于渲染行级操作，真正执行修改时仍需按操作者和目标账号重新检查。
     @router.get('')
     def list_users():
         """用户清单（含角色与启用状态），按创建时间排序；永不含口令哈希。"""
         return {'items': users.list_users()}
 
+    # 管理员为新成员开设账号，提交用户名、初始口令及可选角色和展示名。
+    # 默认角色是 viewer，只授予知识读取能力。授予 superadmin 是单独的高权限判断。
+    # 仓储规范化用户名后做唯一性检查，重复用 409 通知调用方换名。成功返回新账号摘要和 201。
     @router.post('', status_code=201)
     def create_user(body: CreateUserBody, request: Request):
         """管理员建号。admin 不能直接建超级管理员（越权边界）。"""
@@ -90,6 +96,10 @@ def install(app, *, users):
             return _bad_request(str(exc), 'invalid_user')
         return row
 
+    # 按内部用户 ID 局部更新账号，可修改角色、启用状态、展示名或重置口令。
+    # 不提交的字段沿用原值。显式 false 表示停用，空展示名表示清空，便于表单只提交本次修改。
+    # 路由先找目标以识别 404，再区分操作者越权的 403 和系统防锁规则的 409。
+    # 重置口令更新的是哈希，旧令牌会因指纹变化失效。回执列出本次提交的字段，供页面反馈。
     @router.patch('/{user_id}')
     def update_user(user_id: str, body: UpdateUserBody, request: Request):
         """改角色 / 停启用 / 改展示名 / 重置口令。越权与保护规则见模块 docstring。"""
@@ -144,6 +154,9 @@ def install(app, *, users):
                                             ('口令', body.password)) if value is not None]
         return {'user': updated, 'changed': changes}
 
+    # 用于删除建错的账号等彻底移除场景，目标由路径中的内部用户 ID 指定。
+    # 按顺序检查账号是否存在、操作者是否有管理权限、目标是否受系统保护，以及是否为当前操作者。
+    # 删除后旧令牌通过验签仍会在查账号时失效。日常暂停访问可使用上面的停用操作以保留账号。
     @router.delete('/{user_id}')
     def delete_user(user_id: str, request: Request):
         """物理删除账号。超级管理员受保护不能删；不能删除当前登录的自己。"""

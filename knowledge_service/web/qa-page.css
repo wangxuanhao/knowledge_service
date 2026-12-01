@@ -1,3 +1,4 @@
+/* 问答页按视口约束高度，让消息区独立滚动并给输入区保留空间。 */
 /* QA uses the workspace theme; keep these rules scoped away from graph views. */
 body main:has(>#tab-qa:not(.hidden))>header{display:none}
 #tab-qa .qa-page{max-width:1040px;height:var(--qa-fit,calc(100dvh - 80px));grid-template-rows:auto minmax(0,1fr) auto;gap:14px;min-width:0;min-height:0}

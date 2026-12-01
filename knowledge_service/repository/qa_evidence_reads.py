@@ -1,4 +1,5 @@
 """Batch reads for exact source occurrences used in QA validity checks."""
+# 按固定出现位置批量读取来源，供问答判断候选证据在指定时间是否可用。
 from .scoped_reads import FIELDS
 
 

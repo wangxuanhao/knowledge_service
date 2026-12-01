@@ -1,6 +1,7 @@
 """Project mapped source spans onto attachment-specific recognition locations."""
 
 
+# 把正文中的证据范围转换为原图或媒体附件的定位信息，供来源阅读界面使用。
 def focus_source_location(location, *, spans=None, boxes=None, segments=None):
     spans=location.get('spans',[]) if spans is None else spans
     previous=location.get('media_locations',[])

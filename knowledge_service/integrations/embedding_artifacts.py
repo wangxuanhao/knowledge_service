@@ -3,6 +3,7 @@
 An absent activation permits the caller's original backend. An activation that
 exists is a commitment to this export and must fail closed if it is invalid.
 """
+# 激活本地向量制品前先校验清单和文件，部署检查只需要标准库。
 from __future__ import annotations
 
 import hashlib

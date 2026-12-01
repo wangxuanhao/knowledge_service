@@ -1,3 +1,4 @@
+// 超时同时覆盖请求发送和响应读取，并把页面取消传递给底层 fetch。
 /* Bound interactive requests, including response consumption, and relay cancellation. */
 (function(root){
   'use strict';

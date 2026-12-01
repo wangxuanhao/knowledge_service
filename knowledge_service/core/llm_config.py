@@ -1,4 +1,5 @@
 """Immutable per-operation LLM settings; credentials never enter public metadata."""
+# 一次操作读取同一份模型配置，流式生成的各阶段因此能沿用启动时的模型参数。
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field

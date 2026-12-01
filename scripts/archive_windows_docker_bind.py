@@ -5,6 +5,7 @@ no database records are parsed. NTFS $LXUID/$LXGID/$LXMOD attributes preserve
 the Linux view that Windows tar.exe and os.stat do not expose.
 """
 
+# 读取已停止写入的 Windows bind 目录，一次生成归档并保留恢复 Linux 文件属性所需的元数据。
 import argparse
 import ctypes
 from ctypes import wintypes

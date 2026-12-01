@@ -1,3 +1,4 @@
+// 导出根据已加载节点生成完整图形，视口缩放与枝条折叠不会裁掉已加载的内容。
 /* Canonical standalone exports use every loaded occurrence, independent of the camera. */
 (function(root,factory){
   const model=typeof module==='object'&&module.exports?require('./entity-mindmap-model.js'):root.EntityMindmapModel;

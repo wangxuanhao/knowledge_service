@@ -1,3 +1,4 @@
+/* 资料详情在独立抽屉展示，列表无需因选中某份资料缩窄。 */
 /* The library keeps its width; document details appear only in the drawer. */
 #tab-sources .source-layout{display:block;min-height:0}
 #tab-sources #source-list{max-height:none;overflow:visible;padding:0;min-width:0}

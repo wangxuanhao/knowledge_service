@@ -1,3 +1,4 @@
+// 把邻域扩展和边界条件组织成可复用视图操作，供工作台中的不同图展示共用。
 (function(root,factory){
   const api=factory();
   if(typeof module==='object'&&module.exports)module.exports=api;

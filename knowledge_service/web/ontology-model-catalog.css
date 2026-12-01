@@ -1,3 +1,4 @@
+/* 目录的搜索、分类和条目样式限定在本体建模页，避免影响全局导航。 */
 #tab-ontology-model.ontology-model .om-catalog-title{font-size:14px;color:var(--om-ink);margin:0 0 13px}
 #tab-ontology-model.ontology-model .om-catalog-search,#tab-ontology-model.ontology-model .om-catalog-kind,#tab-ontology-model.ontology-model .om-catalog-drafts{width:100%;margin-bottom:9px;background:white;color:var(--om-ink);border:1px solid #d3dfd4;border-radius:5px;padding:7px 8px;font-size:12px}
 #tab-ontology-model.ontology-model .om-catalog-active{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--om-muted)}

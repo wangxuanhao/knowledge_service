@@ -1,4 +1,5 @@
 """Scope-preserving page directories, discovery inputs and batched lineage."""
+# 工作台列表、发现输入和版本沿袭都在既定项目与范围下读取，避免按行反复补齐依赖。
 import json
 from uuid import uuid4
 

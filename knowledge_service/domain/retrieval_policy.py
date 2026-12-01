@@ -1,4 +1,5 @@
 """Explicit relevance controls, separate from authorization and business scope."""
+# 相关性设置用于控制检索排序，授权和业务范围仍由各自的范围规则处理。
 from math import isfinite
 
 

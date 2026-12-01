@@ -1,4 +1,5 @@
 """Shared primitive attribute datatype policy."""
+# 跨层共用基础属性数据类型的识别策略，避免同一个值在写入和展示流程中被判成不同类型。
 import math
 
 

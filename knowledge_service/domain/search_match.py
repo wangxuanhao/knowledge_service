@@ -1,4 +1,5 @@
 """Observable lexical locations are distinct from semantic attribution."""
+# 关键词命中的可定位片段与语义归因分别记录，前端可以按证据类型正确展示。
 from math import isfinite
 
 from .search_projection import document_heading

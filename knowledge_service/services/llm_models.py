@@ -1,4 +1,5 @@
 """Platform LLM management, authenticated secrets and safe connection probes."""
+# 平台模型配置在服务层处理密钥和连通性探测，对外返回的模型信息不包含可用凭据。
 from dataclasses import asdict
 import json
 import os

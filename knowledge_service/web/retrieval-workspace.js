@@ -1,3 +1,4 @@
+// 调整检索与图谱布局时保留现有控件节点，让已绑定的筛选和图谱会话继续工作。
 /* Presentation only: retain original controls, event ownership and graph sessions. */
 (()=>{
   'use strict';

@@ -1,4 +1,5 @@
 """Transactional batch control and fenced document leases."""
+# 批次状态和文档租约持久化在同一存储层，文档完成写入前再次核对租约归属。
 from contextlib import contextmanager
 import hashlib
 import json
@@ -25,11 +26,15 @@ def _row(row):
     return value
 
 
+# 一个批次记录某个项目的一组导入文档及控制状态。每个文件有独立的处理任务和尝试历史。
+# HTTP 接口按项目、批次和文档查询这些记录，后台通过有期限的租约取得某次处理的写入资格。
 class IngestBatchStore:
     def __init__(self, repository):
         self.repo = repository
         self.db = repository._db
 
+    # 建批次时把配置序列化并计算指纹，保存用户启动处理时采用的参数。
+    # 后台可从持久化批次读取设置，即使接手工作的是另一进程，仍能使用本批配置。
     def create_batch(self, project_id, settings, created_by=None):
         settings = settings.model_dump() if hasattr(settings, 'model_dump') else dict(settings)
         encoded = _json(settings)
@@ -89,6 +94,8 @@ class IngestBatchStore:
             raise ValueError('invalid pagination')
         return min(int(limit),1000), int(offset)
 
+    # 上传文件可直接带内容或引用已保存的源文件。按项目确认目标批次并锁住批次行，
+    # 让同时上传的请求串行检查草稿状态及文件数量、总大小限额。
     def add_item(self, project_id, batch_id, filename, content, content_hash, idempotency_key, max_items, max_bytes, options=None, accounted_size=None, upload_object_id=None):
         content = bytes(content) if content is not None else None
         if content is None and upload_object_id is None:
@@ -97,6 +104,8 @@ class IngestBatchStore:
         if size<0:raise ValueError('invalid accounted size')
         options = dict(options or {})
         with self.repo._transaction():
+            # 引用已有文件时与源对象垃圾回收使用同一事务锁，避免建立引用的同时文件被回收。
+            # 核对原文件的内容摘要，并在调用方未指定计费大小时采用存储对象大小。
             if upload_object_id is not None:
                 self.db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('source-object-gc',))
                 obj = self.db.execute('SELECT sha256,size_bytes FROM source_objects WHERE id=?', (upload_object_id,)).fetchone()
@@ -108,6 +117,8 @@ class IngestBatchStore:
             if batch is None:
                 raise KeyError(batch_id)
             old = self.db.execute('SELECT * FROM ingest_batch_items WHERE batch_id=? AND idempotency_key=?', (batch_id,idempotency_key)).fetchone()
+            # 幂等键标识同一次文件提交。重试时名称、内容摘要、内容和选项都匹配才返回已有任务。
+            # 因而第一次响应丢失后可以安全重发。改动后的文件需要自己的提交键。
             if old:
                 same_content = (bytes(old['content']) == content if old['content'] is not None and content is not None
                     else old['upload_object_id'] == upload_object_id if old['upload_object_id'] and upload_object_id
@@ -184,6 +195,8 @@ class IngestBatchStore:
                 WHERE project_id=? AND document_id=? AND id=?''',
                 (project_id, document_id, item_id)).fetchone())
 
+    # 重新处理为已有文档登记新的任务代次，并指向同项目、同文档已经保存的源文件版本。
+    # 按文档加锁后核对活动任务并分配新代次，避免两个操作为同一文档并行建立互相竞争的任务。
     def add_existing_source(self, project_id, batch_id, document_id, source_version_id,
                             idempotency_key, options=None, generation_floor=0):
         """Bind a new item to owned immutable source bytes, never a previous checkpoint."""
@@ -252,6 +265,8 @@ class IngestBatchStore:
                 page['batch'] = batch
             return page
 
+    # 开始、恢复、暂停和取消都先锁批次再验证状态，避免控制请求与后台领取读取不同的批次状态。
+    # 批次行、受影响的文档任务和尝试记录在同一事务中更新，进度界面可以用同一套状态解释当前结果。
     def transition(self, project_id, batch_id, action):
         targets = {'start':'running','resume':'running','pause':'paused','cancel':'cancelled'}
         if action not in targets:
@@ -264,6 +279,8 @@ class IngestBatchStore:
             if batch['status'] not in allowed[action]:
                 raise ValueError('invalid batch transition')
             self.db.execute('UPDATE ingest_batches SET status=?,updated_at=clock_timestamp(),started_at=CASE WHEN ?=\'running\' THEN COALESCE(started_at,clock_timestamp()) ELSE started_at END WHERE id=?', (targets[action],targets[action],batch_id))
+            # 暂停把正在处理的任务放回待处理并保留短期租约，以便在途调用收尾时保存阶段凭据。
+            # 取消会清空受影响任务的租约，已拿到令牌的执行者随后无法通过提交校验。
             if action in ('pause','cancel'):
                 self.db.execute('''UPDATE ingest_item_attempts SET status=?,completed_at=clock_timestamp()
                     WHERE status='running' AND item_id IN (SELECT id FROM ingest_batch_items WHERE batch_id=?)''', ('paused' if action=='pause' else 'cancelled',batch_id))
@@ -274,6 +291,9 @@ class IngestBatchStore:
                     (status='running' OR (?='cancel' AND status IN ('pending','retry_wait')))''', ('cancelled' if action=='cancel' else 'pending',action,action,action,batch_id,action))
         return self.get_batch(project_id,batch_id)
 
+    # 领取任务先检查批次为运行中，再将已运行及仍持有效租约的待处理任务计入并发上限。
+    # 优先尝试按创建顺序领取可处理行，跳过别的事务锁住的任务，等重试时间到后才领取等待重试项。
+    # 更新尝试次数、任务状态、令牌和截止时间，并在同一事务中记录本次尝试，便于后续定位结果。
     def claim(self, batch_id, owner, lease_seconds):
         if not owner or lease_seconds <= 0:
             raise ValueError('lease owner and positive duration required')
@@ -335,6 +355,8 @@ class IngestBatchStore:
                 raise KeyError(batch_id)
             return _row(row)
 
+    # 检查点保存可用于恢复的阶段产物。暂停后已发出的模型请求仍可能返回，租约尚有效时允许保存该产物。
+    # 任务要写入正式知识时使用更严格的 commit_guard，同时要求批次与任务处于运行中。
     @contextmanager
     def checkpoint_guard(self, item_id, owner, token):
         """Paused in-flight calls may publish raw receipts, never formal knowledge."""
@@ -358,6 +380,8 @@ class IngestBatchStore:
             self.db.execute('''UPDATE ingest_batch_items SET status='interrupted',stage='interrupted',lease_owner=NULL,
                 lease_token=NULL,lease_until=NULL WHERE status='running' AND lease_owner=?''',(owner,))
 
+    # 按批次、任务的顺序锁定两行，然后校验执行者、当前尝试的令牌和到期时间。
+    # 借用同一事务执行正式写入，结束前再检查仍在运行的任务是否过期，避免旧执行者提交落后的结果。
     @contextmanager
     def commit_guard(self, item_id, owner, token):
         with self.repo._transaction():
@@ -379,6 +403,7 @@ class IngestBatchStore:
                 WHERE i.id=? AND i.status='running' AND b.status='running' AND i.lease_owner=? AND i.lease_token=?
                 AND i.lease_until>clock_timestamp()''', (item_id,owner,token)).fetchone())
 
+    # 长时间处理期间用心跳延长当前租约。刷新失败返回 false，调用方可停止依赖已丢失的租约继续写入。
     def heartbeat(self, item_id, owner, token, lease_seconds):
         if lease_seconds <= 0:
             raise ValueError('positive lease duration required')
@@ -389,6 +414,8 @@ class IngestBatchStore:
         except ValueError:
             return False
 
+    # 只有当前租约持有者能结束这次尝试。任务的结果、尝试记录和批次是否完成在同一事务更新。
+    # 等待重试的任务仍属于未完成，只有没有待处理、运行中、等待重试或中断任务时才完成批次。
     def finish(self, item_id, owner, token, status, **fields):
         if status not in ('succeeded','failed','retry_wait','cancelled'):
             raise ValueError('invalid item finish status')
@@ -415,6 +442,8 @@ class IngestBatchStore:
         except ValueError:
             return False
 
+    # 定期检查无人续期的运行任务，记录对应尝试租约过期，并把任务改为可重新领取的 interrupted。
+    # 清除旧令牌后，迟到的前一个执行者也无法更新新尝试的进度或结果。
     def recover_expired(self):
         recovered = 0
         with self.repo._transaction():
@@ -428,6 +457,8 @@ class IngestBatchStore:
                     recovered += 1
         return recovered
 
+    # 重试可针对批次或单个失败任务，支持恢复检查点、处理失败分块和重新处理整个文档。
+    # 先确认任务代次仍是最新。整文档重跑会推进代次、清除旧处理结果，避免复用旧阶段产物。
     def retry(self, project_id, batch_id, item_id=None, mode='resume_checkpoint'):
         if mode not in ('resume_checkpoint','retry_failed_chunks','restart_document'):
             raise ValueError('invalid retry mode')

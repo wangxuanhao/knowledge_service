@@ -26,6 +26,7 @@ class IngestBatchRunner:
         self.owner = 'batch-' + uuid4().hex
         self.clock = clock or (lambda:datetime.now(timezone.utc))
         self.pool = ThreadPoolExecutor(max_workers=document_limit, thread_name_prefix='ingest-document')
+        # 文档线程池限制同时运行的资料数，模型和 OCR 还有独立资源上限。多份资料并行时，耗时或昂贵的识别过程仍能按单项资源限流。
         self.llm_semaphore = threading.BoundedSemaphore(llm_limit)
         self.ocr_semaphore = threading.BoundedSemaphore(ocr_limit)
         service.llm_semaphore = self.llm_semaphore
@@ -74,6 +75,7 @@ class IngestBatchRunner:
             for batch in self.store.running_batches():
                 while len(self.active)<self.document_limit:
                     if self._stopped():return
+                    # 只在本地线程池还有空位时从运行中的批次领取条目。领取令牌随后贯穿进度、检查点和提交阶段。
                     item=self.store.claim(batch['id'],self.owner,self.lease_seconds)
                     if item is None:
                         break
@@ -85,6 +87,7 @@ class IngestBatchRunner:
                          item_id=item['id'], document_id=item.get('document_id')):
             return self._process_document(item, settings)
 
+    # 文档级执行期间持续续租。重试与失败的状态更新必须由当前持有者提交。
     def _process_document(self, item, settings):
         started = perf_counter()
         LOG.info('批量摄取开始 · 已自动重试=%s 次', item.get('auto_retry_count', 0))
@@ -92,6 +95,7 @@ class IngestBatchRunner:
             if self._stopped():return
             result=self.document_runner.run(item,settings,self.owner)
             if self._stopped():return
+            # 完成状态必须和这次领取对应。即使后台已计算出结果，租约失效后也交由接管者决定最后状态。
             saved = self.store.finish(item['id'],self.owner,item['lease_token'],'succeeded',
                 result=result, stage='completed', progress=100)
             LOG.info('%s · 耗时=%.1f ms · 复用已有结果=%s',
@@ -104,6 +108,7 @@ class IngestBatchRunner:
                 try:self.document_runner.mark_failure(item,self.owner,error)
                 except (ValueError,RuntimeError):pass
             count=item['auto_retry_count']
+            # 短暂的外部故障安排有上限的退避重试，输入或配置不合适则进入失败状态，用户可先处理原因。
             delay=retry_delay(count) if error.retryable else None
             status='retry_wait' if delay is not None else 'failed'
             next_time=(self.clock()+timedelta(seconds=delay)).isoformat() if delay is not None else None
@@ -116,6 +121,7 @@ class IngestBatchRunner:
                         error.stage, error.code, delay if delay is not None else '-',
                         (perf_counter() - started) * 1000, failure_location(exc))
             if saved:
+                # 只有当前执行者成功保存了结果才统计。如果最近过多文件遇到同类故障，就暂停整个批次，避免继续消耗相同依赖。
                 observations=self.store.recent_outcomes(item['batch_id'])
                 if should_pause(observations,
                     minimum=max(5,int(os.getenv('KNOWLEDGE_INGEST_CIRCUIT_MINIMUM','5'))),

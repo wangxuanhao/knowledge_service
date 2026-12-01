@@ -1,4 +1,5 @@
 """Durable storage for governed ontology drafts and their immutable audit history."""
+# 草案当前修订和不可变审计历史分别保存，写入时用预期修订号检测并发更新。
 import json
 from uuid import uuid4
 

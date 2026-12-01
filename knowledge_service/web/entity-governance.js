@@ -1,3 +1,4 @@
+// 台账中的融合预览和重复项裁决依赖服务端返回的分组与版本，再按选中的对象提交。
 /* Authoritative fusion preview and resolution decisions shared by the ledger. */
 (() => {
   function duplicateConfirmationPayload(groups, selected) {

@@ -215,6 +215,8 @@ class Repository:
         from .qa_conversations_store import QaConversationsStore
         self.qa_conversations = QaConversationsStore(self)
 
+    # 面向分页、详情和只读校验的复合读取：整组查询共享一个已提交快照，减少并发写入带来的前后不一致。
+    # 独立连接及独立锁让普通查询无需排在写请求之后。已在写事务内的调用复用当前连接，以便看到自己的修改。
     @contextmanager
     def independent_read_view(self):
         """Keep a compound read on a private connection and one snapshot.
@@ -232,6 +234,7 @@ class Repository:
             reader._lock = threading.RLock()
             reader._transaction_state = threading.local()
             reader._is_read_view = True
+            # 存储对象构造时会记住连接和事务入口，复制仓储后重新绑定，避免下属查询意外走回写连接。
             reader._bind_stores()
             try:
                 yield reader
@@ -436,6 +439,8 @@ class Repository:
         finally:
             self._transaction_state.depth = depth
 
+    # 统一管理仓储写事务：连接的事务作用域和线程内深度帮助服务及子仓储复用同一次写入。
+    # 最外层选择隔离级别并负责提交。子仓储可以用保存点把局部失败回退到进入前的状态。
     @contextmanager
     def _transaction(self, *, repeatable_read_only=False, serializable=False,
                      require_outermost=False):
@@ -447,6 +452,7 @@ class Repository:
                 if serializable and not getattr(self._transaction_state, 'serializable', False):
                     raise RuntimeError(
                         'serializable transaction must be the outer transaction')
+                # 保存点在外层隔离级别下运行。调用方若需要全新的事务或更强的串行化行为，必须在外层声明。
                 savepoint='nested_'+uuid4().hex
                 self._db.execute(f'SAVEPOINT {savepoint}')
                 try:
@@ -457,6 +463,8 @@ class Repository:
                     self._db.execute(f'RELEASE SAVEPOINT {savepoint}')
                     raise
                 return
+            # 可重复读让相关查询读取同一快照。串行化让提交结果符合某个顺序执行的结果，
+            # 并由数据库在无法保证该顺序时拒绝其中一次提交。普通单步事务用数据库默认隔离级别。
             begin = (
                 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'
                 if repeatable_read_only else
@@ -474,6 +482,8 @@ class Repository:
             finally:
                 self._transaction_state.serializable = previous_serializable
 
+    # 应用服务在这里为完整业务流程划事务边界。例如一组主数据与审计写入可以在同一个工作单元内提交。
+    # 这样下属存储方法保持可组合，任一环节失败可以由最外层一起回滚。
     def unit_of_work(self, *, serializable=False):
         """Return the public service-owned transaction seam.
 
@@ -511,6 +521,8 @@ class Repository:
         return self.projections.projection_ready(
             project_id, target, schema_version)
 
+    # 项目主数据删除后，外部清理事件仍保留在 PostgreSQL。后台进程在这里批量领取到期或从未被领取的事件。
+    # SKIP LOCKED 跳过其他处理者正在领取的事件。成功清理才确认删除，超时或故障允许后续处理者重试。
     def claim_projection_cleanups(self, owner, *, limit=100, lease_seconds=60):
         """Lease durable project-cleanup work without depending on projects."""
         if not isinstance(owner, str) or not owner.strip():
@@ -577,6 +589,7 @@ class Repository:
                     'claim_token': claim_token, 'claim_until': claim_until,
                     'attempts': int(row['attempts']) + 1}
 
+    # 仅持有当前且未过期的同一领取令牌才能删除事件，防止较慢的旧执行者误确认新执行者刚领到的工作。
     def ack_projection_cleanup(self, project_id, target, owner, claim_token):
         """Remove a cleanup event after its external projection was deleted."""
         if target not in {'milvus', 'neo4j'}:
@@ -630,6 +643,9 @@ class Repository:
             return self._put(project_id, record, 0)
 
     @contextmanager
+    # 当外层开启只读事务时，分页总数、页面记录和展开依赖来自同一个可重复读快照。
+    # 调用方可在需要时临时关闭 PostgreSQL 的查询即时编译，退出前恢复会话内该选项。
+    # 复合读取使用同一个数据库快照，避免在翻页或补齐依赖时混入并发提交的结果。
     def read_snapshot(self, *, disable_jit=False):
         """Keep a compound read on one connection and transaction snapshot."""
         with self._transaction(repeatable_read_only=True):
@@ -685,6 +701,8 @@ class Repository:
             with guard() if guard else nullcontext():
                 yield
 
+    # 正式写入会横跨项目、本体、记录和断言等表，所有相关写入按同一顺序取锁。
+    # 固定顺序减少两个事务各持有一部分锁、再互相等待的概率。
     def _lock_project_write_tables(self):
         """Acquire the one repository-wide project-write table lock order."""
         self._db.execute(
@@ -739,6 +757,8 @@ class Repository:
             self._db.execute('UPDATE projects SET name=? WHERE id=?', (name.strip(), project_id))
         return self.get_project(project_id)
 
+    # 先记录外部副本和已知向量代际的清理事件，再删除主库数据。这些步骤一起提交。
+    # 即使项目已经查不到，清理进程仍可按项目 ID 处理 Milvus 或 Neo4j 中的残留。
     def delete_project(self, project_id):
         with self._transaction():
             self.get_project(project_id)
@@ -873,6 +893,9 @@ class Repository:
             datetime.fromisoformat(recorded_at.replace('Z', '+00:00'))
             + timedelta(microseconds=1))
 
+    # 系统时间表示服务何时记录变更，与规则何时生效的业务时间分开。
+    # 项目级事务锁下比较已有记录和已预留操作的最大时间，让同一批变更共享时间，彼此独立的操作保持顺序。
+    # 统一保留本次正式写入的系统时间，使同一操作中的记录修订能用一致的时间追溯。
     def _reserve_record_operation(self, project_id, recorded_at=None):
         """预留严格晚于项目高水位的逻辑操作时间点。"""
         with self._transaction():
@@ -943,6 +966,8 @@ class Repository:
         return _RecordOperation(
             snapshot['token'], snapshot['project_id'], snapshot['recorded_at'])
 
+    # 同一知识记录用稳定的 id 关联多个版本。version 递增，version_id 则唯一标识每个版本。
+    # expected_version 让调用方基于它读到的版本更新，旧界面或并发任务提交时可及时发现变更。
     def _put(self, project_id, record, expected_version=None, recorded_at=None,
              operation=None, *, manual_actor=None, defer_new_projection=False):
         record = self._validate_record(record)
@@ -980,6 +1005,8 @@ class Repository:
             raise ValueError('写入操作时间点已被更新的修订超过')
         if old and operation is None and now <= old_recorded_at:
             now = self._next_recorded_at(old_recorded_at)
+        # 关闭旧版本的系统时间区间并插入新版本。旧版本仍可供按时间回看，当前查询读取未被替换的版本。
+        # 全文索引和外部投影事件在同一事务内更新，提交之后数据库与后台投影都有一致的变更依据。
         if old is not None:
             self._db.execute('UPDATE record_versions SET superseded_at=? WHERE project_id=? AND id=? AND superseded_at IS NULL', (now, project_id, record['id']))
         version_id = str(uuid4())
@@ -1194,6 +1221,8 @@ class Repository:
             self.get_project(project_id)
             return self._put(project_id, record, expected_version, operation=operation)
 
+    # 批量提交先确认 ID 唯一且版本约束都指向本批记录，再为整批预留统一系统时间。
+    # 任一记录写入失败都会回滚同批记录和相关投影事件，使调用方可按整批处理结果。
     def put_batch(self, project_id, records, expected_versions=None, formal_operation=None):
         if not isinstance(records, list):
             raise ValueError('记录必须是列表')
@@ -1246,10 +1275,13 @@ class Repository:
         return FormalWriteExecutor(self).execute(
             plan, operation_context=operation_context)
 
+    # 执行前重新校验计划所依赖的版本，再在正式写入事务内应用动作。
     def execute_formal_write(self, plan):
         """CAS-check and mechanically execute a detached service-owned plan."""
         Repository._validate_formal_write_plan(self, plan)
         with self._formal_write_transaction():
+            # 服务可在事务外根据快照准备正式动作。落库时再在锁内核对依赖，
+            # 避免草拟期间变动的本体、事实或审核信息被过时计划覆盖。
             snapshot = self._formal_write_snapshot_data(plan['project_id'])
             if self._formal_write_dependencies(snapshot) != plan['dependencies']:
                 raise ValueError('版本冲突：正式写入依赖已变更')

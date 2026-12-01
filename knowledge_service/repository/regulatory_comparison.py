@@ -1,4 +1,5 @@
 """Persistence for versioned regulatory comparisons."""
+# 对照结果和裁决定稿按版本保存，便于之后复核原始对照和审核结论。
 from uuid import uuid4
 
 

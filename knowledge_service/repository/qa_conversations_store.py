@@ -1,4 +1,5 @@
 """Account-and-project-scoped QA display snapshots with optimistic writes."""
+# 会话读写同时绑定账号与项目，预期修订号用于发现其他客户端已提交的修改。
 import json
 from uuid import uuid4
 

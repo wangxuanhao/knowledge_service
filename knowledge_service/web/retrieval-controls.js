@@ -1,3 +1,4 @@
+// 相关性控件只写入排序参数。项目、时间和适用范围由已应用的筛选条件提供。
 /* Relevance controls are included in search requests, separate from scope. */
 (function(root){
   function read(page){

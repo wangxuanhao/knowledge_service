@@ -1,3 +1,4 @@
+// 监管对照证据通过通用来源阅读器打开，定位仍沿用记录的固定资料版本。
 /* Regulatory evidence uses the same versioned source reader as search. */
 (() => {
   const el=(tag,text,css)=>{

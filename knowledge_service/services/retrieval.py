@@ -115,6 +115,7 @@ def merge_entity_expansion(direct, related, limit, anchor_ids=()):
             *[{**row, 'retrieval_channel': 'ontology_entity_type'} for row in additions[:extra_budget]]]
 
 
+# 融合使用各通道的名次，关键词原始分与语义相似度可以保留各自的含义。
 def rrf_fuse(rankings, limit, constant=60):
     """融合各后端排名，而不假装它们的原始分数可相互比较。"""
     if type(limit) is not int or limit < 1:
@@ -204,6 +205,7 @@ class RetrievalEngine:
         self._index = None
         self._index_lock = threading.Lock()
 
+    # 排序绑定当前项目的索引代际。缺失或不可读时由调用方显示明确的索引状态。
     def _current_index(self, project, expected=None):
         from ..domain.search_filter_catalog import FilterCatalog
         with self._index_lock:
@@ -222,6 +224,7 @@ class RetrievalEngine:
         from ..repository.scoped_reads import ScopedReads
         if not target:
             return [], 0, True
+        # Milvus 返回的是可能相关的索引行。部分结果会因权威版本或业务范围核对而丢弃，先多取一些，缺额时在最大预算内逐步补齐。
         limit = min(self.MAX_NATIVE_LIMIT, max(16, target * 2))
         from .retrieval_hits import qualified_hits
         rows_by_version, seen = {}, set()
@@ -238,8 +241,10 @@ class RetrievalEngine:
                     {**pg_scope, '_platform_match': platform_match}, ids, kinds=kinds)
                 rows_by_version.update((row['version_id'], row) for row in rows)
             seen.update(hit.get('vector_id',hit.get('version_id')) for hit in fresh)
+            # 按命中的版本号回到 PostgreSQL 取正文和证据。旧索引行即便分数很高，也只能在版本、事实和来源符合本次范围后进入结果。
             ranked=qualified_hits(self.repository,project,{**pg_scope,'_platform_match':platform_match},list(rows_by_version.values()),hits)
             if mode=='keyword':ranked=[{**row,'keyword_score':row['score']} for row in ranked]
+            # 拿够目标条数，或检索端已经没有更多候选时，可以标为完成。达到尝试或数量上限仍缺额，要让调用方知道结果可能不全。
             if len(ranked) >= target or len(hits) < limit:
                 return ranked[:target], len(seen), True
             if limit == self.MAX_NATIVE_LIMIT:
@@ -283,6 +288,7 @@ class RetrievalEngine:
         expansion = raw.get('_ontology_expansion')
         strict_keywords = retrieval_mode == 'hybrid' and policy['hybrid_strategy'] == 'keyword_rerank'
         expansion_suppressed = bool(expansion and strict_keywords)
+        # 关键词限定模式的候选资格来自原始查询词。此处关闭扩展，避免把包含相关术语但缺少原词的记录排进候选。
         if strict_keywords:
             # An explicit keyword boundary also constrains optional type/name
             # expansion; supplemental channels cannot bypass that boundary.
@@ -293,6 +299,7 @@ class RetrievalEngine:
         expanded_query = query if entity_guided else ' '.join([query, *terms])
         batches = [([kind], quotas[kind]) for kind in channels] if quotas is not None else [(channels, k)]
         qualified_batches = False
+        # 指定系统历史时刻时需要读取当时有效的记录修订。当前代际索引只覆盖在线版本，因此历史视图由 PostgreSQL 做关键词检索。
         if page_scope.get('known_at') is not None and not current_qa:
             if retrieval_mode != 'keyword':
                 raise ValueError('历史时间视图不支持语义或混合检索')
@@ -316,6 +323,7 @@ class RetrievalEngine:
                 native_scope.pop('known_at', None)
             try:
                 compile_filter(page_scope.get('filters'), catalog)
+            # 字段过滤有时无法翻译成 Milvus 原生表达式。保留完整条件交给 PostgreSQL 产生合格的版本集合，再限制 Milvus 只排序这些版本。
             except ValueError:
                 # The complete valid AST remains a PG authority predicate.
                 # Only its explicit eligible-version gate permits omitting it
@@ -331,6 +339,7 @@ class RetrievalEngine:
             if retrieval_mode != 'keyword':
                 if not getattr(self.encoder, 'semantic', False):
                     raise RuntimeError('语义和混合检索需要真实语义编码模型')
+                # 索引用的模型与查询模型要相同。输出维度相等也不代表语义空间相同，否则相似度没有可靠含义。
                 if index['embedding_model'] != self.encoder.identity:
                     raise RuntimeError('索引模型与当前编码器不同，请重新向量化当前项目')
                 vector = cached_query_vector(self.encoder, expanded_query, query_vector_cache)
@@ -340,6 +349,7 @@ class RetrievalEngine:
                 rows, checked, finished = rank(self, project_id, expanded_query,
                     retrieval_mode, kinds, target, native_scope, pg_scope, platform_match, index, catalog, vector)
                 hits.extend(rows); candidates += checked; complete = complete and finished
+            # 查询可能分成多路或多页。返回前再校验索引代际与水位，防止另一轮构建刚切换时交付旧代际的结果。
             if not self.repository.projections.search_index_is_current(
                     project_id, index['index_version'], self.schema_version, index['watermark']):
                 raise RuntimeError('检索期间项目索引已变化，请稍后重试')

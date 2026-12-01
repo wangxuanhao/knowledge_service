@@ -811,18 +811,22 @@ def install(app, service):
         lambda payload, project_id, progress, task_id:
         app.state.projection_sync.rebuild(project_id, 'neo4j'))
 
+    # 公开给工作台的存储状态摘要。PostgreSQL 保存正式记录，Neo4j 配置启用后可接收用于图查询的派生数据。
     @app.get('/api/storage')
     def storage():
         return projection.status()
 
+    # 管理员可主动检查配置的 Neo4j 是否能连接。检查独立于项目同步，部署时可先排查连接，再决定是否创建投影任务。
     @app.post('/api/storage/neo4j/check')
     def check():
         return projection.check()
 
+    # 查看单个项目在 Neo4j 中的投影状态与统计。用项目 ID 区分共享图存储中的数据范围。
     @app.get('/api/projects/{project_id}/storage/neo4j')
     def project_status(project_id: str):
         return projection.project_status(project_id)
 
+    # 核对项目后登记 Neo4j 重建任务并返回 202。完整投影可能较慢，后台任务状态用于跟踪重建是否完成。
     @app.post('/api/projects/{project_id}/storage/neo4j/sync', status_code=202)
     def sync(project_id: str):
         service.repository.get_project(project_id)

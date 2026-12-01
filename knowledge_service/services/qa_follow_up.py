@@ -1,5 +1,6 @@
 """Resolve references in a new question before retrieving its evidence."""
 
+# 先把新问题中依赖上下文的指代解析成能独立检索的问题，再查询对应证据。
 import json
 import re
 

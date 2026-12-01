@@ -1,4 +1,5 @@
 """Immutable successful slice outputs, scoped by extraction fingerprint."""
+# 成功的切片输出按抽取指纹保存，任务重试可复用与当前输入相符的结果。
 import json
 from uuid import uuid4
 

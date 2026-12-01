@@ -9,6 +9,7 @@ ordered/unordered lists, images, links, bold and inline code. The builder
 verifies that every relative link target and image exists next to the
 output HTML before writing it.
 """
+# 从 Markdown 生成可离线阅读的独立 HTML，生成时检查手册内的相对链接。
 from __future__ import annotations
 
 import html

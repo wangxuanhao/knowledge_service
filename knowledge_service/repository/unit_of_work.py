@@ -6,6 +6,7 @@ for ``Repository._transaction`` or the database connection.
 """
 
 
+# 事务生命周期由仓储统一管理，应用服务通过该入口提交或回滚一组操作。
 class UnitOfWork:
     def __init__(self, repository, *, serializable=False):
         self._repository = repository

@@ -1,5 +1,6 @@
 """Shared OWL shape declarations and structural graph helpers."""
 
+# 集中定义 OWL 结构属性及图操作辅助规则，结构差分可据此找到实际受影响的 IRI。
 from __future__ import annotations
 
 from rdflib import BNode, Graph, RDF, RDFS, URIRef

@@ -1,6 +1,7 @@
 """Compact authority snapshots and bounded payload reads for projection audits."""
 
 
+# 索引核验先读紧凑的权威清单，再按需分批取版本内容。
 INDEXED_KINDS = frozenset({'entity', 'relation', 'attribute', 'chunk'})
 
 

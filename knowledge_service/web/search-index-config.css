@@ -1,3 +1,4 @@
+/* 索引覆盖统计与项目状态使用不同展示容器，紧凑页面可共用同一状态组件。 */
 .search-index-counts{display:grid;grid-template-columns:minmax(80px,1fr) minmax(0,2fr);gap:10px 16px;padding:16px;background:var(--ks-surface-soft,#f3f7f7);border-radius:8px}
 .search-index-counts dt{font-weight:600}.search-index-counts dd{margin:0;overflow-wrap:anywhere}.search-index-dialog progress{width:100%;height:8px;accent-color:var(--ks-accent,#0e7c7b)}
 .project-vector-status{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;min-width:0;font-size:12px}

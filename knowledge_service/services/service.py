@@ -233,6 +233,7 @@ class KnowledgeService:
         两处各写一套校验，迟早出现"预演说没问题、真跑却被拒"（或反过来），
         那时用户没有任何办法判断谁对。所以两个调用点共用这一个函数。
         """
+        # 按要检查的本体发布版本加载声明。一个写入批次可能涉及多个版本，时间轴校验需要保持每条记录与它使用的定义相匹配。
         ontology = Ontology(self.repository.get_ontology(project_id, version)['turtle'])
         relevant = [r for r in prospective.values() if r.get('ontology_id') == version and not (r.get('metadata') or {}).get('_quarantined')]
         endpoint_ids = {r.get(k) for r in relevant if r['kind'] == 'relation'
@@ -243,6 +244,7 @@ class KnowledgeService:
         relevant += [r for r in prospective.values() if r['id'] in missing_endpoints]
         # C1「结构待定」：类型在本体里查不到的记录，**收下并打标**，不整批拒绝。
         # 只放行"缺术语"这一种失败；约束/端点/datatype 仍然照旧抛错 —— 标错了会盖住真问题。
+        # 抽取结果可能出现尚未定义的类型或字段。标为结构待定后仍可保留来源和候选，等发布相应定义后再由读取侧重新判断。
         own_unknown = {row['id']: structure_pending.unknown_terms(ontology, row)
                        for row in relevant}
         pending_ids = {row_id for row_id, terms in own_unknown.items() if terms}
@@ -255,6 +257,7 @@ class KnowledgeService:
                     else ('subject_id',))
             if any(row.get(key) in pending_ids for key in keys):
                 pending_ids.add(row['id'])
+        # 关系或属性依赖实体的结构，任一端点结构待定时也暂缓标准验证。已知结构继续接受本体约束，避免草案中的缺项挡住可用知识。
         checkable = [row for row in relevant if row['id'] not in pending_ids]
         acknowledge=None
         if quarantine_conflicts is not None:
@@ -291,6 +294,7 @@ class KnowledgeService:
             self.repository.get_project(project_id)
             from .formal_writes import FormalFactWriter, unchanged_source_attachment
             from .text_revision import try_manual_revision
+            # 单条实体文本编辑有专用规划入口。涉及冲突裁决时走完整事务，才能同时核对实体、断言和冲突集合。
             scoped = None if (conflict_actions or quarantine_conflicts) else try_manual_revision(
                 self, project_id, records, expected_version=expected_version,
                 revision=revision, completion=completion, expected_versions=expected_versions,
@@ -400,6 +404,7 @@ class KnowledgeService:
                                                     if k not in ('review_candidates','discovery_candidates')})
                         row['metadata'] = {**source_metadata, **row['metadata']}
                     row['metadata']['source_version_id'] = source.get('version_id')
+            # 用预计写入后的图检查关系和属性依赖。这样同一批中新建的实体可以被引用，已有实体的类型变化也会触发相邻事实校验。
             endpoint_ontologies={}
             for row in prospective.values():
                 if row['kind'] not in {'relation', 'attribute'}:
@@ -446,6 +451,7 @@ class KnowledgeService:
                          and (r.get('subject_id') in ids or r.get('object_id') in ids)}
             versions |= {r.get('ontology_id') for r in prospective.values() if r['kind'] == 'attribute'
                          and r.get('subject_id') in ids}
+            # 大多数操作用完整的预计图做时态校验。属性冲突中的撤回裁决单独排除部分已失去支撑的实体，仍会校验本次新增或重新接受的实体。
             validation_graph = prospective
             if operation == 'approve_review' and suppress_auto_assertions and not assertions:
                 withdrawn = _withdrawn_conflict_owners(planning_snapshot, conflict_actions)
@@ -504,12 +510,14 @@ class KnowledgeService:
             event('知识与本体校验 · 完成',90)
             LOG.info('本体校验完成，准备原子落库 %d 条记录', len(prepared))
             event(f'{self.repository.backend_label} 原子落库 · 开始',97)
+            # 将单条修订、批次修订和资料完成回执统一为一组预期版本。写事务中统一核对，避免资料状态已完成但派生事实只保存了一部分。
             formal_expected = dict(expected_versions or {})
             if revision:
                 formal_expected[prepared[0]['id']] = expected_version
             if completion:
                 doc, expected = completion
                 formal_expected[doc['id']] = expected
+            # 应用层在这里交付已经检查过的记录、断言、审核和冲突动作。计划执行仍会和最新依赖版本核对，再在同一正式事务写入。
             result = FormalFactWriter(self.repository).apply(
                 operation, project_id, assertions or [], formal_expected,
                 {'records': prepared, 'completion': completion,
@@ -524,6 +532,7 @@ class KnowledgeService:
             # C1：写回执直接带上「结构待定」推导态，调用方（页面/脚本）当场就知道
             # "这一条是收下了、但不是正式知识"，不必再查一次或自己猜。
             self.annotate_structure_pending(project_id, accepted)
+            # 正式事实先由 PostgreSQL 提交，外部索引随后同步。多条导入或治理操作可以延迟通知，将更新交给统一的后台投影处理。
             if not defer_milvus_sync:
                 self._drain_projections(project_id)
             if defer_milvus_sync:
@@ -720,6 +729,7 @@ class KnowledgeService:
         platforms = platform_filter['values']
         explicit_platform = bool(platforms)
         per_platform_k = max(1, min(20, request.get('k_per_platform', 5)))
+        # 同一请求可能按平台和内容类型发起多路检索，共用查询向量可避免重复编码。
         query_vector_cache = {'lock': threading.Lock()}
 
         def retrieve(group_scope, platform_match=None, query_platform=None,
@@ -751,6 +761,7 @@ class KnowledgeService:
                     platform_scope, 'specific_only', platform, 'specific',
                     per_platform_k)
 
+        # 明确选择的平台各自拥有候选额度，避免内容最多的平台占满整个列表。并行检索共享本次查询编码，最后保留分组及来源范围。
         if platforms:
             with ThreadPoolExecutor(max_workers=min(4, len(platforms))) as pool:
                 pending = [pool.submit(copy_log_context().run, platform_result, platform)
@@ -764,6 +775,7 @@ class KnowledgeService:
         if explicit_platform:
             group_results.append((None, 'all', retrieve(
                 common_scope, 'all_only', None, 'all', per_platform_k)))
+            # “指定范围并包含未知”会额外查出没有填写平台的记录。单独分组和限额，界面可以说明它们的范围还需确认。
             if platform_filter['mode'] == 'specific_or_unknown':
                 unfilled_limit = max(1, min(20, request.get('k_unknown', 3)))
                 group_results.append((None, 'unknown', retrieve(
@@ -929,6 +941,7 @@ class KnowledgeService:
                  len(result['hits']), result.get('_backend', '本地'))
         return result
 
+    # 分块抽取给出单片结果，跨片融合、范围校验和正式写入在后续文档阶段处理。
     def extract_ingest_chunk(self, extractor, text, *, ontology=None, discovery_options=None,
                              checkpoint_context=None, ordinal=0, settings=None):
         """Persist raw extraction before ID remapping, reconciliation and formal writes."""
@@ -1289,6 +1302,7 @@ class KnowledgeService:
                     'effective_time_source':effective_source,
                     'status': 'ready', 'extracted_at': extracted_at}
             # 写入前完成向量化与校验；收据完成状态与派生记录一并存储。
+            # 资料正文、候选及图谱是不同的就绪标记。仅资料模式保留可查看的正文和切片，抽取模式才有候选或结构化知识。
             final_readiness=readiness(document_ready=True,keyword_ready=True,semantic_ready=True,
                 candidate_ready=extraction_mode in ('ontology','discovery'),
                 graph_ready=extraction_mode=='ontology')
@@ -1363,6 +1377,7 @@ class KnowledgeService:
                     shacl_reviews=[]
                     try:
                         with self.repository._formal_write_transaction():
+                            # 把新切片、退役切片、派生知识和资料完成回执放进同一写入。这样客户端重新处理后可以按一个已提交版本查看完整结果。
                             committed=self.write(project_id,[*chunk_records,*retired_chunks,*derived],
                                 completion=(document,receipt['version']),expected_versions=expected_versions,
                                 relation_constraint_mode=request.get('relation_constraint_mode','review'),
@@ -1373,6 +1388,7 @@ class KnowledgeService:
                             saved=[row for row in committed[1:] if not row.get('metadata',{}).get('_deleted')]
                             chunks_by_id={row['id']:row for row in saved if row['kind']=='chunk'}
                             saved_chunks=[chunks_by_id[chunk['id']] for chunk in chunk_records]
+                            # 切片正式落库后获得固定记录版本，再把原文范围映射到这些版本。问答和资料阅读器之后可用它们定位同一段原文。
                             if checkpoint_context:checkpoint_context.map_chunks(project_id,saved_chunks)
                             if request.get('_source_span_mapper'):request['_source_span_mapper'](saved_chunks)
                             if shacl_reviews:

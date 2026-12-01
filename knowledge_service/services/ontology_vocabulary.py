@@ -1,5 +1,6 @@
 """Shared parsing primitives for governed RDF/OWL vocabulary terms."""
 
+# 读取正式词汇时统一解释局部名、别名和停用标记，供治理流程复用。
 from __future__ import annotations
 
 from dataclasses import dataclass

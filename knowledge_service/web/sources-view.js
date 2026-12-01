@@ -42,6 +42,8 @@
     for(const [key,button] of categoryButtons)button.setAttribute('aria-pressed',String(key===value));
     $('upload-source').textContent=value==='regulatory'?'上传监管依据':'添加文件';
   }
+  // 将资料类别、监管文件类型和发布机关合并到公共时间与适用范围。监管依据需要显式类别，旧资料缺少类别时归在平台规则视图。
+  // 同一个目录接口因此可服务两种资料页，筛选不会丢掉用户已设置的其他条件。
   function withMaterial(base){
     const field='metadata.material_category';
     const selected={field,op:'eq',value:materialCategory};
@@ -115,6 +117,8 @@
     const hint=document.createElement('span');hint.className='source-search__hint subtle';hint.textContent=addingStep?'正在继续推进：最多8步。':'最多8步';
     stepsUI.append(hint);
   }
+  // 渐进检索每次保留上一步已应用的词、模式和相关性设置。撤销任一步时，从剩余步骤重新构造查询后发给服务。
+  // 每一步的命中依赖前面的候选范围，重算能避免删除中间步骤后还沿用它缩窄的候选。
   function replaySteps(chain){
     addingStep=false;const last=chain.at(-1);searchSteps=chain.slice(0,-1);appliedQuery=last?.query||'';
     if(last)window.SearchRelevance?.write('source',last);
@@ -135,6 +139,7 @@
     event.preventDefault();if(!composing&&!event.isComposing&&event.keyCode!==229)applySearch();
   });
   searchForm.addEventListener('submit',event=>{event.preventDefault();if(!composing)applySearch();});
+  // 按用户已确认的查询词发请求。追加筛选时把上一轮实际用过的模式和相关性写入步骤，让后端按顺序复现候选范围。
   function applySearch(){
     const term=searchInput.value.trim();
     if(addingStep){if(!term)return;searchSteps=[...searchSteps,{query:appliedQuery,retrieval_mode:loadedMode||retrievalMode,...(loadedRelevance?JSON.parse(loadedRelevance):window.SearchRelevance?.read('source'))}];addingStep=false;}
@@ -391,6 +396,10 @@
     };
     return button;
   }
+  // 详情在单独抽屉中读取，列表与当前分页在打开和关闭时保持就绪。
+  // 目录只载入资料摘要。用户打开抽屉时再按记录 ID 和当前双时态条件读正文，以减少第一次加载的成本。
+  // 读操作可复用同一项目、范围和资料的在途请求。抽屉关闭、改选资料或切换范围后，回包失去当次展示资格。
+  // 列表命中解释绑定摘要当时的版本。详情读到新版本时，清除旧匹配和定位信息，避免将旧片段位置指向新正文。
   async function openDocument(doc,trigger){
     if(!doc||loadedProject!==current||loadedScope!==scopeStamp())return;
     clearReading();detailContent?.dispose();detailContent=null;readingMode='rich';
@@ -428,6 +437,8 @@
   function sameContext(project,stamp,ticket){
     return project===current&&stamp===scopeStamp()&&(!ticket||window.WorkspaceContext.accepts(ticket,current,'sources'));
   }
+  // 重新处理沿用可定位的原件并产生新处理任务。仅在有写入权限、无活跃处理任务且抽屉仍在当前范围时提交。
+  // 沿用同一模式的幂等键，重试可核对已有任务回执。回包中的批次和批次项 ID 用来跳转进度详情。
   function renderReprocessing(host,actions,doc,project,stamp,ticket){
     if(!canWrite()||doc.processing_task)return;
     const panel=detailNode('section',undefined,'source-reprocess admin-only');
@@ -491,6 +502,8 @@
     }
     toolbar.append(actions);return toolbar;
   }
+  // 原文阅读会绑定资料的固定来源版本。选择解析视图时交给阅读器加载切片，需要核对某处文字时可切回图文并保留定位。
+  // 每次切换阅读模式释放上次会话。文档只有历史正文或原件加载失败时，仍可展示已保存的文字。
   async function showText(doc,project,accepts,media=null){
     clearReading();body.classList.remove('source-structured');
     readingControls?.querySelectorAll('button').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.readingMode===readingMode)));
@@ -844,6 +857,7 @@
   let loadedMaterial=null,loadedRegulatoryType=null;
   window.SourcesView={materialCategory:()=>materialCategory,async open(){window.KnowledgeTabs?.open('sources');return load({reuse:true});}};
   // Citation deep links are explicit selections, so they may open the matching drawer.
+  // 证据跳转是用户明确选择。先清除资料列表的查询与状态筛选，再尝试按 ID 定位，并用独立的引用跳转序号处理连续点击。
   window.selectSource=async sourceId=>{
     if(!sourceId)throw Error('该证据没有可定位的来源');
     const citation=++citationSerial;

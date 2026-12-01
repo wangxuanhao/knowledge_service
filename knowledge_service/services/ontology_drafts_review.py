@@ -76,6 +76,7 @@ class DraftReviewPublishMixin:
             'note': note or '',
         })
 
+    # 把获准的本体操作与来源影响统一纳入发布计划，提交时可一起验证和落库。
     def _publication_effect_plan(self, project_id, draft, turtle, approved,
                                  operation_rows=None):
         context = draft.get('source_context') or {}
@@ -319,6 +320,7 @@ class DraftReviewPublishMixin:
                     'warning_codes': [REVERT_WARNING],
                     'revert_from': revert_from,
                     'message': '发布回退草案前需要确认：这之后发布的版本里的结构改动不会留在当前版本里。'})
+        # 草案命令和审核决定都有历史。先计算当前生效的操作和决策，以免把撤回操作或旧版本的审核计入发布。
         history, decision_rows = self._history(project_id, draft_id)
         operations = self._active_from_history(history)
         report, fingerprint, validated_turtle = self._require_validation(
@@ -327,6 +329,7 @@ class DraftReviewPublishMixin:
             source_snapshot=source_snapshot)
         decisions = {row['operation_id']: row
                      for row in self._effective_decisions(decision_rows)}
+        # 正式发布要求每条有效操作都有最终裁决，且裁决的操作指纹与当前内容相同。修改已审核操作后必须重新判断。
         invalid = [
             operation['id'] for operation in operations
             if (operation['id'] not in decisions
@@ -350,6 +353,7 @@ class DraftReviewPublishMixin:
         try:
             # Validation applied exactly these operations only for a clean,
             # entirely approved draft. A rejected/invalid subset must be rebuilt.
+            # 只有通过校验且全部操作获批时才复用校验阶段生成的本体文本。部分获批时从基线重放获批子集，再检查组合后的定义。
             if len(approved) == len(operations) and report['conforms']:
                 approved_turtle = validated_turtle
             else:
@@ -717,6 +721,7 @@ class DraftReviewPublishMixin:
             validation_fingerprint, None, acknowledged_warning_codes, actor,
             definition=(target_iri, action, reason))
 
+    # 批量裁决以当前草案修订和审核条件为准，避免用旧页面上的分组批准后来修改的操作。
     def batch_approve(self, project_id, draft_id, expected_revision,
                       expected_ontology_id, validation_fingerprint,
                       acknowledged_warning_codes, actor, *, receipt=False):
@@ -821,6 +826,7 @@ class DraftReviewPublishMixin:
         # 下一步点哪里更是一句都没有。这跟 A0 修掉的"门禁撒谎"是同一类问题。
         # 现在：键存在才重放（幂等语义与"恢复未完成事务"两条路都保留）；
         # 键不存在就落到下面 publish_preflight 的状态守卫，给出中文的 draft_immutable。
+        # 发布请求可能已经提交成功，但客户端没有收到结果。同一个幂等键可按原请求身份读取已有发布回执，避免重复产生版本。
         if (draft['status'] in FINAL_STATES and replay is not None
                 and self.store.get_publish_request(
                     project_id, draft_id, idempotency_key) is not None):
@@ -838,6 +844,7 @@ class DraftReviewPublishMixin:
         if self.publisher is None:
             raise RuntimeError(
                 'atomic ontology publication delegate is not configured')
+        # 预检阶段已算出本次要发布的内容和影响。实际发布事务仍核对关键前提，并让新本体、草案终态和关联正式事实一起保存。
         with log_operation(LOG, '正式发布事务'):
             if callable(self.publisher):
                 return self.publisher(**prepared)

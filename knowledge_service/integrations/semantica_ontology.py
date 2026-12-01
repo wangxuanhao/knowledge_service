@@ -1,4 +1,5 @@
 """Stable boundary around Semantica's ontology quality gate."""
+# 把项目本体转换成质量门需要的输入，并将质量引擎不可用与正常校验结果区分开。
 from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as package_version

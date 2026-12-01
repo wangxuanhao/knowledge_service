@@ -16,6 +16,9 @@ const iso = id => $(id).value ? new Date($(id).value).toISOString() : null;
 let ontologyTerms = new Map();
 function cacheOntologyTerms(summary={}){ontologyTerms.clear();const push=t=>ontologyTerms.set(t.id,t).set(t.name,t);(summary.classes||[]).forEach(push);(summary.relations||[]).forEach(push);(summary.attributes||[]).forEach(push);}
 let ontologyTermsRequest=null,ontologyTermsGeneration=0;
+// 术语缓存按当前项目加载，异步返回时要确认仍属于发起请求的项目。
+// 术语缓存供检索命中、图谱和台账显示本体类名。同项目的调用可复用正在读取的正式本体，也可共用调用方已经发出的请求。
+// 强制刷新递增代数。回包同时核对项目、代数和 Promise 身份，防止切换项目或发布后的旧数据覆盖新标签。
 function loadOntologyTerms({fresh=false,publishedRequest=null}={}){
   const p=current;if(!p){ontologyTerms.clear();return Promise.resolve(null);}
   if(fresh){ontologyTermsGeneration++;ontologyTermsRequest=null;}
@@ -61,6 +64,10 @@ function status(message, error=false){
     statusTimer=setTimeout(()=>{element.replaceChildren();element.classList.remove('error');},4000);
   }
 }
+// 工作台共享的 HTTP 入口，集中处理响应、错误和调用方传入的取消信号。
+// 未提供请求体时直接发送。表单上传由浏览器补 multipart 边界，其他请求体按 JSON 编码。
+// 统一保留 HTTP 状态和服务端业务码供上层选择恢复动作，取消和超时也保留原错误类型，便于调用方决定是否显示失败。
+// 需要超时或取消控制时由 RequestDeadline 包住请求和读取响应正文，发起功能仍负责决定回包是否可以写进当前页面。
 async function api(path,body,method='POST',options){
   const execute=async signal=>{
     const multipart=typeof FormData!=='undefined'&&body instanceof FormData;
@@ -83,8 +90,12 @@ async function api(path,body,method='POST',options){
   };
   return options?window.RequestDeadline.run(execute,options):execute();
 }
+// 请求路径中的项目取当前选中的 ID，并对其编码。要跨 await 沿用发起时项目的调用方应先构造路径或保存 ID。
 function endpoint(suffix){if(!current)throw Error('请先选择或创建项目');return '/api/projects/'+encodeURIComponent(current)+suffix;}
+// 范围从工作台已应用的筛选状态读取。旧页面没有 WorkspaceContext 时，才按兼容方式读取原有时间和 JSON 筛选输入。
 function scope(){return window.WorkspaceContext?WorkspaceContext.read(current):{known_at:iso('known-at'),filters:json('filters'),include_unknown:true};}
+// 按钮运行序号和点击时的项目共同决定能否更新全局提示，避免旧任务完成时盖掉新页面的消息。
+// 处理器可以发布更具体的结果。通用「完成」只替换仍是「处理中」的占位信息。
 function bind(id,fn){let sequence=0;$(id).onclick=async()=>{const ticket=++sequence,project=current,button=$(id);button.disabled=true;status('处理中…');try{await fn();if(ticket===sequence&&project===current&&$('status').textContent==='处理中…')status('完成');}catch(error){if(ticket===sequence&&project===current)status(error.message,true);}finally{if(ticket===sequence){button.disabled=false;if(id==='preview-source'||id==='preview-chunks')window.LibraryWorkspace?.queueChanged?.();}}};}
 async function projects(){
   const result=await api('/api/projects?include_counts=false',undefined,'GET');
@@ -100,6 +111,8 @@ $('project').addEventListener('change',event=>{
   const option=event.currentTarget.selectedOptions[0];
   if(current && option?.value && option.value!==current)status('项目已切换：'+option.textContent);
 },{capture:true});
+// 项目切换时先关闭绑定旧范围的抽屉，再更新当前项目并通知资料库、上传批次和索引视图处理自己的读取状态。
+// 清除旧项目的检索和修订展示，问答会话也重新按项目加载，避免下一个操作沿用旧记录的版本号。
 $('project').onchange=()=>{
   const selected=$('project').value;
   if(current && !selected)status('');
@@ -115,6 +128,9 @@ $('project').onchange=()=>{
   for(const id of ['revision','revision-id'])$(id).value='';
   $('revision-version').value=1;
 };
+// 页签切换从此进入，各页面负责自己的异步加载和状态清理。
+// 统一切换工作台页签并发出 page-changed，让各模块按需开始加载或清理旧请求。
+// 添加文件入口直接打开资料库抽屉。检索、问答、台账和资料库的范围面板则由 WorkspaceContext 共享。
 function activateTab(name,button=null){
   if(name==='ingest'&&window.LibraryWorkspace){window.LibraryWorkspace.open('upload',{trigger:button});return;}
   window.WorkspaceDrawers?.close({restoreFocus:false});
@@ -145,6 +161,7 @@ bind('add-filter',async()=>{const field=$('filter-field').value.trim();if(!field
 // 旧对话流的 doc-file.onchange / bind('ingest') 死代码已删除（doc-text 输入框已随对话流移除）。
 bind('write-batch',async()=>{const result=await api(endpoint('/records'),json('batch'));status(`已写入 ${result.records.length} 条知识。`);});
 bind('load-graph',async()=>{const result=await api(endpoint('/graph'),scope());$('records').innerHTML=`<p>${result.nodes.length} 个实体 · ${result.edges.length} 条关系</p>`+result.edges.map(r=>`<div class="card">${esc(recordName(r.subject_id))} → <strong>${typeHint(r.type)}</strong> → ${esc(recordName(r.object_id))}</div>`).join('');});
+// 手工改动随请求提交 expected_version。成功时用接口返回的新版本更新表单，下次保存便以刚提交的版本为基线。
 bind('revise',async()=>{const result=await api(endpoint('/records/'+encodeURIComponent($('revision-id').value)),{record:json('revision'),expected_version:Number($('revision-version').value)},'PUT');status(`已保存版本 ${result.version}；旧版本仍可按系统时间查询。`);$('revision-version').value=result.version;});
 (async()=>{try{
   // 等认证就绪（auth.js）：未登录时这里会挂起，登录成功后才继续，

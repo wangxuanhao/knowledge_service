@@ -1,4 +1,5 @@
 """Project/version constrained source metadata persistence on Repository's connection."""
+# 使用仓储的连接读写资料元数据，读取固定资料时同时限定项目和版本。
 import json
 from contextlib import contextmanager
 from uuid import uuid4

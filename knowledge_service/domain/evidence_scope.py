@@ -1,4 +1,5 @@
 """Bind record-selection leaves before applying an AST to source artifacts."""
+# 记录筛选条件应用到来源制品前，需要先绑定其中依赖记录选择结果的叶子条件。
 from ..utils.filters import matches_filter, validate_filter
 
 

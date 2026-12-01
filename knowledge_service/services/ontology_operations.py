@@ -4,6 +4,7 @@ This module deliberately knows nothing about drafts, routes, or publication.  It
 turns reviewable JSON operations into one RDF graph and provides the repository
 adapter needed to freeze restore templates from immutable ontology versions.
 """
+# 把草案命令编译成可回放的操作，并检查每次变更后仍须成立的本体约束。
 from __future__ import annotations
 
 import hashlib

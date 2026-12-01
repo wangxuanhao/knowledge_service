@@ -1,4 +1,5 @@
 """Leased retirement tombstones for project/generation-scoped Milvus deletion."""
+# 已退役索引先登记清理记录，持有有效租约的执行者按项目与代际删除 Milvus 数据。
 from __future__ import annotations
 
 import json

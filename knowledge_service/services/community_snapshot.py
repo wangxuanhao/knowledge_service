@@ -1,4 +1,5 @@
 """Assemble browseable communities and frozen references from one graph snapshot."""
+# 从同一个图谱快照组装社区和证据引用，防止节点、关系和原文来自不同版本。
 from collections import defaultdict
 from hashlib import sha256
 import json

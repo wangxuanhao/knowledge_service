@@ -3,6 +3,7 @@
 The destination is the explicitly configured S3 backend. No bucket creation,
 local deletion, schema migration, credential changes or config switching occurs.
 """
+# 默认只盘点来源与目标对象；显式应用后，也要回读校验字节才更新队列引用。
 import argparse
 import hashlib
 import io

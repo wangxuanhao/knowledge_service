@@ -1,4 +1,5 @@
 """Bounded parse workers with PostgreSQL leases and independent heartbeats."""
+# 后台解析受并发限制，独立心跳为耗时的 OCR、ASR 和解析操作维持续租。
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import hashlib
@@ -67,6 +68,7 @@ class PreparationRunner:
             for identifier,(future,task,started) in list(self.active.items()):
                 if future.done():
                     del self.active[identifier]
+                # 主调度循环可以检测工作线程超时。超时或取消后用状态和租约使迟到结果失效，用户可以修改配置或拆分文件后重试。
                 elif now-started>self.timeout:
                     if self.store.update(task,'failed','timeout',error='解析超过服务端时间上限，请重试或拆分原文件'):
                         with log_context(project_id=task['project_id'], task_id=identifier):
@@ -83,6 +85,7 @@ class PreparationRunner:
 
     def _guard(self,task,stage=None):
         if self.stop.is_set() or not self.store.heartbeat(task,stage):raise InterruptedError('parse lease cancelled or expired')
+        # 续租成功仍需确认配置一致。若模型或解析设置变了，已有预览不再代表这次请求，要让用户重新开始解析。
         current=fingerprint(task['options']['_file_sha256'],task['original_name'],task['options'].get('parse_config',{}))
         if current!=task['fingerprint']:raise ValueError('解析器或模型配置已变化，请重新开始解析')
 
@@ -102,6 +105,7 @@ class PreparationRunner:
             config=task['options'].get('parse_config',{})
             mode=config.get('ocr_mode',os.getenv('KG_DOCUMENT_OCR_MODE','auto'))
             runtime=fingerprint('','',config)
+            # 解析器可能包含昂贵的加载状态，按工作线程和配置复用。线程间保持独立，更换配置时再初始化对应对象。
             if getattr(self.local,'runtime',None)!=runtime:
                 self.local.parser=CachedDocumentParser(ocr_mode=mode,max_upload_bytes=self.operations.batches.limits.max_file_bytes)
                 from .source_documents import SourceDocumentService
@@ -144,6 +148,7 @@ class PreparationRunner:
             parse_options['parse_config']={'ocr_mode':mode}
             # Preparation produces reviewable content regardless of the later
             # knowledge extraction mode. Recognition failures block publication.
+            # 准备阶段只生产可核对的正文、媒体与切片。正式抽取模式由用户之后确认的设置决定，准备任务不会提前写入实体或关系。
             parse_options['extraction_mode']='documents'
             chunks,text,warnings=prepare_source_ingest(sources,task['project_id'],source,parse_options,
                 ocr_semaphore=self.ocr_semaphore,progress=progress,strict_media=True)
@@ -151,6 +156,7 @@ class PreparationRunner:
             LOG.debug('资料切片完成 · 字符数=%d 切片数=%d 警告数=%d',
                       len(text),len(chunks),len(warnings))
             error=recognition_error({'warnings':warnings})
+            # 附件识别失败会阻止准备结果完成。保留具体错误可以让用户修复原件或识别环境，补齐正文后再确认入库。
             if error:
                 from ..integrations.document_parser import DocumentParseError
                 raise DocumentParseError(error['code'],error.get('message') or '附件识别未完成，请重试')
@@ -168,6 +174,7 @@ class PreparationRunner:
                 # including ZIP; use that same heading for reusable vectors.
                 heading = document_heading(parse_options['title'], task['original_name'])
                 try:
+                    # 分批预热切片向量缓存，提交后索引任务可复用相同标题、文件名与正文生成的编码。预计算失败仍保留可审核的正文，索引阶段可以重试。
                     for start in range(0, len(chunks), 64):
                         self._guard(task, 'vectorizing')
                         encoder.encode([heading + '\n' + chunk['text'] for chunk in chunks[start:start + 64]])
@@ -183,6 +190,7 @@ class PreparationRunner:
             else:
                 result['vectorization'] = {'status': 'unavailable'}
             self._guard(task, 'saving_result')
+            # 读取结果的客户端会看到最终来源版本和进度。完成写入仍需任务状态匹配，避免旧任务恢复后覆盖后来重跑的结果。
             if self.store.update(task,'completed','completed',result=result):
                 LOG.info('资料准备完成 · 耗时=%.1f ms', (time.monotonic()-started)*1000)
             else:

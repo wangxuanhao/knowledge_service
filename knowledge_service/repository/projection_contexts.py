@@ -1,4 +1,5 @@
 """Bounded entity mention and incident-fact contexts for native eligibility."""
+# 收集实体提及和相邻事实的来源上下文，供原生索引表达检索资格。
 import json
 import re
 

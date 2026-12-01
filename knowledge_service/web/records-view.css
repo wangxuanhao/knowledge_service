@@ -1,3 +1,4 @@
+/* 知识台账的列表、冲突与记录操作样式以页签为边界，避免覆盖图谱中的对应记录组件。 */
 #record-conflict-view{margin-top:15px;padding:13px;border:1px solid #d4a660;border-radius:8px;background:var(--ks-surface,#fff)}#record-conflict-view pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}#record-conflict-view h3{font-size:15px;margin:0 0 8px}
 
 #tab-records{min-width:0;max-width:100%;font-size:14px;line-height:1.6}

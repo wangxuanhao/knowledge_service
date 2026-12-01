@@ -1,4 +1,5 @@
 """Vector manifests and exact source eligibility for community synthesis."""
+# 先核对社区报告向量的覆盖，再为综合问答筛选符合资格的精确来源。
 from types import SimpleNamespace
 
 from ..domain.applicability import dimension_mode, dimension_values

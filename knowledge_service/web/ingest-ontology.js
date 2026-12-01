@@ -1,3 +1,4 @@
+// 抽取提交使用界面当前选中的已发布本体版本，后续发布新版本也不改变已提交任务的输入。
 /* Displayed releases are pinned into submissions; drafts never become extraction input. */
 (() => {
   'use strict';

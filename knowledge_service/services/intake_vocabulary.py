@@ -1,4 +1,5 @@
 """Compare source labels with the vocabulary visible to a draft intake."""
+# 对照当前草案可见词汇解释资料中的标签，等义建议供本体审核继续处理。
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json

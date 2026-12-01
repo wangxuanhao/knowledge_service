@@ -1,4 +1,5 @@
 """Resolve PDF links and discover attachments in validated ZIP members."""
+# 在已校验的包内成员中解析 PDF 引用，并保留附件定位所需的信息。
 from html import unescape
 from pathlib import PurePosixPath
 import posixpath

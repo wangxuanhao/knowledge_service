@@ -156,6 +156,9 @@
     }
   }
 
+  // 草案写入与项目、草案和修订状态绑定，写入期间避免重入或用过期回包覆盖当前视图。
+  // 忙状态按项目保存，使画布编辑、父类发现和发布等写入可以共用一套互斥控制。发布回执待核对时，通常先确认发布结果再继续编辑。
+  // 写入完成用任务对象身份释放控制，避免切换项目或新写入后，旧任务改变当前页面的按钮状态。
   function beginDraftWrite(kind, allowUnconfirmed = false) {
     if (draftWriteBlock(allowUnconfirmed)) return null;
     const task = {project: current, kind};
@@ -180,6 +183,8 @@
     try { return await operation(); }
     finally { finishDraftWrite(task); }
   }
+  // 发布接口提交成功后先接纳正式版本回执。项目、草案 ID、修订号和预览状态仍一致时，才能把工作区切到这个发布结果。
+  // 立即显示正式版本、知识变更和索引进度，分开呈现发布成功与页面后续同步的进度。
   function acceptPublication(version,expected){
     if(current!==expected.projectId||S.draft?.id!==expected.draftId||S.draft.revision!==expected.revision||S.preview)return null;
     if(!version?.id)throw Error('发布回执缺少版本身份，请先核对发布结果。');
@@ -193,6 +198,9 @@
     S.gateLoadError=null;S.reviewLoadError=null;S.loading=false;S.error=null;inspectorOpen=false;
     window.OntologyWorkspace?.close({focus:false});compileGraph();render();return S.publication;
   }
+  // 按发布回执切换正式版本，再加载该版本的术语和画布数据。
+  // 用发布后读操作同步正式本体、草案目录和发现概览。同一回执复用一个 Promise，重试的是同步页面数据。
+  // 只有当前仍显示发布后视图时才更新画布。用户随后打开的新草案或历史版本预览继续由自己的读取控制。
   async function refreshPublished(receipt,publishedRequest=null){
     if(!receipt||S.publication!==receipt||current!==receipt.projectId)return;
     if(receipt.promise)return receipt.promise;
@@ -221,6 +229,8 @@
       finally{receipt.promise=null;if(isCurrent())renderPublicationFeedback();}
     })();return receipt.promise;
   }
+  // 页面首次打开、切项目或切换预览时读取正式本体、开放发现及草案目录，用读代数拒绝旧回包。
+  // 预览优先展示用户选中的历史版本，工作视图则按可用的正式本体与草案状态渲染。读取草案列表失败会显式提示。
   async function refresh() {
     const epoch = ++refreshEpoch;
     ++gateEpoch;
@@ -344,6 +354,8 @@
     });
   }
 
+  // 草案有独立的阶段、就绪和审核计划读取，用来显示服务端判定的审核条件和操作入口。
+  // 每次请求固定项目、草案 ID 和修订号。此前读回的条件只适用于当时版本，不能启用一个新版本的审核操作。
   async function refreshDraftState() {
     const epoch = ++gateEpoch;
     if (!S.draft || !S.draft.id) { S.stageAvailability = null; S.readiness = null; S.gatesLoading = false; S.gateLoadError=null; S.reviewGateLoading=false; S.reviewPlan=null; S.reviewPlanLoading=false; S.reviewLoadError=null; return; }
@@ -397,6 +409,8 @@
   // ---- 草案读写：编辑前先有草案，命令逐条发送 -------------------------------
   // 迁移 0005 后「请求」只有三态：pending（待处理）→ accepted（已收下）/ rejected（已驳回）；
   // 旧词 editing/submitted/reviewed/stale_* 已并入 pending，别再用旧词筛（会永远筛不到、每次编辑都新建草案）。
+  // 画布编辑前先确认目标工作草案。接受或驳回的草案进入终态。多份待处理草案需要用户明确选择，避免误写到其他人的工作。
+  // 当前确无草案时，用接口刚返回的正式发布版本作为新草案基线。只有服务明确表示未发布时才使用空基线。
   async function ensureDraft() {
     if (S.preview) throw new Error('历史版本只读：请先回到最新，或从版本管理创建新草案。');
     const project = current, projectBase = endpoint('');
@@ -473,6 +487,8 @@
     return runDraftWrite('edit', () => commitDraftCommand(command, source));
   }
 
+  // 普通画布命令从目标草案带 expected_revision 保存，以便服务器发现并发更新。源码编辑拿的是完整 Turtle 快照，保存前还核对打开源码时的项目、基线和草案。
+  // 无草案绑定的源码编辑以原发布版本创建草案。回包若属于已离开的草案，会提示用户原草案已保存，避免覆盖新视图或重复提交。
   async function commitDraftCommand(command, source) {
     const project = current;
     if (source) {
@@ -973,6 +989,8 @@
     return `<div class="om-side-empty">${escHtml(text)}</div>`;
   }
 
+  // 发现父类会让模型根据当前草案的类结构补充建议，接口沿用草案的预期修订号。建议仍需审核发布。
+  // 草案已被其他窗口更新、结束或基线变化时，刷新画布并提示先核对现有结构，然后再决定是否重试。
   async function discoverParents() {
     if (S.discoveringParents || S.loading || S.preview) return;
     if ((S.summary && S.summary.classes || []).filter(c => c.active !== false).length < 2) return;

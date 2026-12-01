@@ -4,6 +4,7 @@ Only identifiers from the field directory and fixed manifest enter expressions.
 All user values use Milvus SDK template parameters. ``canonical_filter`` contains
 ordinary JSON values and preserves the original decimal meaning for PG rechecks.
 """
+# 公开筛选字段先经目录确认，再映射到允许查询的原生列，避免把请求字段直接拼入过滤表达式。
 from __future__ import annotations
 
 from datetime import datetime, timezone

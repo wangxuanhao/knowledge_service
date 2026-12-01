@@ -1,4 +1,5 @@
 """Bounded frozen conflict reads and mechanical formal-transaction actions."""
+# 读取时固定冲突成员和版本，写入时按服务层计划在正式事实事务里执行裁决。
 from __future__ import annotations
 
 import base64

@@ -1,4 +1,5 @@
 """Keyset duplicate candidate scan and bounded selected-group dependency reads."""
+# 重复项列表采用键集游标，选中分组后再有界读取裁决所需的依赖。
 import base64
 import hashlib
 import json

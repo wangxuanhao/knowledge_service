@@ -1,4 +1,5 @@
 """Persist successful image text and explicit failure/ignore audit receipts."""
+# 识别成功的文本和失败、忽略的处理回执分别保存，资料界面可以解释每个附件的状态。
 import hashlib
 import threading
 import os

@@ -1,4 +1,5 @@
 """Persistence for platform model profiles and their single atomic selection."""
+# 模型配置和全局默认项在 PostgreSQL 中保存，切换默认项使用单个原子操作。
 import json
 from uuid import uuid4
 

@@ -1,3 +1,4 @@
+// 未应用的时间输入留在草稿中，应用时才转换成 API 使用的业务时间和系统时间。
 /* UI modes resolve to the existing API time axes only when a draft is applied. */
 (function(root,factory){const api=factory(typeof module==='object'&&module.exports?require('./display-time.js'):root.DisplayTime);if(typeof module==='object'&&module.exports)module.exports=api;else root.TemporalScope=api;})(typeof window==='object'?window:globalThis,function(displayTime){
   const localPattern=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;

@@ -1,3 +1,4 @@
+/* 审核详情在建模页的对话框中独立布局，背景画布保留当前状态。 */
 #tab-ontology-model .om-definition-review{width:min(1120px,calc(100vw - 40px));height:min(820px,calc(100dvh - 48px));max-height:calc(100dvh - 48px);padding:0;border:1px solid #b6cec6;border-radius:16px;background:#fff;color:#173e38;box-shadow:0 28px 100px #123c3955;overflow:hidden;box-sizing:border-box}
 #tab-ontology-model .om-definition-review[open]{display:flex;flex-direction:column}
 .om-definition-review::backdrop{background:#12332f88;backdrop-filter:blur(3px)}

@@ -1,4 +1,5 @@
 """The single shared native Milvus index, scoped by project and build version."""
+# 共享集合的读写都以项目和索引代际隔离。版本化重建可以先写新代际，再切换可见范围。
 from __future__ import annotations
 
 import ast

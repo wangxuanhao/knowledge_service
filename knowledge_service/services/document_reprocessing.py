@@ -1,4 +1,5 @@
 """Create explicit, auditable processing generations from a document's frozen source."""
+# 重新处理会启动新的处理代际，并继续引用已有的固定来源与项目归属。
 from copy import deepcopy
 
 from ..models import IngestBatchSettings

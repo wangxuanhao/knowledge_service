@@ -1,4 +1,5 @@
 """Content addressed local source bytes; callers authorize metadata, never paths."""
+# 本地和 S3 共用内容寻址约定。调用方先校验项目内对象引用，再按对象键读取字节。
 import hashlib
 import base64
 import io

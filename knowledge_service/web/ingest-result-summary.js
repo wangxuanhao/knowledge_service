@@ -1,3 +1,4 @@
+// 摘要数字取自当前任务已保存的结果，切换文档或处理代际时仍能对应到正确的记录。
 /* Counts from the saved task result, never from a different document/run read. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.IngestResultSummary=api;})(typeof window==='object'?window:globalThis,()=>{
   const kinds=['entity','relation','attribute'];

@@ -1,3 +1,4 @@
+// 把后端返回的命中字段与证据类型转换成可读标签，保持原命中位置和相关性含义。
 (function(root){
   const fieldNames={title:'标题',filename:'文件名',body:'正文',identifier:'编号',aliases:'别名',
     entity_name:'实体名称',relation_text:'关系文本',attribute_value:'属性值',owner_name:'所属实体名称',

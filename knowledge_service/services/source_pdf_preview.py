@@ -1,4 +1,5 @@
 """Project-scoped preview of the verified original (including ZIP primaries)."""
+# 先取得项目内已验证的原 PDF，再渲染指定页。ZIP 内的主文档也走同一入口。
 from ..integrations.pdf_preview import PDFPreviewError, render_pdf_page
 
 

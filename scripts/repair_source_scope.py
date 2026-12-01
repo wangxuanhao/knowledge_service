@@ -1,4 +1,5 @@
 """Review and apply verified source-scope inheritance through normal writes."""
+# 先生成可核对的资料范围修复计划，显式应用时再通过正常写入路径提交。
 import argparse
 import json
 from pathlib import Path

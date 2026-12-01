@@ -1,5 +1,6 @@
 """Pure class merge planner; changes remain reviewable ontology operations."""
 
+# 类合并规划只生成可审核的本体操作，实际修改跟随草案审核发布。
 from rdflib import Graph, URIRef, RDF, RDFS, Literal
 from rdflib.namespace import OWL, SH, SKOS, DCTERMS
 from rdflib.compare import isomorphic, to_canonical_graph

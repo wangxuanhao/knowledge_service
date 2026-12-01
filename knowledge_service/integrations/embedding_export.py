@@ -3,6 +3,7 @@
 The serving process never imports this exporter's Torch/SentenceTransformers
 dependencies. An export is activated only after token and FP32 vector parity.
 """
+# 离线导出阶段检查流水线是否受支持，再验证导出的 ONNX 制品，通过后才供运行时选用。
 import gc
 import json
 import os

@@ -1,4 +1,5 @@
 """Generate community reports and optional answers from frozen evidence IDs."""
+# 合成报告和答案时沿用已冻结的证据 ID，使结论可追溯到当时的输入。
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice

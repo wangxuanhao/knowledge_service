@@ -1,4 +1,5 @@
 """Private QA history validation; these snapshots never authorize citations."""
+# 保存的是账号私有的问答展示历史。打开引用时仍由溯源服务独立核验其访问资格。
 import json
 import math
 import re

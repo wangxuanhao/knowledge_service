@@ -1,4 +1,5 @@
 """Immutable extraction receipts before knowledge reconciliation and writes."""
+# 先保存抽取阶段的不可变回执，再执行正式知识调和，后续重试可复用已成功的抽取结果。
 import hashlib
 import json
 from copy import deepcopy

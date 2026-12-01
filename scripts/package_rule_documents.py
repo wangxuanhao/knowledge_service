@@ -1,4 +1,5 @@
 """Create one upload ZIP per selected Markdown, or one ordered image-page ZIP."""
+# 每份选中的 Markdown 生成一个 ZIP，主文档与引用资源按资料范围收集。
 from __future__ import annotations
 
 import argparse

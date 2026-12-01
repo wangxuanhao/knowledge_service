@@ -1,4 +1,5 @@
 """Exact, release-bound source types and audited canonical reclassification."""
+# 实体来源类型按具体本体发布版本解释，重分类经过单独的受审计操作。
 from collections import defaultdict
 
 from rdflib import URIRef

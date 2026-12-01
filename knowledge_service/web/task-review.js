@@ -1,3 +1,4 @@
+// 待审核任务摘要按项目读取，接受或拒绝关系须走显式的审核动作。
 /* Project-scoped task summaries and explicit ontology relation review. */
 (() => {
   const states={queued:'排队中',running:'处理中',completed:'已完成',failed:'失败',interrupted:'已中断',cancelled:'已取消'};

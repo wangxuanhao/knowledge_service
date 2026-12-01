@@ -1,4 +1,5 @@
 """Disposable document-vector cache; it never publishes searchable records."""
+# 缓存只复用相同输入的文档向量，正式索引仍由投影流程写入。
 import hashlib
 import logging
 import os

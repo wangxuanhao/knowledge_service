@@ -1,4 +1,5 @@
 """Deterministic, hierarchical Louvain partitions of the approved graph."""
+# 在已批准的知识图上分层执行 Louvain 划分，同样的输入使用确定的分组过程。
 import networkx as nx
 
 

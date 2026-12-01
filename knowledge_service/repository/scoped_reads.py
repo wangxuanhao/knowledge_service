@@ -1,4 +1,5 @@
 """Bounded, authoritative scoped reads shared by retrieval and graph sessions."""
+# 检索与图谱共享 PostgreSQL 的权威范围查询，页面读取对返回规模施加明确限制。
 from __future__ import annotations
 
 import base64

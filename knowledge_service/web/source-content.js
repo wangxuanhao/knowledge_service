@@ -1,3 +1,4 @@
+// 正文和附件都绑定固定版本。调用方销毁展示实例时统一回收本次创建的浏览器资源。
 /* Shared fixed-version content, authorized images and owned browser resources. */
 (function(root,factory){
   const api=factory(root);
@@ -363,7 +364,7 @@
         }finally{download.disabled=false;}
       });
       try{
-        const {mountPdfReader}=await import('/assets/pdf-attachment-reader.mjs?v=pdf-thumbnails-20261126-1');
+        const {mountPdfReader}=await import('/assets/pdf-attachment-reader.mjs?v=pdf-thumbnails-20261126-1-zh1');
         if(!request.active())return;
         await mountPdfReader({host:body,name:item.name,loadOriginal,download,downloadStatus,signal:request.signal});
       }catch{

@@ -1,3 +1,4 @@
+// 引用抽屉按答案与引用编号加载冻结证据，需要在问答历史恢复之前完成挂载。
 /* Frozen answer evidence. This module loads before workbench history hydration. */
 (() => {
   'use strict';

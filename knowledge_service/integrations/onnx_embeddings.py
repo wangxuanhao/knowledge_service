@@ -3,6 +3,7 @@
 The offline export owns XLM-RoBERTa, CLS pooling, and L2 normalization. This
 adapter only tokenizes text and executes that verified sentence-embedding graph.
 """
+# 本地 CPU 编码使用已准备的 BGE-M3 制品，保持在线推理所需依赖较小。
 from __future__ import annotations
 
 from pathlib import Path

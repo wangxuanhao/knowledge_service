@@ -1,4 +1,5 @@
 """Public, provider-independent failures and bounded retry policy."""
+# 将不同提供方的错误归一为公开状态，并按失败类型决定是否退避重试或暂停。
 from dataclasses import dataclass
 import random
 import re

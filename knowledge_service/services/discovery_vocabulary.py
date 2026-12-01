@@ -1,5 +1,6 @@
 """Deterministic vocabulary normalization for open ontology discovery."""
 
+# 把开放发现的词汇归一化后再比对，统一候选生成与快照验真的指纹规则。
 from __future__ import annotations
 
 import hashlib

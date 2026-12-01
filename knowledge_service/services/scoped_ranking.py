@@ -17,6 +17,7 @@ def _best(rows, limit):
         -row['score'], row['record_id'], row['version_id']))[:limit]
 
 
+# PostgreSQL 先按完整业务范围产生合格候选，Milvus 只对这些候选进行有界排序。
 def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
                    pg_scope, platform_match, index, catalog, vector):
     """Rank every qualified ID batch, then merge globally comparable backends.

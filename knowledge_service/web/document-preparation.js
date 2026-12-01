@@ -49,6 +49,8 @@
     }
     return result;
   }
+  // 准备草稿接口可接受 JSON 或 FormData。需要多段上传时保留浏览器生成的边界，普通配置请求统一用 JSON。
+  // 把服务的业务错误带回当前草稿界面，让调用方能针对版本冲突或上传失败显示恢复信息。
   async function request(path,body,method=body===undefined?'GET':'POST',headers={}){
     const multipart=typeof FormData!=='undefined'&&body instanceof FormData;
     const response=await root.fetch(path,{method,headers:{...(!multipart&&body!==undefined?{'Content-Type':'application/json'}:{}),...headers},
@@ -57,6 +59,8 @@
     if(!response.ok){const detail=data.detail||data;throw Object.assign(Error(typeof detail==='string'?detail:detail.message||JSON.stringify(detail)),{status:response.status});}
     return data;
   }
+  // XHR 用于展示真实上传进度。相同文件上传重试可沿用调用方提交的 Idempotency-Key，让服务辨认已经接收的上传。
+  // 发送请求时补认证头，连接中断、取消、服务拒绝与无法解析的回包各有提示。
   function uploadRequest(path,form,onProgress,key){
     if(!root.XMLHttpRequest)return request(path,form,'POST',{'Idempotency-Key':key});
     return new Promise((resolve,reject)=>{
@@ -78,9 +82,13 @@
       xhr.send(form);
     });
   }
+  // 准备会话在客户端协调文件上传、配置与解析。服务端版本控制决定哪些结果可以用于提交。
+  // 准备会话固定在一个项目中，负责把上传文件、解析设置和各文件的已解析状态汇总为一份本地快照。
+  // 首次用到时才创建服务端草稿，并让并发调用共享创建 Promise。关闭或切换草稿后，异步返回不再通知当前页面。
   function createSession({project,request:send=request,upload:sendUpload,onChange=()=>{},sessionId=null,defaults={}}={}){
     const base='/api/projects/'+encodeURIComponent(project)+'/preparations';
     let data={id:sessionId,items:[]},creating=null,disposed=false;
+    // writeVersion 是客户端针对本会话的写入计数。轮询发出时记录它，写操作先返回时，轮询结果即使更晚到也不会回滚新状态。
     let writeVersion=0;
     const notify=()=>{if(!disposed)onChange(clone(data));};
     const accept=result=>{if(!disposed){data=result;notify();}return result;};
@@ -93,6 +101,8 @@
     };
     const url=async suffix=>base+'/'+encodeURIComponent((await ensure()).id)+suffix;
     const versions=ids=>Object.fromEntries(data.items.filter(i=>ids.includes(i.id)).map(i=>[i.id,i.metadata_version]));
+    // 按选中的文件 ID 触发解析、重试、批量编辑或发布，通常随请求带每个文件的 metadata_version。
+    // 取消仅需要目标 ID。解析、重试和发布随请求生成幂等键，服务可识别同一个请求的重复递交。
     async function action(name,ids,extra={}){
       const path=await url('/'+name);
       const body={item_ids:ids,...(name==='cancel'?{}:{versions:versions(ids)}),
@@ -108,7 +118,10 @@
         // A poll started before a write can still return the pre-write snapshot.
         return version===writeVersion?accept(result):clone(data);
       },
+      // 草稿级解析设置带 settings_version 保存，单文件选项另用 metadata_version。两者分别核对各自编辑基线。
       async configureSettings(settings,expectedVersion=data.settings_version||0){return acceptWrite(await send(await url('/settings'),{settings,expected_version:expectedVersion},'PATCH'));},
+      // 上传完成只合并本次返回的文件项，这样依次或并行上传时都能保留已经加载的其他文件。
+      // 找到相同文件项 ID 就更新。回包使写入计数前进，较早发出的整份草稿读取随即失效。
       async upload(file,name=file.name,onProgress,key=id()){
         const path=await url('/files');if(disposed)return;
         const form=new FormData();form.append('file',file,name);
@@ -116,6 +129,7 @@
         if(!disposed){++writeVersion;const at=data.items.findIndex(i=>i.id===result.id);if(at<0)data.items.push(result);else data.items[at]=result;notify();}
         return result;
       },
+      // 单文件元数据可显式指定编辑时看到的版本，默认用当前快照的版本。只有仍属于本会话的文件才用回执替换。
       async configure(itemId,options,expectedVersion){
         const item=data.items.find(i=>i.id===itemId);
         const result=await send(await url('/items/'+encodeURIComponent(itemId)),{options,expected_version:expectedVersion??item?.metadata_version},'PATCH');
@@ -123,6 +137,8 @@
       },
       bulk:(ids,fields,mode,expectedVersions)=>action('bulk',ids,{fields,mode:mode==='fill'?'fill_missing':'overwrite',...(expectedVersions?{versions:expectedVersions}:{})}),
       parse:(ids)=>action('parse',ids),retry:ids=>action('retry',ids),cancel:ids=>action('cancel',ids),
+      // 发布除了确认各文件元数据版本，还提交解析结果的 chunk_version 与草稿级设置版本。
+      // 这样服务能确认采用用户看到的切片和配置。independent_item_ids 表达用户允许作为独立资料提交的文件。
       publish:(ids,settings,independentIds=[])=>action('publish',ids,{settings,settings_version:data.settings_version||0,independent_item_ids:independentIds,result_versions:Object.fromEntries(data.items.filter(i=>ids.includes(i.id)).map(i=>[i.id,i.chunk_version]))}),
       async remove(itemId){return acceptWrite(await send(await url('/items/'+encodeURIComponent(itemId)),undefined,'DELETE'));},
       async result(itemId){return send(await url('/items/'+encodeURIComponent(itemId)+'/result'),undefined,'GET');},

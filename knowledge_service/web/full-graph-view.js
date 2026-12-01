@@ -1,3 +1,4 @@
+// 全量视图负责安装渲染器和控件，分页会话由全量图模块维护。
 (function(){
   'use strict';
   function install(){

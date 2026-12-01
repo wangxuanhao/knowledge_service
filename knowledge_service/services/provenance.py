@@ -136,6 +136,7 @@ class ProvenanceService:
             'query': query.strip()[:10000], 'scope': scope, 'requested_mode': mode})
         return run_id
 
+    # 检索运行先登记使用的业务和时间范围，完成后生成答案活动及可引用证据图。这样答案生成期间和生成结束后都能解释 E1 等编号指向什么。
     def complete_retrieval(self, project_id, run_id, context, evidence):
         answer_id = 'ans_' + uuid4().hex
         self.repository.complete_retrieval_and_begin_answer(
@@ -144,6 +145,7 @@ class ProvenanceService:
                 project_id, run_id, answer_id, context, evidence))
         return answer_id
 
+    # 记录本次实际给出的证据与来源关系，之后打开引用沿账本恢复当时的读取决策。
     def _capture_retrieval(self, project_id, run_id, answer_id, context, evidence):
         """Read every branch while the repository owns the completion transaction."""
         repo = self.repository
@@ -253,6 +255,7 @@ class ProvenanceService:
             raise ValueError('答案文本或模式无效')
         # Evidence is deliberately not trusted here: the committed offered graph
         # is the authoritative allowlist, even if the caller's list has changed.
+        # 只认检索阶段已供给答案的编号。模型生成的文本可能提到别的编号，这些会被记录为异常，不会生成一条凭空的正式引用。
         offered = set(payload['offered'])
         mentioned = set(_ANSWER_CITATION.findall(answer))
         warnings = [_warning('unknown_citation', f'answer:{answer_id}',
@@ -324,6 +327,7 @@ class ProvenanceService:
     def trace_answer_evidence(self, project_id, answer_id, citation):
         return self.trace_answer_evidences(project_id, answer_id, [citation])[citation]
 
+    # 一次读取多个编号时复用同一答案的溯源账本与版本缓存。每个分支沿生成时固定的事实、断言和来源定位，保留证据不足时的提示。
     def trace_answer_evidences(self, project_id, answer_id, citations):
         """Project multiple frozen branches with one set of shared reads.
 
@@ -423,6 +427,7 @@ class ProvenanceService:
             'integrity': {'complete': not warnings, 'warnings': warnings},
         }
 
+    # 先确认答案本身曾提供这个引用，再读取它关联的证据链。
     @staticmethod
     def _offered_edge(answer_id, citation, edges):
         matches = [edge for edge in edges
@@ -554,6 +559,7 @@ class _SourceCapture:
         return {'record_ref': ref, 'nodes': list(self.nodes.values()),
                 'edges': self.edges, 'warnings': self.warnings}
 
+    # 问答检索可能只允许访问一部分资料版本。只有来源出现在本次固定的资格范围内，才能沿该证据读到原文。
     def source_allowed(self, version_id):
         return self.allowed_sources is None or version_id in self.allowed_sources
 

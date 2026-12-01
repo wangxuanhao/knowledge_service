@@ -447,6 +447,7 @@ class ProjectionSync:
             elif envelope.get('row') is not None:
                 expected.update(cls._milvus_manifest([envelope['row']]))
 
+    # 先在独立代际装载固定快照，再补齐快照之后的提交，核验通过后切换可见版本。
     def _rebuild_milvus(self, project_id, *, progress=None):
         adapter = self._adapter('milvus')
         schema_version = self.schema_for('milvus')

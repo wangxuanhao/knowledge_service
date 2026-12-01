@@ -3,6 +3,7 @@
 The legacy Markdown reader remains responsible for restoring saved sources. This
 boundary deliberately rejects multi-document uploads instead of fanning them out.
 """
+# 上传 ZIP 按一份资料处理。读取器在包内核对主文档和引用资源，避免把归档路径写入文件系统。
 from __future__ import annotations
 
 from hashlib import sha256

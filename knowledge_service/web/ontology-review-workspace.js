@@ -1,3 +1,4 @@
+// 审核单元以定义 IRI 标识。客户端展示分组，实际应裁决的操作成员以服务端返回为准。
 /* A review unit is one exact definition IRI. The server owns operation membership. */
 (function(root,factory){
   if(typeof module==='object'&&module.exports)module.exports=factory(require('./ontology-draft-data.js'));

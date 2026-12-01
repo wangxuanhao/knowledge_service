@@ -1,3 +1,4 @@
+// 同一实体在不同分支可以出现多次，定位、路径和导出按每次出现的 ID 区分。
 /* Pure queries over prepareTree occurrence IDs; entity IDs never merge nodes. */
 (function(root,factory){
   const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.EntityMindmapModel=api;

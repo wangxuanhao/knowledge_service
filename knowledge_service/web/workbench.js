@@ -25,6 +25,8 @@ function showTab(name){document.querySelector(`[data-tab="${name}"]`).click();}
 // 但仍需要一个把用户送到那儿的入口（例如文档提交成功 → 直接看任务日志）。
 function showRuntimeView(view){window.RuntimeView?.show(view,{load:false});showTab('runtime');}
 function controlsProject(){if(!current)throw Error('请先选择项目');return current;}
+// 运行和治理模块共用这个读取入口，默认将已应用知识范围与本次附加条件一起提交。
+// 调用方需要独立范围时可关闭继承。额外字段最终覆盖默认范围，便于对特定记录或操作传精确参数。
 async function scopedRead(path,extra={}, {inheritScope=true}={}){
   const p=controlsProject(),epoch=wb.epoch,page=window.WorkspaceContext?.page,ticket=window.WorkspaceContext?.ticket(p);
   const body=inheritScope?{...scope(),...extra}:extra;
@@ -559,6 +561,8 @@ $('chunk-preview-close').addEventListener('click',closeChunkPreview);
 $('chunk-preview').addEventListener('click',event=>{if(event.target===$('chunk-preview'))closeChunkPreview();});
 document.addEventListener('keydown',trapChunkPreviewFocus);
 $('chunk-preview-file').addEventListener('change',()=>selectChunkPreviewFile(Number($('chunk-preview-file').value)));
+// 打开原文或切片预览时，先记下项目、预览模式与解析设置，再读取待预览的文件列表。
+// 读取回来后核对资料库的打开凭据。后续按文件索引缓存预览，切换草稿或队列后旧请求无法再控制当前页面。
 async function startDocumentPreview(view){
   const p=controlsProject(),settings=view==='chunks'?readParseSettings():{};
   const previewTicket=window.LibraryWorkspace?.ticket();
@@ -577,6 +581,9 @@ async function startDocumentPreview(view){
 }
 bind('preview-source',()=>startDocumentPreview('source'));
 bind('preview-chunks',()=>startDocumentPreview('chunks'));
+// 提交前记录提取模式和已发布本体版本，所有文件任务沿用这次用户确认的设置。
+// 全是文件且有批量入口时建立处理批次，方便统一查看进度、暂停和重试。兼容路径为每份文件或文本建立独立任务。
+// 提交返回表示资料已进入处理队列。抽取成功或失败由后台任务进度和逐文件结果反馈。
 bind('ingest',async()=>{
   const project=controlsProject(),mode=document.getElementById('extraction-mode').value,settings=readParseSettings();
   Object.assign(settings,window.IngestOntology.settings(project,mode));
@@ -587,6 +594,7 @@ bind('ingest',async()=>{
     const uiTicket=window.LibraryWorkspace?.ticket();
     const queueGeneration=window.DocumentUploadQueue?.generation;
     const requested=$('ingest-concurrency')?.value||'auto';
+    // 请求等待期间项目或文件队列可能已经切换。只有它们仍与提交时一致才更新当前区域并尝试打开批次视图。
     const batch=await window.IngestBatches.submit(project,documents,{...settings,...documentUploadOptions(documents[0]),extraction_mode:mode,
       requested_concurrency:requested==='auto'?'auto':Number(requested)});
     if(project!==current||queueGeneration!==window.DocumentUploadQueue?.generation)return;
@@ -810,6 +818,8 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
     try{localStorage.setItem(historyKey(),JSON.stringify(qaHistory));}catch{}
   };
   chat.communityHistory=()=>qaHistory.filter(item=>item.scope?.community);
+  // 从当前项目和同一问答模式取最近三轮用来理解追问。失败回答不给下一轮作为上下文，问答文字也各有长度上限。
+  // 社区问答和普通证据问答使用不同的证据范围，各自选择前文，避免把另一个模式的对话错带给检索。
   function conversationContext(community){
     const turns=[];
     const clip=(value,limit)=>Array.from(String(value||'').trim()).slice(0,limit).join('');
@@ -826,6 +836,8 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
     }
     return turns;
   }
+  // 社区问答与普通问答共享会话快照，但保留社区范围、模式与层级作为这次消息的参数。
+  // 先将用户问题保存到会话，失败时按冲突状态回滚或保留供解决。之后把取消信号交给社区问答调用，结果只归发起时的项目和序号。
   chat.runCommunity=async(body,run)=>{
     if(!chat.canSubmit())return;
     const project=current,mine=++serial,submission=new AbortController();
@@ -972,6 +984,7 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
     if(!note){note=document.createElement('p');note.className='qa-draft-status subtle';note.setAttribute('role','status');turn.append(note);}
     note.textContent=failed?'未完成的草稿，未通过最终依据校验':'生成中，尚未完成依据校验';
   }
+  // 把原答案、项目和引用号一起保存，恢复历史后仍能指向同一条已给出的证据。
   function frozenCitation(row,projectId,answerId){
     const citation=provenance.sanitizeEvidenceSummary(row).citation;
     const available=answerId&&citation&&row.provenance_ref;
@@ -1299,6 +1312,9 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
     retry.onclick=()=>{if(!busy)replay();};
     box.append(text,retry);turn.append(box);retry.focus({preventScroll:true});
   }
+  // 按本次提交的范围处理证据、文本和完成事件，防止项目或会话切换后旧流写回界面。
+  // 普通问答按「提交时范围」读流。当前项目或筛选发生变化时旧流失去更新资格，对话中的问题与历史证据仍保留提交时的范围。
+  // 重试可复用已有答复节点和历史位置，并沿用原请求参数，便于核对同一个问题的恢复结果。
   async function stream(body,turn,historyIndex=qaHistory.length,submittedScope=null){
     if(busy||preparing||sessionManager?.loading||sessionManager?.state.conflict)return;
     try{window.ScopeFields.requireRetrievalScope(body);}
@@ -1345,6 +1361,8 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
       else{answer.textContent=text;announceSentences();}
       if(follow)atEnd();
     };
+    // 服务发送 SSE 事件：evidence 提前交付可核对的证据与溯源 ID，delta 追加草稿，done 提交完整答案和生成状态。
+    // 页面直到收到 done 才标记成功，因为生成器中断时连接也会关闭。error 和无法解析的数据走失败显示。
     const handle=item=>{
       if(item.event==='malformed')throw Error('服务返回了无法解析的流数据');
       if(item.event==='error')throw Error(item.data?.detail||'回答失败');
@@ -1394,6 +1412,8 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
         }
         throw Error(typeof detail==='string'&&detail?detail:'服务请求失败（HTTP '+response.status+'）');
       }
+      // 网络一块字节可能包含半条事件或多条事件。用流式 UTF-8 解码器保留跨块字符，再按 SSE 分隔线解析完整事件。
+      // 响应头与后续收包分别设等待上限。每次读取后检查当前会话是否仍拥有这个流，再决定是否把结果拼入页面。
       reader=response.body.getReader();const decoder=new TextDecoder();
       while(true){
         const {done,value}=await request.wait(reader.read(),{timeoutMs:60000,message:'回答等待超时，已收到的内容仍保留，请重试。'});
@@ -1409,6 +1429,7 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
         const tail=chat.splitSseBuffer(buffer+'\n\n');
         for(const item of tail.events){handle(item);if(finished)break;}
       }
+      // 如果连接在 done 之前中止，即使已收到证据或部分文本也按失败处理。失败界面持久化已有内容并保留重试入口。
       if(!finished)throw Error('回答流提前结束');
       // Terminal state and history settle even while animation frames are paused.
       const follow=followsEnd();

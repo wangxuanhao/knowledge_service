@@ -1,4 +1,5 @@
 """Inherit only verifiable scope from immutable source document versions."""
+# 仅从可核验的不可变资料版本继承适用性和时间，修复时把计划与实际写入分开。
 from copy import deepcopy
 from ..core.time import normalize_time
 from ..domain.applicability import normalize_applicability

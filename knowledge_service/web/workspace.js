@@ -54,6 +54,8 @@
   const hasValue=value=>value!==undefined;
   const valueText=value=>Array.isArray(value)?value.map(valueText).join('，'):value===null?'null':String(value??'');
   const projectFacet=field=>cb.facetsProject===current?cb.facets.find(facet=>facet.field===field):undefined;
+  // 构造筛选值的轻量候选请求。保留已应用的时间、适用范围等约束，但暂时移除已有 filters，允许用户把条件改成其他值。
+  // 资料候选从资料目录获取，知识候选从记录分页获取。项目和请求体构成键，同一个字段在不同范围下可显示不同选项。
   function choiceQuery(source){
     const {filters,...range}=scope();
     const documents=source==='documents';
@@ -85,6 +87,8 @@
       choices.map((item,index)=>`<option value="${index}">${esc(item.label??(typeof item.value==='string'?item.value:JSON.stringify(item.value)))}</option>`).join('');
     select.disabled=!choices.length;
   }
+  // 仅在筛选编辑区打开时按来源读取，并复用同一范围已有结果。返回后再次检查项目、筛选键和当前打开状态。
+  // 如果用户已改用别的范围，旧选项不再写入下拉列表，避免建议当前范围里不可选的记录。
   function loadValueChoices(){
     if(!current||!details.open)return;
     const project=current;
@@ -569,6 +573,9 @@
   }
   // Full graph, source assertions and exact lookup share the same live inspector
   // and its revision/permission-checked record editor, without loading an option prefix.
+  // 全量图、资料断言和搜索命中都按这个入口定位记录。先在可见范围里精确回读，再核对种类和命中携带的版本。
+  // 如果搜索到属性，则打开归属实体。如果是资料或片段，则尝试从保存的来源版本进入阅读器。这样每种记录都进入适合核对的工作区。
+  // 启动新定位时取消旧详情和旧邻域，随后以请求序号、项目、当前图筛选和范围凭据检查每次异步返回。
   window.openKnowledgeRecord=async({id,kind,projectId=current,scope:fixedScope,version_id:expectedVersionId,version:expectedVersion,view,hops}={})=>{
     if(!id)throw Error('缺少知识记录 ID');
     if(projectId!==current)throw Error('项目已切换，请在当前项目重新打开记录');
@@ -715,6 +722,8 @@
       }
     }
   }
+  // 图上紧凑节点可能缺少详情字段。实体需要补齐类别层级时读取零跳邻域，其他记录按 ID 读取。
+  // 二次读取必须找到同一版本，否则提示重新选择，防止点击旧节点后把新版本内容挂到原图上。
   async function readInspectorRecord(row,effective,signal,qualify){
     if(qualify==='entity'&&row.kind==='entity'&&Array.isArray(row.attributes)&&Array.isArray(row.class_parents)&&Object.hasOwn(row,'class_ontology_id'))return row;
     const {entity_type,predicate,...applied}=effective,base='/api/projects/'+encodeURIComponent(current);
@@ -726,6 +735,8 @@
     if(!sameRecordVersion(full,row))throw Error('知识版本或资格已变化，请重新选择');
     return full;
   }
+  // 点击图谱项时，已经具备详情的记录可以直接显示。需要核实的记录开启有取消信号的回读，并用当前选中项、项目和范围判定是否接纳结果。
+  // 只由本次请求释放它自己的加载标记，避免旧回包解除新详情仍在进行的状态。
   window.inspectKnowledgeRecord=async(row,{scope:fixedScope,qualify=false}={})=>{
     const effective=fixedScope||effectiveGraphScope();
     if(!qualify){inspect(row,{scope:effective});return row;}
@@ -1017,6 +1028,9 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     const expansion=window.QaPresentation.expansionSummary(result&&result.ontology_expansion);
     return expansion?' · '+expansion:'';
   }
+  // 读取当前已应用条件发起检索，返回前核对项目及请求归属，避免后到的旧结果覆盖页面。
+  // 提交时固定查询文字、检索模式和已应用范围。响应通过请求序号与范围凭据校验后才能刷新命中列表。
+  // 把本次实际使用的筛选保存在命中跳转参数里，用户之后点开来源或记录时可以沿用检索时的时态条件。
   async function runSearch(){
     if(!current)return;
     const serial=++ui.request,p=current,started=performance.now(),scopeTicket=window.WorkspaceContext?.ticket(current,'search');
@@ -1056,6 +1070,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     entity_type:get('type-scope').value||null,
     predicate:get('predicate-scope').value||null});
   const graphOwnerScope=()=>{const {entity_type,predicate,...owner}=graphScope();return owner;};
+  // 命中跳转可为局部图保留它自己的检索范围。当前工作台范围改变后，这个临时范围即失效。
+  // 局部图还允许用户覆盖实体类型和关系类型。仅当画布上的选项确实变化时才用新值覆盖命中留下的条件。
   const effectiveGraphScope=()=>{
     const live=graphScope();if(!localScopeOverride||localScopeOwner!==JSON.stringify(graphOwnerScope()))return live;
     const result={...localScopeOverride};
@@ -1064,6 +1080,7 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
   };
   window.readGraphMaintenanceScope=()=>window.FullGraphView?.mode==='full'?window.FullGraphView.scope:effectiveGraphScope();
   window.GraphWorkspaceContext={read:()=>({projectId:current,scope:graphScope(),ontologyId:ui.ontology?.id||null,versionContext:wb.versionContext}),get ready(){return graphContextReady;},get hasLocalView(){return Boolean(ui.graph);}};
+  // 项目或范围失效时清理当前图上下文，使迟到的详情和邻域结果失去更新资格。
   function invalidateGraphContext({pending=false}={}){
     if(pending)graphContextReady=false;
     localScopeOverride=null;localScopeOwner='';localScopeCanvas=null;
@@ -1128,6 +1145,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     const highlighted=GraphWorkbench.showExactPath(path);
     return {rendered:true,highlighted};
   };
+  // 有种子时向邻域接口提交方向、跳数和节点、边预算。局部扩展只有在起点仍在同一项目及范围的画布中时才可继续。
+  // 每次新请求先取消上次读取，并校验项目、范围和画布当前筛选。精确定位还核对实体版本或关系两端能否展示。
   window.drawGraph=async(node=null,hops=1,options={})=>{
     if(hops===''||!Number.isInteger(Number(hops))||Number(hops)<0||Number(hops)>10)throw Error('扩展跳数请输入 0–10 的整数');
     const id=node||get('graph-node').value||null;
@@ -1395,6 +1414,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     },
   };
   let searchScopeDirty=false;
+  // 应用检索筛选后让旧图、旧详情和旧搜索请求失效，待页面处理完范围变化再加载图和筛选候选。
+  // 查询词仍存在且当前视图是知识检索时自动重跑。问答页的筛选变化只标记搜索待刷新，等回到搜索页再读。
   async function refreshOwnedScope(){
     const page=window.WorkspaceContext?.page;
     if(page==='search'){

@@ -1,4 +1,5 @@
 """Offline export/validation; does not connect to business storage or edit .env."""
+# 离线导出并验证向量模型；验证通过的制品随后才可由应用运行时启用。
 import argparse
 import json
 from pathlib import Path

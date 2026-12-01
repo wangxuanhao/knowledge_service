@@ -3,6 +3,7 @@
 No extractor is replaced. Quality failures stop the command and remain inspectable.
 Use the same output directory to resume after reviewing a failed ingestion item.
 """
+# 隔离项目验收从上传开始，依次检查发布回执、冻结来源、索引与图谱，并保存恢复所需状态。
 from __future__ import annotations
 
 import argparse

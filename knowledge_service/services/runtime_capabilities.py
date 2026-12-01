@@ -1,4 +1,5 @@
 """Truthful, secret-safe runtime capability reporting."""
+# 能力接口只报告当前可用性和公开诊断，错误消息在对外返回前统一清理敏感信息。
 from __future__ import annotations
 import os
 from importlib.util import find_spec

@@ -1,4 +1,5 @@
 """Compose frozen source-effect plans without weakening the publish transaction."""
+# 将固定来源的影响计划合入发布计划，仍由统一发布事务提交。
 from copy import deepcopy
 
 from .ontology import Ontology

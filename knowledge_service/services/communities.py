@@ -1,4 +1,5 @@
 """Durable, scope-specific graph communities with browseable snapshots."""
+# 社区构建和浏览都绑定同一项目与范围，浏览接口返回已生成的持久化快照。
 from collections import Counter
 import json
 import logging

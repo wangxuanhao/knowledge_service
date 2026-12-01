@@ -274,6 +274,7 @@
     });
     relayout.id='graph-relayout';relayout.title='按关系和画布尺寸重新排列节点';$('graph-reset-view').after(relayout);
   }
+  // 挂载时把局部图、当前项目和详情回调绑定在一起，使画布交互沿用创建该视图时的范围。
   function mount(chart,graph,project,inspect,scope,options={}){
     clearWheel();
     chart.__maintenanceResetGesture?.();

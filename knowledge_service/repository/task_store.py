@@ -1,4 +1,5 @@
 """PostgreSQL-backed artifact task leases with fenced completion."""
+# 任务可在租约到期后被重新领取，完成更新必须由当前有效的租约持有人提交。
 from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4

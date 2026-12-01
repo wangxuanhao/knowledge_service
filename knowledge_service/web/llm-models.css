@@ -1,3 +1,4 @@
+/* 平台模型管理使用独立作用域，提供方的配置状态与模型列表可在同页并列展示。 */
 /* Quiet platform administration, aligned with the account and project pages. */
 aside [data-tab="llm-models"][hidden]{display:none!important}
 #tab-llm-models{min-width:0;max-width:100%}

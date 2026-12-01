@@ -1,3 +1,4 @@
+/* 这里仅调整应用侧栏外壳，靠后的加载顺序用于衔接工作台主题和问答页布局。 */
 /* Load after the workspace/theme/QA styles. Only the outer app rail is scoped here. */
 .workspace-icon{display:inline-block;width:18px;height:18px;flex:0 0 18px;vertical-align:middle;pointer-events:none}
 body>aside .workspace-rail-control{display:none}

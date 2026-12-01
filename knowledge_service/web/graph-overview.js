@@ -1,3 +1,4 @@
+// 默认图谱概览使用带限额的读取，请求完成时要让位给用户主动发起的导航。
 /* One bounded, owner-scoped default view. Explicit navigation has priority. */
 (function(root){
   'use strict';

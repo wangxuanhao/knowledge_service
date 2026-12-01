@@ -1,3 +1,4 @@
+// 只沿已显示的边查找路径，搜索结果与图上已经载入的事实保持一致。
 /* Paths over the currently displayed facts. No queries or inferred relationships. */
 (function(root){
   function findPath(graph,from,to,{directed=true,maxHops=5}={}){

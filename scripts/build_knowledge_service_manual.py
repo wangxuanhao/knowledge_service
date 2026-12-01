@@ -1,4 +1,5 @@
 """Build the current workflow manual with embedded figures and a stable alias."""
+# 从当前操作手册的 Markdown 生成内嵌图片的 HTML，并保留既有手册入口。
 from __future__ import annotations
 
 import importlib.util

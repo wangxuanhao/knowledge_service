@@ -1,3 +1,4 @@
+// 问答历史由服务端按账号保存，浏览器本地只记住会话选择。
 /* Account-owned server conversations. Local storage contains selection IDs only. */
 (function(root) {
   'use strict';

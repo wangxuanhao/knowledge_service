@@ -1,3 +1,4 @@
+// 属性编辑器与后端使用同一组基础类型，输入转换后再作为结构化值提交。
 /* Attribute values use the same four primitive datatypes as RecordWrite. */
 (function(root,factory){
   const editor=factory();

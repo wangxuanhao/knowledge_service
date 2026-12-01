@@ -1,4 +1,5 @@
 """Conservative QA purpose and original-source quotation authorization."""
+# 依据问答用途控制模型和界面可引用的原文范围，使原文展示沿用统一的授权判断。
 import re
 
 DOCUMENT = 'document_explanation'

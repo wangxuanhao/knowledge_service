@@ -1,4 +1,5 @@
 """Ingestion-only public image import with DNS validation and pinned connections."""
+# 远程图片只在摄取时导入，后续预览沿用已经保存的资料附件。
 import http.client
 import ipaddress
 import socket

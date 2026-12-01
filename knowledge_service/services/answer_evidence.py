@@ -1,4 +1,5 @@
 """Compact QA evidence summaries derived only from frozen provenance."""
+# 证据摘要从已冻结的溯源记录生成，展示时可避免用当前版本重算历史引用。
 from __future__ import annotations
 
 

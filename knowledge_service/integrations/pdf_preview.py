@@ -3,6 +3,7 @@
 PDFium has process-global native state. Never share it with Docling's worker
 threads: only the isolated child imports pypdfium2 or opens a PDF document.
 """
+# 页面栅格化放到短生命周期子进程，资源和耗时可由调用方约束。
 import base64
 from collections import OrderedDict
 from contextlib import closing

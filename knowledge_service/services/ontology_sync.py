@@ -1,4 +1,5 @@
 """Durable ontology outbox consumer and project index reconciliation."""
+# 以本体变更的持久化投递记录推动项目索引对账，后台重启后可以继续处理。
 from datetime import datetime, timedelta, timezone
 import logging
 import hashlib

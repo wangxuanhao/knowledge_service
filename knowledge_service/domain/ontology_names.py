@@ -1,5 +1,6 @@
 """Pure normalization and validation rules for ontology names and IRIs."""
 
+# 本体名称和 IRI 统一在这一层规范化与校验，导入和编辑入口因此可以共享命名规则。
 from __future__ import annotations
 
 import re

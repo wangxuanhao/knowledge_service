@@ -1,3 +1,4 @@
+// 界面按上传核对、配置、解析检查和确认处理组织各步骤，沿用公共准备接口保存进度。
 /* Human upload workflow; preparation endpoints are the same ones used by API clients. */
 (function(root){
   'use strict';

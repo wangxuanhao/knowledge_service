@@ -1,4 +1,5 @@
 """Compare every authority window/context with receipts before native auditing."""
+# 先把源数据对应的投影窗口与已登记回执逐项比对，再核验 Milvus 中的实际行。
 from itertools import islice
 
 

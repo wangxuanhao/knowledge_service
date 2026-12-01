@@ -36,6 +36,7 @@ def _block_fragment(block,start,end,*,heading=False,inline=False):
             heading_path=block['heading_path']))]
 
 
+# 组织供检索使用的正文流与位置映射，原件和阅读媒体则沿用固定的来源版本。
 def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None,progress=None,cached_only=False,strict_media=False):
     chunks,text=[],''
     warnings=list(source.get('parser_metadata',{}).get('warnings',[]))

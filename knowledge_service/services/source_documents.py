@@ -1,4 +1,5 @@
 """Fixed-version source application service; all reads require project ownership."""
+# 所有原件、阅读版本和附件读取先绑定项目及资料版本，使来源引用长期指向同一份内容。
 import mimetypes
 import os
 import html

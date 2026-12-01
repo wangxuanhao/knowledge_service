@@ -1,3 +1,4 @@
+// 查找节点、定位路径和小地图调整操作使用已经加载的树，交互中无需再次查询事实。
 /* Exploration controls use the view's single loaded tree; they never fetch facts. */
 (function(root,factory){
   const api=factory(root);if(typeof module==='object'&&module.exports)module.exports=api;else root.EntityMindmapExplorer=api;

@@ -1,4 +1,5 @@
 """Plan bounded community retrieval and bind follow-up scope to retrieved evidence."""
+# 社区追问先拆成数量受限的子问题，再从实际取得的证据中约束后续范围。
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json

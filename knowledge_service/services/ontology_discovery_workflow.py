@@ -1,4 +1,5 @@
 """Current candidate read views; writes belong to selected ontology intake."""
+# 本模块提供当前候选的读取视图，加入草案或确认复用由本体接收流程完成。
 from ..repository.discovery_run_store import discovery_result_kind
 from ..repository.page_reads import PageReads
 from .discovery_vocabulary import audit_formal_vocabulary

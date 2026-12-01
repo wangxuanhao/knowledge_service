@@ -1,3 +1,4 @@
+// 导航外壳复用原来的页签和会话控件，页面已注册的事件与加载入口可以继续使用。
 /* Enhance original navigation controls without replacing registered listeners. */
 (()=>{
   const aside=document.querySelector('body>aside'),icons=window.WorkspaceIcons;

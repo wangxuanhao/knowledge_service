@@ -137,6 +137,7 @@ class OntologyDrafts(
     def _history(self, project_id, draft_id, *, with_evidence=True):
         return self.store.history(project_id, draft_id, with_evidence=with_evidence)
 
+    # 从命令历史推导当前有效操作，保留修订痕迹供审计和后续重放。
     @staticmethod
     def _effective_from_history(history):
         """Project effective operations from an already-read history.
@@ -557,6 +558,7 @@ class OntologyDrafts(
             return None
         return base if base in self.repository.ontology_version_signature(project_id) else None
 
+    # 校验预期修订与当前底稿，调用方据此区分可继续操作和需要重定基线的草案。
     def _check_current(self, project_id, draft, expected_revision, *,
                        expected_ontology_id=None, check_source=True):
         latest = self._latest_id(project_id)

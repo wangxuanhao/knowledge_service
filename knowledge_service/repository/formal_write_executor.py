@@ -1,4 +1,5 @@
 """Mechanical executor for service-prepared formal-write action plans."""
+# 服务层先决定要做哪些事实变更，这里在仓储事务中依计划执行写入和关联更新。
 from __future__ import annotations
 
 from itertools import groupby

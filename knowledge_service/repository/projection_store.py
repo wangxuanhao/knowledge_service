@@ -60,6 +60,8 @@ class ClaimedBatch:
             raise ProjectionLeaseLost('projection claim lease was lost')
 
 
+# 投影是从主库数据生成的外部索引或图谱。每个项目的事件有连续序号，游标表示已经应用到哪一条。
+# 收到的范围必须从游标下一号开始且没有空洞，接收方才能安全推进进度。
 def contiguous_end(applied_seq, events):
     expected = applied_seq + 1
     for event in events:
@@ -82,6 +84,8 @@ def claim_is_available(claim_token, claim_until, now):
             <= normalize_time(now, allow_none=False))
 
 
+# 增量同步和搜索都依赖明确激活且可以继续维护的向量代际。
+# 配置结构不兼容、构建未完成、领取未结束或旧外部写入结果不明时，提供方进入等待或重建状态。
 def milvus_delivery_state(cursor, schema_version=None, now=None):
     """Only an explicitly activated, healthy generation accepts incremental work."""
     if cursor is None:
@@ -116,6 +120,8 @@ def milvus_delivery_state(cursor, schema_version=None, now=None):
     return 'available'
 
 
+# 租约包含执行者、每次领取唯一的令牌、连续事件范围和截止时间。
+# 所有条件都要匹配，执行者重启、更换令牌或超时时，上一轮工作无法推进新的游标。
 def claim_matches(cursor, claimed, now):
     return bool(
         cursor
@@ -288,6 +294,8 @@ class ProjectionStore:
     def rollback_deadline(switched_at=None):
         return (switched_at or datetime.now(timezone.utc)) + timedelta(days=7)
 
+    # outbox 是与知识写入一并提交的待投递事件表。upsert 表示写入当前版本，tombstone 表示让旧版本退出投影。
+    # 项目序号在同一事务内递增，失败时编号和数据一起回滚，消费者可按连续序号补齐。
     def enqueue(self, project_id, operation, version_id, payload):
         if operation not in {'upsert', 'tombstone'}:
             raise ValueError('projection operation must be upsert or tombstone')
@@ -342,6 +350,8 @@ class ProjectionStore:
             (project_id, first - 1, created_at, _json(rows)))
         return list(range(first, last + 1))
 
+    # 在代际和筛选字段配置允许增量更新时，冻结事件写向哪个索引版本，以及所用模型和筛选定义。
+    # 处理者重放时可核对原事件的输入。生成新投影行校验失败会标记需要重建，避免继续写入不匹配的代际。
     def _milvus_envelope(self, project_id, operation, version_id, payload):
         from ..domain.search_filter_catalog import FilterCatalog
         from ..domain.search_projection import build_projections
@@ -375,6 +385,8 @@ class ProjectionStore:
                 (str(exc), utc_now(), project_id))
             return None
 
+    # 记录修订按顺序先撤下旧版本，再投递符合条件的新版本。删除和仅用于审计的记录不加入新投影。
+    # 文档标题等会派生到分块上，相关字段变化时还补投分块更新，使搜索显示跟上来源信息。
     def enqueue_record_change(self, project_id, old_record, new_record, *, defer_upsert=False):
         sequences = []
         if old_record is not None:
@@ -500,6 +512,7 @@ class ProjectionStore:
                     sequences.extend(self.enqueue(project_id, *event) for event in events)
         return sequences
 
+    # 水位是主库中该项目已分配的最新事件序号。对比目标游标可以知道外部数据是否追到这个位置。
     def project_watermark(self, project_id):
         row = self._db.execute(
             '''SELECT projection_seq FROM project_projection_sequences
@@ -528,6 +541,9 @@ class ProjectionStore:
     def _delivery_expiry(self, lease_seconds=None):
         return self._expiry(self.delivery_lease_seconds if lease_seconds is None else lease_seconds)
 
+    # 按项目和外部目标锁定游标，决定本轮能同步的事件范围。
+    # 普通消费从确认过的进度接续。构建可以从指定的已处理位置追赶，前提是构建租约仍有效。
+    # 领取时持久化序号区间、令牌和过期时间，外部请求结束回来时据此确认同一批。
     def claim_contiguous_batch(self, project_id, target, schema_version,
                                limit=100, after_seq=None, owner=None,
                                lease_seconds=None, build=None):
@@ -625,6 +641,9 @@ class ProjectionStore:
             raise ProjectionLeaseLost('projection rebuild lease was lost')
         return cursor
 
+    # 确认处理结果时重新核对在库的事件范围与本次领取列表，Milvus 同时记录已投递清单。
+    # 一般消费确认后归还租约。重建保留控制权，清空本批范围后可以继续追下一批。
+    # 持久化游标只能推进到连续完成的序号，暂时失败的事件仍保留重投机会。
     def ack_contiguous(self, claimed, schema_version):
         with self.repository._transaction():
             cursor = self._locked_claim(claimed)
@@ -737,6 +756,8 @@ class ProjectionStore:
             return 'leased'
         return 'empty'
 
+    # 搜索在同一只读快照内读取游标及主库水位，只有可用且已追平的代际才能对外承接向量查询。
+    # 返回索引版本、筛选目录和模型维度，调用方可用同一套参数构造查询并核对结果是否仍属当前视图。
     def search_index(self, project_id, schema_version):
         from ..domain.search_filter_catalog import FilterCatalog
         with self.repository.independent_read_view() as reader:
@@ -836,6 +857,10 @@ class ProjectionStore:
                        updated_at=? WHERE project_id=? AND target=? AND claim_token=?''',
                 (utc_now(), claimed.project_id, claimed.target, claimed.token))
 
+    # 先登记构建状态并固定权威版本，后台即可边分页读取边写入新代际。
+    # 重建从项目当前知识捕获全量输入，再追补快照之后的新变更。
+    # 向量重建首先检查活动来源上下文能否用于索引。模型、维度变化或旧外部操作结果不明时创建新代际。
+    # 能安全延续未完成构建时复用原 build_id。原租约释放或过期后，新的执行者才能接手。
     def begin_rebuild(self, project_id, target, schema_version, owner, *, lease_guard,
                       embedding_model=None, dim=None):
         if target=='milvus':
@@ -902,6 +927,8 @@ class ProjectionStore:
             schema_version, build_id, (existing or {}).get('active_destination'),
             (existing or {}).get('previous_destination'),
             (existing or {}).get('rollback_until'), state.get('index_version'), state.get('catalog'))
+        # 使用独立快照同时确定输入数据和它对应的事件水位，使后续增量只需从该水位之后补齐。
+        # 构建状态单独持久化，后续执行者可从完备的捕获结果继续。
         needs_capture = not unfinished or rebuild_needs_capture(state)
         try:
             with lease_guard(claimed) as lease_is_current:
@@ -940,6 +967,8 @@ class ProjectionStore:
         return {'claim': claimed, 'snapshot_seq': snapshot_seq,
                 'records': records, 'state': state}
 
+    # 大项目按页落库快照，每页重新校验租约。完成全部捕获后再发布 snapshot_seq。
+    # 进程中途退出时留下的是 capturing 状态，恢复流程会丢弃半份输入并重新捕获。
     def _persist_rebuild_snapshot(self, claimed, state, records, snapshot_seq,
                                   lease_is_current):
         project_id, target, build_id = claimed.project_id, claimed.target, claimed.build_id
@@ -1023,6 +1052,8 @@ class ProjectionStore:
             if result.rowcount != 1:
                 raise ProjectionLeaseLost('projection rebuild progress lost CAS')
 
+    # 图谱副本切换时锁定项目水位和构建租约，服务据此补齐剩余事件，再确认外部别名切换。
+    # 写事务分配新序号需要同一水位行，避免在确认新目标就绪时插入未覆盖的变更。
     @contextmanager
     def alias_switch_guard(self, project_id, claimed, schema_version):
         with self.repository._transaction():
@@ -1061,6 +1092,8 @@ class ProjectionStore:
                    WHERE project_id=? AND target=? AND build_id=?''',
                 (claimed.project_id, claimed.target, claimed.build_id))
 
+    # 向量构建完成外部写入和验证之后才进入这个短事务，锁定水位并核对构建者仍持有租约。
+    # 若这期间主库有新事件，服务先回到事务外补齐数据并重新校验，等追平后才激活。
     @contextmanager
     def activation_guard(self, project_id, claimed, schema_version):
         with self.repository._transaction():
@@ -1070,6 +1103,9 @@ class ProjectionStore:
                 raise ProjectionLeaseLost('project index activation lease was lost')
             yield int(row['projection_seq']) if row is not None else 0
 
+    # PostgreSQL 的可见代际是搜索选择索引的依据。激活事务同时写入就绪状态、最终进度和新代际，
+    # 释放本次租约，删除构建快照并登记旧代际待清理。搜索只能读取提交后的切换结果。
+    # 可见索引代际由 PostgreSQL 状态决定，激活操作需要通过本次构建的租约校验。
     def activate_index(self, claimed, schema_version, applied_seq, state):
         cursor = self._locked_claim(claimed)
         if not rebuild_matches(cursor, claimed, schema_version, utc_now()):

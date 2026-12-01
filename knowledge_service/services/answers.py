@@ -459,6 +459,7 @@ def question_context(service, p, request):
     context = _retrieved_question_context(service, p, request)
     retrieved = perf_counter()
     scoped_request = {**request, 'applicability': context.get('applicability') or request.get('applicability')}
+    # 检索得到的是与问题相关的候选。问答再检查业务生效时间、系统记录时间和原文支撑，正式证据要同时满足这些条件。
     context = apply_validity(service, p, context, scoped_request)
     if hasattr(service.repository,'_db'):
         from ..repository.attribute_conflicts import ConflictReads
@@ -466,6 +467,7 @@ def question_context(service, p, request):
             for row in [*context.get('hits',[]),*context.get('evidence_rows',[])] if row.get('kind') in {'entity','attribute'}}-{None})
         with service.repository.independent_read_view() as reader:
             conflicts=ConflictReads(reader).scoped_warnings(p,scoped_request,entities or None)
+        # 争议属性用提示和计数单独展示。让用户知道哪里仍待复核，同时正式证据继续按已接受的记录选取。
         context['attribute_conflicts']=[{**{key:item.get(key) for key in ('id','entity_id','predicate','version','state')},
                                       'member_count':len(item.get('members',[]))} for item in conflicts['conflict_sets']]
         if conflicts['conflict_sets']:
@@ -488,12 +490,14 @@ def prepare_answer(service, p, request, provenance, run_id):
         for i, row in enumerate(context.pop('structure_pending_rows', []))])
     evidence = [{'citation': f'E{i+1}', **row}
                 for i, row in enumerate(context.pop('evidence_rows'))]
+    # 主证据与历史、未来、不确定参考使用不同引用前缀，但一并写入本次溯源账本。
     frozen = list(evidence)
     for key, prefix in (('historical_references', 'R'), ('future_references', 'F'),
                         ('uncertain_references', 'U')):
         context[key] = [{**row, 'citation': f'{prefix}{i+1}'}
                         for i, row in enumerate(context.get(key, []))]
         frozen.extend(context[key])
+    # 是否可引用原文由问答用途和证据资格共同决定。系统先给允许的引用打标，再按实际冻结后的摘要交付。
     context['_document_quote_citations'] = []
     for row in frozen:
         row['document_quote_allowed'] = (context['answer_purpose'] == DOCUMENT
@@ -501,6 +505,7 @@ def prepare_answer(service, p, request, provenance, run_id):
         if row['document_quote_allowed']:
             context['_document_quote_citations'].append(row['citation'])
     started = perf_counter()
+    # 先保存检索运行及答案已经提供的来源组合，再让界面收到引用编号。之后打开引用可以精确追溯这个答案用过的材料。
     answer_id = provenance.complete_retrieval(p, run_id, context, frozen)
     context['timings_ms']['freeze'] = (perf_counter() - started) * 1000
     started = perf_counter()
@@ -627,6 +632,7 @@ def stream_events(service,p,request):
                                'generation':generation_state(request,evidence,context),
                                'answer_id':answer_id,'retrieval_run_id':run_id})
         answer='';mode='evidence_only'
+        # 先把冻结证据发给界面，只有请求需要生成且有合格材料时才调用模型。
         material = model_evidence(evidence, context)
         if request.get('generate') and material:
             llm_started = perf_counter()
@@ -640,6 +646,7 @@ def stream_events(service,p,request):
             with external_client(180) as client:
                 with client.stream('POST',url+'/chat/completions',headers={'Authorization':'Bearer '+key},json={'model':model,'messages':messages,'stream':True}) as response:
                     response.raise_for_status()
+                    # 上游模型也以事件流输出。逐条读取增量文本并转成自己的 delta 事件，前端可以在整段答案生成结束前显示进度。
                     for line in response.iter_lines():
                         if not line.startswith('data:'):continue
                         data=line[5:].strip()
@@ -661,6 +668,7 @@ def stream_events(service,p,request):
                 answer=missing_evidence_text(context)
                 yield event('delta',{'text':answer})
         complete_started = perf_counter()
+        # 流中发送的是生成过程，结束前还需按证据策略整理最终答案并记录审计。客户端应以 done 事件中的 answer 保存完成文本。
         answer,mode,audit=final_answer(answer,mode,evidence,context)
         provenance.complete_answer(p,answer_id,run_id,answer,mode,evidence,eligibility_audit=audit,
                                    generation=generation_state(request,evidence,context,called=called))
@@ -675,6 +683,7 @@ def stream_events(service,p,request):
                            'generation':generation_state(request,evidence,context,called=called),
                            'retrieval_run_id':run_id,'provenance_complete':True,'eligibility_audit':audit,
                            'timings_ms': timings})
+    # 客户端关闭页面或主动取消后，把运行状态记为取消，避免后续打开同一条记录仍显示进行中。
     except (GeneratorExit,asyncio.CancelledError) as exc:
         finish_running('cancelled',{'type':type(exc).__name__,'message':'回答流已取消。'})
         raise

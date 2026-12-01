@@ -1,3 +1,4 @@
+// 共用邻域探索控件，具体图渲染和请求生命周期仍由各自的适配器管理。
 /* Shared bounded exploration controls. Adapters keep renderer and request ownership. */
 (function(root){
   'use strict';

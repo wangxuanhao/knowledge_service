@@ -1,4 +1,5 @@
 """Read-only upload previews, including one document and its assets per ZIP."""
+# 从暂存上传内容生成只读预览，ZIP 预览沿用一包一份资料及其附件的读取方式。
 import base64
 import hashlib
 from html import escape

@@ -1,3 +1,4 @@
+// 脑图使用选定根实体和生效范围加载。候选选择器的分页不会改变当前根实体。
 /* Exact-root, scope-owned mindmap requests; independent of selector page contents. */
 (function(root,factory){
   const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.EntityMindmap=api;

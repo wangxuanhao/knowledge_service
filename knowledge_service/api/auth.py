@@ -52,6 +52,9 @@ def install(app, *, users, jwt_secret: str, ttl_seconds: int):
 
     router = APIRouter(prefix='/api/auth')
 
+    # 登录页和工作台启动时先访问这个公开接口，确认本次服务是否启用了认证。
+    # 认证开启时，客户端可以据此进入登录流程。关闭时可按无需登录的模式继续。
+    # no-store 让客户端在服务重启或配置变动后重新取策略，避免沿用上次启动结果。
     @router.get('/policy')
     def policy(request: Request):
         """公开启动策略，只读取装配时已解析的鉴权配置。"""
@@ -62,6 +65,8 @@ def install(app, *, users, jwt_secret: str, ttl_seconds: int):
 
     def token_for(row) -> dict:
         """根据用户行签发令牌并组装登录响应。"""
+        # JWT 是服务端签名的访问令牌，sub 对应内部用户 ID，过期时间由启动配置决定。
+        # 客户端在后续请求的 Authorization 头中携带它。响应只附带页面需要的用户资料。
         token = create_access_token(
             user_id=row['id'], username=row['username'], role=row['role'],
             secret=jwt_secret, ttl_seconds=ttl_seconds,
@@ -78,6 +83,9 @@ def install(app, *, users, jwt_secret: str, ttl_seconds: int):
             },
         }
 
+    # 登录页提交用户名和口令后，服务从独立读连接读取账号的已提交状态并校验口令哈希。
+    # 仓储统一处理用户名的首尾空格和大小写，因此用户登录时与管理员建号时采用同一规则。
+    # 校验成功才返回 Bearer 令牌和当前用户资料，后续保留角色决策给中间件。
     @router.post('/login')
     def login(body: Credentials):
         """校验口令并签发令牌。用户名或口令错误统一返回 401（不区分，防枚举）。"""
@@ -91,6 +99,9 @@ def install(app, *, users, jwt_secret: str, ttl_seconds: int):
                          'code': 'invalid_credentials'})
         return token_for(row)
 
+    # 页面刷新后读取认证中间件已核验的身份，依此恢复用户名、展示名和角色相关菜单。
+    # 身份来自该请求对应的服务端状态，因此角色刚发生变动时可反映数据库里的当前值。
+    # 如本次请求没有身份（例如以关闭认证的配置启动），返回 401，让调用方识别未登录状态。
     @router.get('/me')
     def me(request: Request):
         """返回当前登录用户。到达这里说明已通过认证中间件并注入了身份。"""
@@ -99,6 +110,9 @@ def install(app, *, users, jwt_secret: str, ttl_seconds: int):
             return JSONResponse(status_code=401, content={'detail': '未登录'})
         return {'user': user}
 
+    # 已登录的三个角色都能修改自己的口令。目标账号取自认证后的用户 ID，请求体只接收当前和新口令。
+    # 要求当前口令可阻止只持有被泄漏令牌的一方接管账号，账号停用或旧口令错误时提前终止。
+    # 保存新哈希后，原令牌会在下次使用时因指纹变化被拒绝。客户端需要用新口令重新登录。
     @router.post('/password')
     def change_password(body: PasswordChange, request: Request):
         """改**自己**的口令（三种角色都可以改自己的）。别人的口令由管理员重置。
