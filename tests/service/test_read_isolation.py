@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from knowledge_service.core.security import create_access_token, credential_fing
 from knowledge_service.repository import Repository
 from knowledge_service.repository.scoped_reads import ScopedReads
 from knowledge_service.repository.users_store import UserStore
+from knowledge_service.services.regulatory_comparison import RegulatoryComparison
 
 
 def _records(tmp_path):
@@ -48,6 +50,44 @@ def test_bounded_reads_finish_while_main_writer_connection_is_busy(tmp_path, ope
         'batches': lambda: list(reads.version_id_batches(project, {}, batch_size=1)),
     }
     assert _while_writer_locked(repo, operations[operation])
+
+
+def test_regulatory_articles_finish_while_main_writer_connection_is_busy(tmp_path):
+    repo, project = _records(tmp_path)
+    metadata = {'material_category': 'regulatory', 'status': 'ready'}
+    repo.put_record(project, {'id': 'law', 'kind': 'document', 'text': '监管办法', 'metadata': metadata})
+    article = repo.put_record(project, {'id': 'article', 'kind': 'chunk', 'source_id': 'law', 'text': '第十八条',
+                                        'metadata': {**metadata, 'article_number': '第十八条'}})
+    comparison = RegulatoryComparison(SimpleNamespace(repository=repo))
+
+    rows = _while_writer_locked(repo, lambda: comparison.articles(project, 'law'))
+
+    assert [row['chunk_version_id'] for row in rows] == [article['version_id']]
+
+
+def test_regulatory_results_finish_while_main_writer_connection_is_busy(tmp_path):
+    repo, project = _records(tmp_path)
+    comparison = RegulatoryComparison(SimpleNamespace(repository=repo))
+
+    result = _while_writer_locked(repo, lambda: comparison.listing(project, document='law'))
+
+    assert result == {'items': [], 'next_offset': None}
+
+
+def test_project_ontology_qa_and_source_reads_do_not_wait_for_writer(tmp_path):
+    from knowledge_service.api import create_app
+    from knowledge_service.integrations.embeddings import HashingEncoder
+
+    app = create_app(tmp_path / 'http-independent-reads', encoder=HashingEncoder())
+    client = TestClient(app)
+    project = client.post('/api/projects', json={'name': 'independent project', 'use_default_ontology': True}).json()['id']
+    version = app.state.source_documents.persist(project, 'doc', b'# Fixture', 'fixture.md')
+    root = f'/api/projects/{project}'
+    source = f'{root}/source-documents/{version["id"]}'
+    paths = (root, root + '/ontology', root + '/qa/conversations', source, source + '/attachments')
+    for path in paths:
+        response = _while_writer_locked(app.state.service.repository, lambda: client.get(path))
+        assert response.status_code == 200, response.text
 
 
 def test_page_count_and_payload_share_one_snapshot(tmp_path, monkeypatch):

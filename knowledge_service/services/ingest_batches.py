@@ -65,14 +65,16 @@ class IngestBatches:
         with log_context(project_id=project_id, batch_id=batch['id']):
             LOG.info('已创建摄取批次')
         return batch
-    def get(self,project_id,batch_id):
-        self.service.data.get_project(project_id)
-        row=self.store.get_batch(project_id,batch_id)
+    def get(self,project_id,batch_id,*,data=None):
+        store=data.ingest_batches if data is not None else self.store
+        (data or self.service.data).get_project(project_id)
+        row=store.get_batch(project_id,batch_id)
         if row is None:raise KeyError(batch_id)
         return row
     @project_operation(LOG, '登记批量摄取文件')
     def upload(self,project_id,batch_id,upload,key,options=None):
-        self.get(project_id,batch_id)
+        self.service.data.get_project(project_id)
+        self.store.require_batch(project_id,batch_id)
         name=Path(upload.filename or '').name
         if not name or Path(name).suffix.lower() not in self.limits.supported_extensions:raise ValueError('不支持的文件格式')
         data=bytearray()

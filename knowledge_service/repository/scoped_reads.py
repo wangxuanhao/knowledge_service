@@ -457,8 +457,9 @@ class ScopedReads:
     def version_manifest(self, project, scope):
         """Compact identities of fixed inputs, without decoding corpus payloads."""
         self.repo.get_project(project)
-        sql, params = self._qualified(project, scope or {})
-        with self.repo._lock:
+        scope = scope or {}
+        sql, params = self._qualified(project, scope)
+        with business_scope_snapshot(self.repo, scope), self.repo._lock:
             rows = self.repo._db.execute("SELECT r.read_kind AS kind, count(*) AS total, "
                 "md5(string_agg(r.version_id, ',' ORDER BY r.id,r.version)) AS version_digest "
                 'FROM record_versions r WHERE ' + sql + ' GROUP BY kind ORDER BY kind', params).fetchall()

@@ -279,6 +279,9 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
                 app.state.community_refresh.start()
                 app.state.ingest_batch_runner.start()
                 app.state.preparation_runner.start()
+                if os.environ.get('KG_WARMUP_SEMANTICA_SNAPSHOT') == '1':
+                    from ..integrations.semantica_adapter import start_snapshot_warmup
+                    start_snapshot_warmup()
             yield
         finally:
             with log_operation(LOG, '停止后台执行器并关闭存储连接', level=logging.INFO), ExitStack() as cleanup:

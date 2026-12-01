@@ -28,6 +28,7 @@
 
   function createMonitor({read,render,schedule=setTimeout,cancel=clearTimeout}){
     let project='',visible=false,result=null,failed=false,request=null,timer=null,generation=0;
+    let counts=false,requestCounts=false;
     function stop(){
       generation++;
       request=null;
@@ -36,11 +37,15 @@
     }
     function load(){
       if(!visible||!project)return;
-      if(request)return request;
+      const stamp=generation;
+      if(request){
+        if(!counts||requestCounts)return request;
+        return request.then(()=>stamp===generation&&counts?load():undefined);
+      }
       cancel(timer);
       timer=null;
-      const stamp=generation;
-      request=read(project).then(value=>{
+      requestCounts=counts;
+      request=read(project,requestCounts).then(value=>{
         if(stamp!==generation)return;
         result=value;
         failed=false;
@@ -54,7 +59,8 @@
         render(result,failed);
         const status=indexStatus(result,failed);
         const settled=status.tone==='ready'||result?.automatic===false;
-        const empty=result?.state==='not_built'&&result.record_counts&&Object.values(result.record_counts).every(count=>count===0)&&!result.job;
+        const empty=result?.state==='not_built'&&!result.job&&(result.has_indexable_records===false||
+          result.record_counts&&Object.values(result.record_counts).every(count=>count===0));
         const state=result?.state==='ready'?'building':result?.state;
         if(!settled&&!empty&&(!result||shouldPoll({open:visible,hidden:false,state}))){
           timer=schedule(load,status.tone==='attention'?15000:5000);
@@ -62,12 +68,13 @@
       });
       return request;
     }
-    function sync(nextProject,nextVisible,{refresh=false,invalidate=false}={}){
+    function sync(nextProject,nextVisible,{refresh=false,invalidate=false,includeCounts=false}={}){
       const changed=project!==nextProject,resuming=!visible&&nextVisible;
       if(changed||invalidate||visible&&!nextVisible)stop();
       if(changed||invalidate){result=null;failed=false;}
       project=nextProject;
       visible=nextVisible;
+      counts=includeCounts;
       if(!project||!visible)return;
       render(result,failed);
       if(changed||resuming||refresh||invalidate||!result&&!timer)return load();
@@ -77,7 +84,8 @@
   if(typeof module!=='undefined'&&module.exports)module.exports={shouldPoll,indexStatus,createMonitor};
   if(!global.document)return;
   const project=()=>document.getElementById('project')?.value||'';
-  const readStatus=projectId=>api('/api/projects/'+encodeURIComponent(projectId)+'/indexes/status',undefined,'GET',
+  const readStatus=(projectId,includeCounts)=>api('/api/projects/'+encodeURIComponent(projectId)+
+    '/indexes/status?include_counts='+includeCounts,undefined,'GET',
     {timeoutMs:10000,message:'读取检索索引状态超时。'});
   const indicators=()=>[...document.querySelectorAll('[data-vector-index-view]')];
   let active=null;
@@ -100,7 +108,7 @@
     if(active&&active.projectId!==selected)active.close();
     for(const node of nodes)node.hidden=!selected;
     const visible=Boolean(selected&&!document.hidden&&(active||nodes.some(node=>node.getClientRects().length>0)));
-    return monitor.sync(selected,visible,options);
+    return monitor.sync(selected,visible,{...options,includeCounts:Boolean(active)});
   }
 
   function mount(parent,{compact=true}={}){
@@ -138,7 +146,7 @@
       const view=indexStatus(result,failed);
       q('[data-state]').textContent=view.label;
       q('[data-counts]').replaceChildren();
-      if(result){
+      if(result?.record_counts){
         for(const [kind,label] of [['chunk','文档切片'],['entity','实体实例'],['relation','关系'],['attribute','属性']]){
           const term=document.createElement('dt'),value=document.createElement('dd');term.textContent=label;
           value.textContent=(result.indexed_record_counts?.[kind]||0)+' 条已索引 / '+(result.record_counts?.[kind]||0)+' 条当前记录';q('[data-counts]').append(term,value);

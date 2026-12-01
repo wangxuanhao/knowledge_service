@@ -1,4 +1,5 @@
 """A real experiment variant and QA freezer must share one frozen index/time."""
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -21,12 +22,14 @@ def _manager(monkeypatch):
         events.append('index')
         return dict(index)
     repo = SimpleNamespace(projections=SimpleNamespace(search_index=selected_index),
+        unit_of_work=nullcontext,
         save_artifact=lambda kind, item: artifacts.update({(kind, item['id']): deepcopy(item)}),
         get_artifact=lambda kind, id: deepcopy(artifacts[(kind, id)]),
         get_project=lambda project: {'id': project})
+    repo.independent_read_view = lambda: nullcontext(repo)
     service = SimpleNamespace(repository=repo, encoder=SimpleNamespace(identity='test', semantic=True))
     manager = RetrievalExperiments(service, authorize=lambda *_a, **_k: None)
-    monkeypatch.setattr(manager, '_snapshot', lambda _p, _s, *, versions=True:
+    monkeypatch.setattr(manager, '_snapshot', lambda _p, _s, *, versions=True, reader=None:
         {'watermark': 9, **({'record_versions': []} if versions else {})})
     monkeypatch.setattr(manager, '_runtime', lambda: {'configured': False})
     monkeypatch.setattr(answer_validity, 'utc_now', clock)

@@ -179,7 +179,9 @@ def install(app, service):
 
     @router.post('/api/projects/{project_id}/graph/semantica')
     def semantica_snapshot(project_id: str, request: Scope):
-        rows = service.scoped(project_id, request.model_dump())
+        kinds = [kind for kind in ('entity', 'relation')
+                 if request.kinds is None or kind in request.kinds]
+        rows = service.scoped(project_id, {**request.model_dump(), 'kinds': kinds})
         return service.semantica_snapshot(rows, request.valid_at or utc_now())
 
     # ------------------------------------------------------------------ 本体
@@ -209,7 +211,8 @@ def install(app, service):
 
     @router.get('/api/projects/{project_id}/ontology')
     def ontology(project_id: str, ontology_id: str | None = None):
-        item = repository.get_ontology(project_id, ontology_id)
+        with repository.independent_read_view() as reader:
+            item = reader.get_ontology(project_id, ontology_id)
         return editable_attribute_version(item)
 
     @router.get('/api/projects/{project_id}/ontologies/{ontology_id}/knowledge-context')

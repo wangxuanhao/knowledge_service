@@ -34,6 +34,23 @@ def ready(client,root,item):
     return value
 
 
+def test_single_upload_loads_session_payload_once(prep, monkeypatch):
+    client, root = prep
+    database = type(client.app.state.preparations.store.db)
+    execute = database.execute
+    reads = []
+
+    def track(connection, sql, *args, **kwargs):
+        if 'SELECT payload,expires_at FROM preparation_sessions WHERE id=' in sql:
+            reads.append(sql)
+        return execute(connection, sql, *args, **kwargs)
+
+    monkeypatch.setattr(database, 'execute', track)
+    item = upload(client, root)
+    assert upload(client, root)['id'] == item['id']
+    assert len(reads) == 2
+
+
 def test_preparation_status_skips_full_parse_and_per_session_reads(prep, monkeypatch):
     client, root = prep
     item = ready(client, root, upload(client, root))

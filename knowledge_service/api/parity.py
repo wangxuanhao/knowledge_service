@@ -184,15 +184,18 @@ def install(app,service):
 
     @router.get('/projects/{p}/ingest-batches')
     def list_ingest_batches(p:str,limit:int=Query(50,ge=1,le=1000),cursor:int=Query(0,ge=0)):
-        service.data.get_project(p)
-        result=batches.store.list_batches(p,limit,cursor)
+        with service.independent_read_view() as reader:
+            reader.data.get_project(p)
+            result=reader.data.ingest_batches.list_batches(p,limit,cursor)
         result['items']=[public_batch(row) for row in result['items']]
         result['next_cursor']=str(cursor+len(result['items'])) if cursor+len(result['items'])<result['total'] else None
         return result
 
     @router.get('/projects/{p}/ingest-batches/{batch_id}')
     def get_ingest_batch(p:str,batch_id:str):
-        return public_batch(batches.get(p,batch_id))
+        with service.independent_read_view() as reader:
+            result=batches.get(p,batch_id,data=reader.data)
+        return public_batch(result)
 
     @router.post('/projects/{p}/ingest-batches/{batch_id}/files',status_code=201)
     @router.post('/projects/{p}/ingest-batches/{batch_id}/items',status_code=201)
@@ -208,10 +211,11 @@ def install(app,service):
     def list_ingest_items(p:str,batch_id:str,limit:int=Query(50,ge=1,le=1000),
                           cursor:int=Query(0,ge=0),status:str|None=None,item_id:str|None=None,
                           include_batch:bool=False,summary_only:bool=False):
-        service.data.get_project(p)
         internal={'queued':'pending','staged':'pending','completed':'succeeded','needs_attention':'failed'}.get(status,status)
-        result=batches.store.list_items(p,batch_id,limit,cursor,internal,item_id=item_id,
-                                        include_batch=include_batch,summary_only=summary_only)
+        with service.independent_read_view() as reader:
+            reader.data.get_project(p)
+            result=reader.data.ingest_batches.list_items(p,batch_id,limit,cursor,internal,item_id=item_id,
+                                                         include_batch=include_batch,summary_only=summary_only)
         if include_batch:
             result['batch']=public_batch(result['batch'])
         result['items']=[public_item(row) for row in result['items']]

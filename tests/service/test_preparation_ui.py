@@ -126,6 +126,53 @@ def test_regulatory_directory_matches_a_selected_article(progress_workbench):
     assert detail.get_by_text('记录已检索资料中未找到', exact=True).is_visible()
 
 
+def test_regulatory_tab_reuses_pending_requests_and_can_retry(progress_workbench):
+    page = progress_workbench.page
+    web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
+    page.add_script_tag(path=str(web / 'regulatory-comparison.js'))
+    root = f'**/projects/{progress_workbench.project}'
+    regulation = {'id': 'law', 'text': '法规正文', 'metadata': {
+        'title': '监管办法', 'status': 'ready', 'material_category': 'regulatory',
+    }}
+    article = {'article_number': '第十八条', 'chunk_version_id': 'article-18', 'text': '自动续费前五日提醒用户。'}
+    article_requests, result_requests = [], []
+
+    def articles(route):
+        article_requests.append(route)
+        if len(article_requests) > 1:
+            route.fulfill(json={'items': [article]})
+
+    def results(route):
+        result_requests.append(route.request.url)
+        route.fulfill(json={'items': [], 'next_offset': None})
+
+    page.route(root + '/sources?*', lambda route: route.fulfill(json={'documents': [regulation], 'total': 1}))
+    page.route(root + '/records/law', lambda route: route.fulfill(json=regulation))
+    page.route(root + '/regulatory-comparison/articles/law', articles)
+    page.route(root + '/regulatory-comparison/documents/law?*', results)
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    page.locator('.source-item').filter(has_text='监管办法').click()
+    detail = page.locator('#source-detail-drawer')
+    comparison = detail.get_by_role('button', name='法规对照', exact=True)
+    with page.expect_request('**/regulatory-comparison/articles/law'):
+        comparison.click()
+    empty_results = detail.get_by_text('该资料暂无已确认的法规对照。', exact=True)
+    empty_results.wait_for()
+    comparison.click()
+    detail.get_by_role('button', name='原文', exact=True).click()
+    comparison.click()
+    empty_results.wait_for()
+    counts = (len(article_requests), len(result_requests))
+    article_requests[0].fulfill(status=503)
+    assert counts == (1, 1)
+    detail.get_by_role('status').filter(has_text='暂时无法匹配').wait_for()
+
+    comparison.click()
+    detail.get_by_text(article['text'], exact=True).wait_for()
+    empty_results.wait_for()
+    assert (len(article_requests), len(result_requests)) == (2, 2)
+
+
 def test_library_restores_submission_preview_progress_after_closing_the_drawer(progress_workbench):
     page = progress_workbench.page
     drawer = page.locator('#library-workspace-drawer')

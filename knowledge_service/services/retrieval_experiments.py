@@ -1,6 +1,7 @@
 """Persisted, reproducible retrieval/QA ablations over real service execution."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import inspect
@@ -97,21 +98,21 @@ class RetrievalExperiments:
         if write and user['role'] not in {'admin', 'superadmin'}:
             raise PermissionError('当前账号没有运行实验的权限')
 
-    def _snapshot(self, project, scope, *, versions=True):
-        with self.repo.read_snapshot():
-            self.repo.get_project(project)
-            ontologies = self.repo.list_ontologies(project)
+    def _snapshot(self, project, scope, *, versions=True, reader=None):
+        view = self.repo.independent_read_view() if reader is None else nullcontext(reader)
+        with view as repository:
+            ontologies = repository.list_ontologies(project)
             publications = [{'id': row['id'], 'version': row.get('version'),
                 'turtle_digest': digest(row.get('turtle', '')), 'metadata': row.get('metadata', {})}
                 for row in ontologies]
-            state = {'watermark': self.repo.projections.project_watermark(project),
+            state = {'watermark': repository.projections.project_watermark(project),
                 'knowledge_time': scope['known_at'],
                 'ontology_publications': publications, 'ontology_digest': digest(publications),
                 'indexes': {}}
             if versions:
-                state['record_versions'] = ScopedReads(self.repo).version_manifest(project, scope)
+                state['record_versions'] = ScopedReads(repository).version_manifest(project, scope)
             for target in ('milvus', 'neo4j'):
-                cursor = self.repo.projections.cursor(project, target)
+                cursor = repository.projections.cursor(project, target)
                 state['indexes'][target] = ({key: cursor.get(key) for key in (
                     'schema_version', 'applied_seq', 'status', 'destination', 'generation')}
                     if cursor else None)
@@ -138,10 +139,6 @@ class RetrievalExperiments:
         scope = Scope.model_validate(request.get('scope') or {}).model_dump()
         scope.pop('kinds', None)
         explicit_known, explicit_valid = scope.get('known_at') is not None, scope.get('valid_at') is not None
-        from .answer_validity import freeze_qa_request
-        frozen = freeze_qa_request(self.service, project, {
-            **scope, '_explicit_known_at': explicit_known, '_explicit_valid_at': explicit_valid})
-        scope['known_at'], scope['valid_at'] = frozen['known_at'], frozen['valid_at']
         defaults = Question(query='validation').model_dump()
         settings = {key: request.get(key, defaults[key]) for key in (
             'retrieval_mode', 'k', 'k_entities', 'k_chunks', 'k_relations',
@@ -162,12 +159,18 @@ class RetrievalExperiments:
                 'expected_answer': answer})
         if len({q['id'] for q in frozen_questions}) != len(frozen_questions):
             raise ValueError('问题 ID 不能重复')
+        from .answer_validity import freeze_qa_request
+        with self.repo.independent_read_view() as reader:
+            frozen = freeze_qa_request(self.service, project, {
+                **scope, '_explicit_known_at': explicit_known, '_explicit_valid_at': explicit_valid}, reader=reader)
+            scope['known_at'], scope['valid_at'] = frozen['known_at'], frozen['valid_at']
+            snapshot = self._snapshot(project, scope, reader=reader)
         model = self._runtime()
         manifest = {'schema_version': 1, 'scope': scope, 'settings': settings,
             'questions': frozen_questions, 'variants': variants,
             'explicit_known_at': explicit_known, 'explicit_valid_at': explicit_valid,
             'qa_index_snapshot': frozen.get('_qa_index_snapshot'),
-            'input_snapshot': self._snapshot(project, scope), 'model': model,
+            'input_snapshot': snapshot, 'model': model,
             'encoder': {'identity': self.service.encoder.identity,
                         'semantic': self.service.encoder.semantic},
             'generate': request.get('generate', False) is True,
@@ -182,19 +185,18 @@ class RetrievalExperiments:
             'attempts': 0, 'job_id': None}
         if manifest['generate']:
             self.llm_models.pin('experiment:' + run['id'])
-        self.repo.save_artifact(ARTIFACT, run)
         self._enqueue(run)
-        return self.get(project, run['id'], actor_id=actor_id)
+        # Creation has no results to disclose. Reads and worker checkpoints
+        # still verify the frozen inputs before returning or producing results.
+        return self._public(run)
 
     def _enqueue(self, run):
-        if self.jobs is None:
-            return
-        job = self.jobs.enqueue('retrieval_experiment', {'run_id': run['id'],
-            'actor_id': run['owner_id']}, project_id=run['project_id'])
-        with self.lock:
-            current = self.repo.get_artifact(ARTIFACT, run['id'])
-            current['job_id'] = job['id']
-            self.repo.save_artifact(ARTIFACT, current)
+        with self.repo.unit_of_work():
+            if self.jobs is not None:
+                job = self.jobs.enqueue('retrieval_experiment', {'run_id': run['id'],
+                    'actor_id': run['owner_id']}, project_id=run['project_id'])
+                run['job_id'] = job['id']
+            self.repo.save_artifact(ARTIFACT, run)
 
     def _owned(self, project, id, actor_id, *, write=False):
         self.authorize(actor_id, write=write)
@@ -237,6 +239,10 @@ class RetrievalExperiments:
         run = self._owned(project, id, actor_id)
         if run['status'] == 'invalidated' or not self._valid(run):
             return self._invalidate(run)
+        return self._public(run)
+
+    @staticmethod
+    def _public(run):
         return {key: value for key, value in run.items() if key not in {'owner_id', 'execution_id'}}
 
     def list(self, project, *, actor_id):
@@ -280,8 +286,7 @@ class RetrievalExperiments:
             run['results'] = [row for row in run['results'] if row['status'] == 'completed']
             run['completed_items'] = len(run['results'])
             run['summary'] = self._summary(run['results'], run['manifest']['variants'])
-            self.repo.save_artifact(ARTIFACT, run)
-        self._enqueue(run)
+            self._enqueue(run)
         return self.get(project, id, actor_id=actor_id)
 
     @staticmethod

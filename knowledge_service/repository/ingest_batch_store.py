@@ -43,18 +43,34 @@ class IngestBatchStore:
 
     def get_batch(self, project_id, batch_id):
         with self.repo._transaction():
-            batch = _row(self.db.execute('SELECT * FROM ingest_batches WHERE project_id=? AND id=?', (project_id, batch_id)).fetchone())
-            if batch is None:
-                return None
-            counts = {status: 0 for status in ('pending','running','retry_wait','succeeded','failed','cancelled','interrupted')}
-            total_bytes = 0
-            for row in self.db.execute(
-                    'SELECT status, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS size_bytes '
-                    'FROM ingest_batch_items WHERE batch_id=? GROUP BY status', (batch_id,)):
-                counts[row['status']] = row['count']
-                total_bytes += row['size_bytes']
-            batch.update(counts=counts, total=sum(counts.values()), total_bytes=total_bytes)
-            return batch
+            return self._read_batch(project_id, batch_id)
+
+    def _read_batch(self, project_id, batch_id):
+        batch = _row(self.db.execute('SELECT * FROM ingest_batches WHERE project_id=? AND id=?',
+                                     (project_id, batch_id)).fetchone())
+        if batch is None:
+            return None
+        self._add_batch_totals([batch])
+        return batch
+
+    def require_batch(self, project_id, batch_id):
+        with self.repo._lock:
+            row = self.db.execute('SELECT 1 FROM ingest_batches WHERE project_id=? AND id=?',
+                                  (project_id, batch_id)).fetchone()
+        if row is None:
+            raise KeyError(batch_id)
+
+    def _add_batch_totals(self, batches):
+        by_id = {batch['id']: batch for batch in batches}
+        for batch in batches:
+            batch.update(total=0, total_bytes=0, counts=dict.fromkeys(
+                ('pending', 'running', 'retry_wait', 'succeeded', 'failed', 'cancelled', 'interrupted'), 0))
+        for row in self.db.execute('''SELECT batch_id,status,COUNT(*) AS count,COALESCE(SUM(size_bytes),0) AS total_bytes
+            FROM ingest_batch_items WHERE batch_id=ANY(?::text[]) GROUP BY batch_id,status''', (list(by_id),)):
+            batch = by_id[row['batch_id']]
+            batch['counts'][row['status']] = row['count']
+            batch['total'] += row['count']
+            batch['total_bytes'] += row['total_bytes']
 
     def list_batches(self, project_id, limit=50, offset=0):
         limit, offset = self._page(limit, offset)
@@ -63,33 +79,9 @@ class IngestBatchStore:
             batches = [_row(row) for row in self.db.execute(
                 'SELECT * FROM ingest_batches WHERE project_id=? ORDER BY created_at DESC,id LIMIT ? OFFSET ?',
                 (project_id, limit, offset))]
-            if not batches:
-                return {'items': [], 'total': total, 'limit': limit, 'offset': offset}
-            ids = [batch['id'] for batch in batches]
-            placeholders = ','.join('?' * len(ids))
-            # 原先每批再查 3 次（行、状态计数、总量），一页 50 批 = 150+ 次往返。
-            # 整页的聚合各用一条 GROUP BY 取回即可。
-            counts_by_batch = {value: {} for value in ids}
-            for row in self.db.execute(
-                    'SELECT batch_id,status,COUNT(*) AS count FROM ingest_batch_items '
-                    'WHERE batch_id IN (' + placeholders + ') GROUP BY batch_id,status',
-                    tuple(ids)).fetchall():
-                counts_by_batch[row['batch_id']][row['status']] = row['count']
-            totals_by_batch = {
-                row['batch_id']: (row['total'], row['total_bytes'])
-                for row in self.db.execute(
-                    'SELECT batch_id,COUNT(*) AS total,COALESCE(SUM(size_bytes),0) AS total_bytes '
-                    'FROM ingest_batch_items WHERE batch_id IN (' + placeholders + ') GROUP BY batch_id',
-                    tuple(ids)).fetchall()}
-        items = []
-        for batch in batches:
-            counts = {status: 0 for status in
-                      ('pending','running','retry_wait','succeeded','failed','cancelled','interrupted')}
-            counts.update(counts_by_batch.get(batch['id'], {}))
-            batch_total, batch_bytes = totals_by_batch.get(batch['id'], (0, 0))
-            batch.update(counts=counts, total=batch_total, total_bytes=batch_bytes)
-            items.append(batch)
-        return {'items': items, 'total': total, 'limit': limit, 'offset': offset}
+            if batches:
+                self._add_batch_totals(batches)
+        return {'items': batches, 'total': total, 'limit': limit, 'offset': offset}
 
     @staticmethod
     def _page(limit, offset):
@@ -107,12 +99,12 @@ class IngestBatchStore:
         with self.repo._transaction():
             if upload_object_id is not None:
                 self.db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('source-object-gc',))
-                obj = self.db.execute('SELECT * FROM source_objects WHERE id=?', (upload_object_id,)).fetchone()
+                obj = self.db.execute('SELECT sha256,size_bytes FROM source_objects WHERE id=?', (upload_object_id,)).fetchone()
                 if obj is None or obj['sha256'] != content_hash:
                     raise ValueError('Upload object does not match content checksum')
                 if accounted_size is None:
                     size = obj['size_bytes']
-            batch = self.db.execute('SELECT * FROM ingest_batches WHERE project_id=? AND id=? FOR UPDATE', (project_id,batch_id)).fetchone()
+            batch = self.db.execute('SELECT status FROM ingest_batches WHERE project_id=? AND id=? FOR UPDATE', (project_id,batch_id)).fetchone()
             if batch is None:
                 raise KeyError(batch_id)
             old = self.db.execute('SELECT * FROM ingest_batch_items WHERE batch_id=? AND idempotency_key=?', (batch_id,idempotency_key)).fetchone()
@@ -227,12 +219,11 @@ class IngestBatchStore:
         limit,offset = self._page(limit,offset)
         with self.repo.read_snapshot():
             if include_batch:
-                batch = self.get_batch(project_id, batch_id)
+                batch = self._read_batch(project_id, batch_id)
+                if batch is None:
+                    raise KeyError(batch_id)
             else:
-                batch = self.db.execute('SELECT 1 FROM ingest_batches WHERE project_id=? AND id=?',
-                                        (project_id, batch_id)).fetchone()
-            if batch is None:
-                raise KeyError(batch_id)
+                self.require_batch(project_id, batch_id)
             where='project_id=? AND batch_id=?'; values=[project_id,batch_id]
             if item_id:
                 where+=' AND id=?';values.append(item_id)

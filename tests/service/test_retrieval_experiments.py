@@ -1,6 +1,8 @@
 """Durable ablation runs execute distinct requests and protect frozen results."""
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from keyword_index_fixture import activate_keyword_index, install_keyword_store
@@ -54,6 +56,79 @@ def test_variants_execute_actual_omitted_stages_and_fixed_inputs(tmp_path):
     assert completed['results'][0]['metrics']['evidence_recall'] == 1
     assert completed['results'][0]['metrics']['answer_exact_match'] is None
     assert completed['summary']['basic']['answer_scored_questions'] == 0
+
+
+def test_creation_uses_one_input_snapshot_and_persists_the_job_reference_once(tmp_path):
+    from knowledge_service.services.jobs import Jobs
+
+    manager, service, _, _, project = system(tmp_path)
+    manager.jobs = Jobs(service.repository, handlers={'retrieval_experiment': manager.run_job})
+    manager.jobs.start = Mock()
+    manager._snapshot = Mock(wraps=manager._snapshot)
+    manager.repo.save_artifact = Mock(wraps=manager.repo.save_artifact)
+    try:
+        run = manager.create(project, {'questions': [{'query': '退款'}]}, actor_id='owner')
+        assert manager._snapshot.call_count == 1
+        assert [(call.args[0], call.args[1]['id']) for call in manager.repo.save_artifact.call_args_list] == [
+            ('job', run['job_id']), ('retrieval-experiment', run['id'])]
+        assert manager.repo.get_artifact('job', run['job_id'])['payload']['run_id'] == run['id']
+        assert manager.get(project, run['id'], actor_id='owner') == run
+    finally:
+        manager.jobs.close()
+
+
+def test_create_rolls_back_queued_job_if_receipt_write_fails(tmp_path, monkeypatch):
+    from knowledge_service.services.jobs import Jobs
+
+    manager, service, _, _, project = system(tmp_path)
+    manager.jobs = Jobs(service.repository, handlers={'retrieval_experiment': manager.run_job})
+    manager.jobs.start = Mock()
+    save = manager.repo.save_artifact
+
+    def fail_receipt(kind, item):
+        if kind == 'retrieval-experiment' and item['job_id']:
+            raise RuntimeError('receipt write failed')
+        return save(kind, item)
+
+    monkeypatch.setattr(manager.repo, 'save_artifact', fail_receipt)
+    try:
+        with pytest.raises(RuntimeError, match='receipt write failed'):
+            manager.create(project, {'questions': [{'query': '退款'}]}, actor_id='owner')
+        assert manager.repo.list_artifacts('job', project_id=project) == []
+    finally:
+        manager.jobs.close()
+
+
+def test_version_manifest_disables_jit_without_changing_frozen_inputs(tmp_path, monkeypatch):
+    from knowledge_service.core.time import utc_now
+    from knowledge_service.repository import scoped_reads
+
+    manager, _, _, _, project = system(tmp_path)
+    repo = manager.repo
+    repo.put_record(project, {'id': 'c', 'kind': 'chunk', 'text': '退款'})
+    repo.put_record(project, {'id': 'e', 'kind': 'entity', 'text': '退款'})
+    repo._db.execute('ANALYZE record_versions')
+    scope = {'known_at': utc_now(), 'valid_at': '2025-01-01'}
+    with repo.independent_read_view() as reader:
+        reader._db.execute('SET LOCAL jit = on')
+        execute = reader._db.execute
+        jit = []
+
+        def observe(sql, *args):
+            if 'version_digest' in sql:
+                jit.append(execute('SHOW jit').fetchone()[0])
+            return execute(sql, *args)
+
+        with monkeypatch.context() as instrumentation:
+            instrumentation.setattr(reader._db, 'execute', observe)
+            reads = scoped_reads.ScopedReads(reader)
+            with monkeypatch.context() as baseline:
+                baseline.setattr(scoped_reads, 'business_scope_snapshot', lambda *args: nullcontext())
+                original = reads.version_manifest(project, scope)
+            assert reads.version_manifest(project, scope) == original
+        assert jit == ['on', 'off']
+        assert execute('SHOW jit').fetchone()[0] == 'on'
+    assert [(row['kind'], row['total']) for row in original] == [('chunk', 1), ('entity', 1)]
 
 
 def test_changed_watermark_redacts_old_results_and_blocks_retry_and_export(tmp_path):

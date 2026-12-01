@@ -94,12 +94,12 @@
     return card;
   }
 
-  async function renderList(host,{project,path,accepts,canDecide=false,empty,offset=0}){
+  async function renderList(host,{project,path,accepts,canDecide=false,empty,offset=0,fetchPage=url=>read(project,url)}){
     const message=el('p','正在读取…','subtle');message.setAttribute('role','status');
     host.replaceChildren(message);
     try{
       const load=(start)=>renderList(host,{project,path,accepts,canDecide,empty,offset:start});
-      const result=await read(project,path+(path.includes('?')?'&':'?')+'offset='+offset);
+      const result=await fetchPage(path+(path.includes('?')?'&':'?')+'offset='+offset);
       if(!accepts())return;
       message.textContent=result.items.length?'':empty;
       for(const row of result.items)host.append(comparisonCard(row,project,message,canDecide,()=>load(offset)));
@@ -110,11 +110,11 @@
     }catch(error){if(accepts())message.textContent='读取失败　'+error.message;}
   }
 
-  async function matchForm(host,doc,project,accepts,refresh){
+  async function matchForm(host,doc,project,accepts,refresh,loadInitial){
     const message=el('p','正在读取法规切片…','subtle');message.setAttribute('role','status');
     host.append(message);
     try{
-      const {items}=await read(project,'/articles/'+encodeURIComponent(doc.id));
+      const {items}=await loadInitial('/articles/'+encodeURIComponent(doc.id));
       if(!accepts())return;
       if(!items.length){message.textContent='此资料暂无可匹配的正文切片。';return;}
       message.textContent='';
@@ -181,7 +181,7 @@
     }catch(error){if(accepts())message.textContent='暂时无法匹配　'+error.message;}
   }
 
-  async function renderDocument(host,{doc,project,accepts,readOnly=false,sourceVersion=null}){
+  async function renderDocument(host,{doc,project,accepts,readOnly=false,sourceVersion=null,initialReads=new Map()}){
     const isRegulation=doc.metadata?.material_category==='regulatory';
     const content=el('div',undefined,'regulatory-workspace');
     host.replaceChildren(content);
@@ -200,16 +200,23 @@
       if(details.childElementCount)content.append(details);
     }
     const results=el('div');
-    const refresh=()=>renderList(results,{project,accepts,path:'/documents/'+encodeURIComponent(doc.id)+(sourceVersion?'?source_version='+encodeURIComponent(sourceVersion):''),
-      empty:'该资料暂无已确认的法规对照。'});
+    const resultOptions={project,accepts,path:'/documents/'+encodeURIComponent(doc.id)+(sourceVersion?'?source_version='+encodeURIComponent(sourceVersion):''),
+      empty:'该资料暂无已确认的法规对照。'};
+    const refresh=()=>renderList(results,resultOptions);
+    const loadInitial=path=>{
+      if(!initialReads.has(path))initialReads.set(path,read(project,path));
+      return initialReads.get(path);
+    };
+    const loads=[];
     if(isRegulation&&!readOnly&&window.Auth?.isAdmin?.()){
       const setup=el('section',undefined,'regulatory-match-form');
       setup.append(el('h3','匹配平台规则'));
       content.append(setup);
-      void matchForm(setup,doc,project,accepts,refresh);
+      loads.push(matchForm(setup,doc,project,accepts,refresh,loadInitial));
     }
     content.append(el('h3',readOnly?'对照结果':isRegulation?'关联平台规则':'关联监管依据'),results);
-    await refresh();
+    loads.push(renderList(results,{...resultOptions,fetchPage:loadInitial}));
+    await Promise.all(loads);
   }
 
   function renderReviews(host,project,accepts,documentId=null){

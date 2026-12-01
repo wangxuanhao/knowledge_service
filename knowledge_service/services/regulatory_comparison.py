@@ -21,12 +21,14 @@ class RegulatoryComparison:
         self.store = RegulatoryComparisonStore(self.repo)
 
     def articles(self, project, document_id):
-        doc = self.repo.get_record(project, document_id)
-        if doc['kind'] != 'document' or doc.get('metadata', {}).get('material_category') != 'regulatory':
-            raise KeyError(document_id)
-        if doc.get('metadata', {}).get('status') != 'ready':
-            raise ComparisonConflict('请等待资料入库完成后再匹配。')
-        rows = self.repo.document_chunks(project, document_id)
+        with self.repo.independent_read_view() as reader:
+            doc = reader.get_record(project, document_id)
+            metadata = doc.get('metadata', {})
+            if doc['kind'] != 'document' or metadata.get('material_category') != 'regulatory':
+                raise KeyError(document_id)
+            if metadata.get('status') != 'ready':
+                raise ComparisonConflict('请等待资料入库完成后再匹配。')
+            rows = reader.document_chunks(project, document_id)
         rows.sort(key=lambda row: (row.get('metadata', {}).get('start_char', 0), row['id']))
         return [self.evidence(row) for row in rows]
 
@@ -82,13 +84,15 @@ class RegulatoryComparison:
         return {'status': 'not_found'}
 
     def listing(self, project, document=None, status=None, source_version=None, offset=0):
-        self.repo.get_project(project)
-        rows = self.store.listing(project, document=document, status=status, source_version=source_version, offset=offset, limit=51)
-        items = rows[:50]
-        versions = list(dict.fromkeys(version for row in items
-                    for version in (row['regulation_chunk_version'], row['rule_chunk_version']) if version))
-        evidence = {row['version_id']: self.evidence(row)
-                    for row in self.repo.records_by_version_ids(project, versions)}
+        with self.repo.independent_read_view() as reader:
+            reader.get_project(project)
+            rows = RegulatoryComparisonStore(reader).listing(
+                project, document=document, status=status, source_version=source_version, offset=offset, limit=51)
+            items = rows[:50]
+            versions = list(dict.fromkeys(version for row in items
+                        for version in (row['regulation_chunk_version'], row['rule_chunk_version']) if version))
+            records = reader.records_by_version_ids(project, versions) if versions else []
+        evidence = {row['version_id']: self.evidence(row) for row in records}
         for row in items:
             row['regulation'] = evidence.get(row['regulation_chunk_version'])
             row['rule'] = evidence.get(row['rule_chunk_version'])

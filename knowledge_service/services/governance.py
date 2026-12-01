@@ -180,7 +180,9 @@ class Governance:
                     not r.get('metadata',{}).get('_deleted') and
                     not r.get('metadata',{}).get('_quarantined') and
                     r.get('subject_id') in {keep_id,drop_id}]
-        return rows,keep,drop,attributes,self._attribute_conflicts(p,keep,attributes)
+        conflicts=self._attribute_conflicts(p,keep,attributes)
+        supports=self._conflict_reads.support_versions(p,[row['id'] for row in attributes])
+        return rows,keep,drop,attributes,conflicts,supports
 
     @staticmethod
     def _affected_relations(rows,drop_id):
@@ -188,7 +190,7 @@ class Governance:
                 not r.get('metadata',{}).get('_deleted') and
                 drop_id in (r.get('subject_id'),r.get('object_id'))]
 
-    def _merge_fingerprint(self,p,rows,keep,drop,attributes,conflicts):
+    def _merge_fingerprint(self,p,rows,keep,drop,attributes,conflicts,supports):
         # Freeze exact revisions, values and affected membership, including
         # unchanged keep-side attributes and newly added attributes/relations.
         payload={'project_id':p,'keep':public(keep),'drop':public(drop),
@@ -196,7 +198,7 @@ class Governance:
                  'relations':[public(row) for row in sorted(
                      self._affected_relations(rows,drop['id']),key=lambda r:r['id'])],
                  'conflicts':sorted(conflicts,key=lambda c:(c['predicate'],c['record_ids']))}
-        payload['assertions']=self._conflict_reads.support_versions(p,[row['id'] for row in attributes])
+        payload['assertions']=supports
         encoded=json.dumps(payload,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(',',':'))
         return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
@@ -225,13 +227,13 @@ class Governance:
     def merge_preview(self,p,keep_id,drop_id,expected_versions):
         """Read the same compatibility and conflict rules used by the atomic merge."""
         with self.service.lock:
-            rows,keep,drop,attributes,conflicts=self._merge_inputs(
+            rows,keep,drop,attributes,conflicts,supports=self._merge_inputs(
                 p,keep_id,drop_id,expected_versions)
             relations=self._affected_relations(rows,drop_id)
             return {'keep':public(keep),'drop':public(drop),
                     'expected_versions':{keep_id:keep['version'],drop_id:drop['version']},
                     'attribute_conflicts':conflicts,
-                    'preview_fingerprint':self._merge_fingerprint(p,rows,keep,drop,attributes,conflicts),
+                    'preview_fingerprint':self._merge_fingerprint(p,rows,keep,drop,attributes,conflicts,supports),
                     'affected_records':{'relations':len(relations),'attributes':len(attributes)},
                     'attributes':[public(row) for row in attributes]}
 
@@ -240,9 +242,9 @@ class Governance:
               attribute_winners=None, actor='merge-governance',preview_fingerprint=None,
               confirmed_identity=False,defer_milvus_sync=False):
         with self.service.lock:
-            rows,keep,drop,attributes,conflicts=self._merge_inputs(
+            rows,keep,drop,attributes,conflicts,supports=self._merge_inputs(
                 p,keep_id,drop_id,expected_versions)
-            fingerprint=self._merge_fingerprint(p,rows,keep,drop,attributes,conflicts)
+            fingerprint=self._merge_fingerprint(p,rows,keep,drop,attributes,conflicts,supports)
             if preview_fingerprint is not None and preview_fingerprint!=fingerprint:
                 raise ValueError('融合预览已变化：属性、冲突或影响记录已更新，请重新预览并确认。')
             winners=list(attribute_winners or [])
@@ -306,6 +308,10 @@ class Governance:
                         losing[record_id]=winner_id
             assertion_decisions=[]
             conflict_actions=[]
+            accepted_supports={}
+            for support in supports:
+                if support['status']=='accepted':
+                    accepted_supports.setdefault(support['canonical_record_id'],[]).append(support)
             if confirmed_identity:
                 by_predicate={}
                 for conflict in conflicts:by_predicate.setdefault(conflict['predicate'],set()).update(conflict['record_ids'])
@@ -318,7 +324,7 @@ class Governance:
                     candidate['metadata']={**row.get('metadata',{}),'_quarantined':True,
                         'conflict_set_ids':[a['id'] for a in conflict_actions if row['id'] in a['member_ids']]}
                     updates.append(candidate)
-                    for assertion in self.repo.list_assertions(p,status='accepted',canonical_record_id=row['id']):
+                    for assertion in accepted_supports.get(row['id'],()):
                         assertion_decisions.append(dict(id=assertion['id'],expected_version=assertion['decision_version'],
                             status='contradicting',reason='确认身份融合；单值属性全部保留并隔离，等待集合审核',actor=actor,canonical_record_id=row['id']))
                 elif row['id'] in losing:
@@ -328,8 +334,7 @@ class Governance:
                         'superseded_by_attribute':losing[row['id']],
                         'merge_conflict':'shacl_max_count_1'}
                     updates.append(loser)
-                    for assertion in self.repo.list_assertions(
-                            p,status='accepted',canonical_record_id=row['id']):
+                    for assertion in accepted_supports.get(row['id'],()):
                         reason=(f'实体合并后的 {row["type"]} 违反 maxCount 1；'
                                 f'已选择属性记录 {losing[row["id"]]}')
                         assertion_decisions.extend([

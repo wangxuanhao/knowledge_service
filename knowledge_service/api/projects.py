@@ -83,7 +83,8 @@ def install(app, service):
 
     @router.get('/api/projects/{project_id}')
     def project(project_id: str):
-        return repository.get_project(project_id)
+        with repository.independent_read_view() as reader:
+            return reader.get_project(project_id)
 
     @router.get('/api/projects/{project_id}/applicability-values')
     def applicability_values(project_id: str):

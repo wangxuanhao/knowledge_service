@@ -2,6 +2,27 @@ from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
 from source_test_images import png
 
+def test_batch_reads_finish_during_repository_write(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from knowledge_service.integrations.embeddings import HashingEncoder
+
+    app = create_app(tmp_path / 'batch-read-view', encoder=HashingEncoder())
+    repo = app.state.service.repository
+    project = repo.create_project('摄取批次独立读取')['id']
+    batch = repo.ingest_batches.create_batch(project, {})
+    path = f'/api/projects/{project}/ingest-batches'
+    detail = path + '/' + batch['id']
+    client = TestClient(app)
+    with ThreadPoolExecutor(3) as pool:
+        with repo.unit_of_work():
+            repo.ingest_batches.add_item(project, batch['id'], 'pending.md', b'x', 'hash', 'key', 10, 100)
+            pending = [pool.submit(client.get, url) for url in
+                       (path, detail, detail + '/items?include_batch=true&summary_only=true')]
+            listed, selected, items = [future.result(timeout=4) for future in pending]
+            assert [response.status_code for response in (listed, selected, items)] == [200, 200, 200]
+            assert listed.json()['items'][0]['total'] == selected.json()['total'] == items.json()['total'] == 0
+        assert client.get(detail).json()['total'] == 1
+
 def test_capabilities_and_batch_file_contract(tmp_path):
     from knowledge_service.integrations.embeddings import HashingEncoder
     app=create_app(tmp_path/'api.sqlite',encoder=HashingEncoder())

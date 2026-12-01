@@ -27,7 +27,7 @@ def freeze_request(request):
             'known_at': normalize_time(request.get('known_at')) or now}
 
 
-def freeze_qa_request(service, project, request):
+def freeze_qa_request(service, project, request, *, reader=None):
     """Pin the current index before freezing an implicit QA knowledge time.
 
     An explicitly requested history view does not depend on the current index.
@@ -39,8 +39,8 @@ def freeze_qa_request(service, project, request):
     if explicit or request.get('_qa_index_snapshot') is not None:
         return freeze_request(request)
     from .retrieval import PROJECTION_SCHEMA_VERSIONS
-    index = service.repository.projections.search_index(
-        project, PROJECTION_SCHEMA_VERSIONS['milvus'])
+    repository = service.repository if reader is None else reader
+    index = repository.projections.search_index(project, PROJECTION_SCHEMA_VERSIONS['milvus'])
     snapshot = {'project_id': project, 'index_version': index['index_version'],
                 'watermark': index['watermark']}
     # A previously normalized implicit request must be frozen after this pin,

@@ -274,7 +274,9 @@ class Preparations:
     @project_operation(LOG, '上传待准备资料')
     def upload(self,project,identifier,owner,upload,raw,key):
         # Staging validates size/type and owns temporary-file cleanup on all outcomes.
-        self._get(project,identifier,owner)
+        with self.service.repository.independent_read_view() as reader:
+            reader.get_project(project)
+            PreparationStore(reader).require(project,identifier,owner)
         staged=self.uploads.stage(upload,allow_package=True,max_bytes=self.batches.limits.max_file_bytes)
         try:
             data=staged.path.read_bytes()
@@ -288,7 +290,7 @@ class Preparations:
             elif Path(staged.original_name).suffix.lower() in ('.md','.txt','.html','.htm'):
                 data.decode('utf-8-sig')
             with self.store.guard(project):
-                session=self._get(project,identifier,owner)
+                session=self.store.get(project,identifier,owner)
                 merged=options({**session['defaults'],**raw})
                 request=hashlib.sha256(encoded([staged.digest,staged.original_name,merged]).encode()).hexdigest()
                 if key:
@@ -471,9 +473,12 @@ class Preparations:
         return result
 
     def original(self,project,identifier,owner,item_id):
-        session=self._get(project,identifier,owner)
-        item=self.item(session,item_id)
-        return dict(data=self.store.file(item_id),original_name=item['original_name'],mime_type=mimetypes.guess_type(item['original_name'])[0] or 'application/octet-stream')
+        with self.service.repository.independent_read_view() as reader:
+            reader.get_project(project)
+            store=PreparationStore(reader)
+            item=self.item(store.get(project,identifier,owner),item_id)
+            data=store.file(item_id)
+        return dict(data=data,original_name=item['original_name'],mime_type=mimetypes.guess_type(item['original_name'])[0] or 'application/octet-stream')
 
     def preview(self,project,identifier,owner,item_id):
         original=self.original(project,identifier,owner,item_id)

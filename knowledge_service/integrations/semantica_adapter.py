@@ -8,24 +8,54 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from threading import Lock, Thread
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel,Field,StrictBool,StrictFloat,StrictInt,StrictStr
 
 from ..core.time import normalize_time
 from ..core.llm_config import current_llm
+from ..core.logging import log_operation
 from ..domain.ontology_names import canonical_name
 from ..utils.attributes import primitive_datatype
 from ..utils.diagnostics import event, redact, stage
 
 LOG = logging.getLogger('knowledge_service.semantica_adapter')
-def snapshot(records: list[dict], valid_at: str) -> dict:
+_snapshot_warmup_lock = Lock()
+_snapshot_warmup: Thread | None = None
+
+
+def _load_snapshot_context_graph():
     try:
         from semantica.context.context_graph import ContextGraph
     except ImportError as exc:
         raise RuntimeError(f'Semantica 快照依赖缺失：{exc.name}；请安装服务的 Semantica 依赖') from exc
+    return ContextGraph
+
+
+def start_snapshot_warmup() -> Thread:
+    """Preload the genuine ContextGraph once per worker without blocking startup."""
+    global _snapshot_warmup
+
+    def preload():
+        try:
+            with log_operation(LOG, 'Semantica 图快照预热', level=logging.INFO):
+                _load_snapshot_context_graph()
+        except Exception:
+            # The operation logs the failure. A user request can retry the import.
+            return
+
+    with _snapshot_warmup_lock:
+        if _snapshot_warmup is None:
+            _snapshot_warmup = Thread(target=preload, name='semantica-snapshot-warmup', daemon=True)
+            _snapshot_warmup.start()
+        return _snapshot_warmup
+
+
+def snapshot(records: list[dict], valid_at: str) -> dict:
     valid_at = normalize_time(valid_at, allow_none=False)
-    graph = ContextGraph(advanced_analytics=False, extract_entities=False, extract_relationships=False)
+    context_graph = _load_snapshot_context_graph()
+    graph = context_graph(advanced_analytics=False, extract_entities=False, extract_relationships=False)
     entities = {r['id']: r for r in records if r['kind'] == 'entity'}
     for rid, record in entities.items():
         graph.add_node(rid, record.get('type') or 'entity', content=record.get('text') or rid,

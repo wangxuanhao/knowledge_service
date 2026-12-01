@@ -51,7 +51,7 @@ class ApplicationData:
         from ..repository.page_reads import PageReads
         return PageReads(self.__repository).metadata_groups(project_id, scope)
 
-    def projection_status(self, project_id, projection_sync):
+    def projection_status(self, project_id, projection_sync, *, include_counts=True):
         """Selected-project index delivery state and active collection."""
         from ..repository.projection_store import milvus_delivery_state, projection_is_ready
         from ..utils.diagnostics import redact
@@ -60,14 +60,19 @@ class ApplicationData:
             cursor = reader.projections.cursor(project_id, 'milvus')
             watermark = reader.projections.project_watermark(project_id)
             rebuild = (cursor or {}).get('rebuild_state') or {}
-            details = reader.projections.index_summary(project_id, rebuild.get('index_version'))
-        schema_version = projection_sync.schema_version
-        state = milvus_delivery_state(cursor, schema_version)
+            schema_version = projection_sync.schema_version
+            state = milvus_delivery_state(cursor, schema_version)
+            adapter = projection_sync.adapters.get('milvus')
+            if include_counts:
+                details = reader.projections.index_summary(project_id, rebuild.get('index_version'))
+            else:
+                details = {'job': reader.projections.index_job(project_id)}
+                if adapter is not None and state == 'not_built' and details['job'] is None:
+                    details['has_indexable_records'] = reader.projections.has_indexable_records(project_id)
         if state == 'leased':
             state = 'building'
         elif state == 'available':
             state = 'ready' if projection_is_ready(watermark, cursor, schema_version) else 'building'
-        adapter = projection_sync.adapters.get('milvus')
         encoder = getattr(adapter, '_encoder', None)
         if encoder and rebuild.get('embedding_model') and rebuild['embedding_model'] != encoder.identity:
             state = 'requires_rebuild'

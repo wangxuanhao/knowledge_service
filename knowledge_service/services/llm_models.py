@@ -197,11 +197,7 @@ class LLMModels:
             api_key_encrypted=encrypted))
 
     def activate(self, ident):
-        row = self.store.get(ident)
-        if row is None:
-            raise KeyError(ident)
-        self._config(row)
-        return self._public(self.store.activate(ident))
+        return self._public(self.store.activate(ident, self._config))
 
     def seal(self, config: LLMConfig) -> str:
         return self._fernet().encrypt(json.dumps(asdict(config), ensure_ascii=False).encode()).decode()

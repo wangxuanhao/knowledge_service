@@ -30,7 +30,8 @@ def install(app, service):
     def list_qa_conversations(p: str, request: Request,
             limit: int = Query(default=50, ge=1, le=100), offset: int = Query(default=0, ge=0),
             q: str = Query(default='', max_length=500)):
-        return conversations.list(audit_identity(request)['id'], p, limit=limit, offset=offset, q=q)
+        with service.data.independent_read_view() as reader:
+            return QaConversations(reader).list(audit_identity(request)['id'], p, limit=limit, offset=offset, q=q)
 
     @app.post(base, status_code=201)
     def create_qa_conversation(p: str, request: Request, body: ConversationCreate):

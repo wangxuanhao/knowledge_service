@@ -39,12 +39,21 @@ def index_app(cursor, watermark=5, *,
         calls.append(('index_summary', project, index_version))
         return {'record_counts': {}, 'indexed_record_counts': {}, 'job': None}
 
+    def read_job(project):
+        calls.append(('index_job', project))
+        return None
+
+    def has_indexable_records(project):
+        calls.append(('has_indexable_records', project))
+        return False
+
     def enqueue_index(project):
         calls.append(('enqueue_index', project))
         return {'id': 'queued-job', 'project_id': project, 'kind': 'semantic_index'}
 
     repository = SimpleNamespace(get_project=get_project, projections=SimpleNamespace(
-        cursor=read_cursor, project_watermark=read_watermark, index_summary=read_summary))
+        cursor=read_cursor, project_watermark=read_watermark, index_summary=read_summary,
+        index_job=read_job, has_indexable_records=has_indexable_records))
     repository.independent_read_view = lambda: nullcontext(repository)
     service = SimpleNamespace(data=ApplicationData(repository), projection_sync=projection_sync)
     app = FastAPI()
@@ -80,6 +89,28 @@ def test_index_status_preserves_delivery_payload(cursor, state, last_error, coll
                                'record_counts': {}, 'indexed_record_counts': {}, 'job': None}
     assert calls == [('get_project', 'selected'), ('cursor', 'selected', 'milvus'),
                      ('watermark', 'selected'), ('index_summary', 'selected', index_version)]
+
+
+def test_index_status_poll_skips_record_and_receipt_counts():
+    app, calls = index_app(active_cursor())
+    with TestClient(app) as client:
+        response = client.get('/api/projects/selected/indexes/status?include_counts=false')
+    assert response.status_code == 200
+    status = response.json()
+    assert status['state'] == 'ready' and status['job'] is None
+    assert 'record_counts' not in status and 'indexed_record_counts' not in status
+    assert calls == [('get_project', 'selected'), ('cursor', 'selected', 'milvus'),
+                     ('watermark', 'selected'), ('index_job', 'selected')]
+
+
+def test_compact_status_reports_empty_unbuilt_projects_without_counting():
+    sync = SimpleNamespace(schema_version=3, adapters={'milvus': object()})
+    app, calls = index_app(None, projection_sync=sync)
+    with TestClient(app) as client:
+        response = client.get('/api/projects/selected/indexes/status?include_counts=false')
+    assert response.status_code == 200
+    assert response.json()['has_indexable_records'] is False
+    assert calls[-2:] == [('index_job', 'selected'), ('has_indexable_records', 'selected')]
 
 
 def test_index_rebuild_preserves_selected_project_job():

@@ -557,16 +557,27 @@
     meta.append(readingToolbar,runTools);
     const views=[['text','原文'],['assertions','抽取结果'],['runs','处理记录'],['history','修订记录']];
     if(window.RegulatoryComparison)views.splice(1,0,['regulatory','法规对照']);
+    let regulatoryLoad=null;
     for(const [name,label] of views){
       const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=label;button.setAttribute('aria-pressed',String(name==='text'));
       button.onclick=async()=>{
+        if(name==='regulatory'&&(!currentDocument()||(activeTab===name&&regulatoryLoad)))return;
         const request=++detailSerial,id=doc.id,stamp=scopeStamp(),ticket=window.WorkspaceContext?.ticket(project,'sources');activeTab=name;
         clearReading();readingToolbar.hidden=name!=='text';runTools.hidden=name!=='runs'||!runActions.children.length;
         tabs.querySelectorAll('button').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
         body.classList.toggle('source-structured',name!=='text');
         const accepts=()=>request===detailSerial&&drawer.dialog.open&&selected===id&&activeTab===name&&button.isConnected&&sameContext(project,stamp,ticket);
         if(name==='text')return showText(doc,project,accepts);
-        if(name==='regulatory')return window.RegulatoryComparison.renderDocument(body,{doc,project,accepts});
+        if(name==='regulatory'){
+          const load={reads:regulatoryLoad?.reads||new Map()};
+          regulatoryLoad=load;
+          try{
+            await window.RegulatoryComparison.renderDocument(body,{doc,project,accepts,initialReads:load.reads});
+          }finally{
+            if(regulatoryLoad===load)regulatoryLoad=null;
+          }
+          return;
+        }
         body.textContent='正在读取…';
         const suffix=name==='assertions'?'/assertions?document_id='+encodeURIComponent(id):name==='runs'?'/ingest-runs?document_id='+encodeURIComponent(id):'/records/'+encodeURIComponent(id)+'/history';
         try{

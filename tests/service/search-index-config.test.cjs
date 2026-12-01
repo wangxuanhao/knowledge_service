@@ -36,3 +36,28 @@ test('the monitor refreshes from building to ready and ignores a prior project r
   assert.equal(views.at(-1),'ready');
   await monitor.sync('current',false);
 });
+
+test('compact status is used outside the drawer and an in-flight poll does not replace a detail request',async()=>{
+  let release;
+  const reads=[];
+  const monitor=createMonitor({
+    read:(project,includeCounts)=>{
+      reads.push([project,includeCounts]);
+      return reads.length===1?new Promise(resolve=>{release=resolve;}):Promise.resolve({state:'ready'});
+    },render:()=>{},schedule:()=>{},cancel:()=>{},
+  });
+  const compact=monitor.sync('current',true);
+  const detail=monitor.sync('current',true,{refresh:true,includeCounts:true});
+  release({state:'ready'});
+  await Promise.all([compact,detail]);
+  await monitor.sync('current',true,{refresh:true});
+  assert.deepEqual(reads,[['current',false],['current',true],['current',false]]);
+});
+
+test('a compact status for an empty project stops polling',async()=>{
+  const monitor=createMonitor({
+    read:()=>Promise.resolve({automatic:true,state:'not_built',has_indexable_records:false,job:null}),
+    render:()=>{},schedule:()=>assert.fail('empty project should stop polling'),cancel:()=>{},
+  });
+  await monitor.sync('empty',true);
+});

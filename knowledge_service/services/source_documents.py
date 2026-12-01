@@ -204,9 +204,8 @@ class SourceDocumentService:
         return [self.persist(project_id,document_id_factory(entry) if document_id_factory else str(uuid4()),data,entry['path'],text=entry['text'],assets=entry['assets']) for entry in package['documents']]
 
     def get(self,project_id,version_id,*,chunk_version_id=None):
-        if chunk_version_id is None:
-            return self.store.get_version(project_id,version_id)
-        return self.store.get_version(project_id,version_id,chunk_version_id=chunk_version_id)
+        with self.store.repo.independent_read_view() as reader:
+            return SourceStore(reader).get_version(project_id,version_id,chunk_version_id=chunk_version_id)
 
     def rendered(self,project_id,version_id):
         version=self.store.get_version(project_id,version_id,include_chunks=False)
@@ -273,7 +272,8 @@ class SourceDocumentService:
             return dict(text=version['source_text'],original_name=version['original_name'],mime_type='text/markdown; charset=utf-8',data=version['source_text'].encode('utf-8'),package_data=original,package_mime_type='application/zip')
         return dict(text=version['source_text'],original_name=version['original_name'],mime_type=version['mime_type'],data=original)
     def pdf_attachments(self, project_id, version_id, attachment_id=None):
-        version = self.store.get_version_header(project_id, version_id)
+        with self.store.repo.independent_read_view() as reader:
+            version = SourceStore(reader).get_version_header(project_id, version_id)
         pdfs = PdfAttachments(version['rendered_html'])
         if primary := _pdf_package_entry(version):
             try:

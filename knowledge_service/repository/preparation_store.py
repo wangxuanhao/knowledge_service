@@ -49,6 +49,12 @@ class PreparationStore:
             value['expires_at']=str(row['expires_at'])
             return value
 
+    def require(self,project,identifier,owner):
+        with self.repo._lock:
+            row=self.db.execute('SELECT 1 FROM preparation_sessions WHERE id=? AND project_id=? AND owner_id=? AND expires_at>now()',
+                (identifier,project,owner)).fetchone()
+        if row is None:raise KeyError('preparation not found or expired')
+
     def list(self,project,owner):
         with self._read_transaction():
             rows = self.db.execute(
@@ -64,7 +70,7 @@ class PreparationStore:
         self.db.execute('INSERT INTO preparation_files(id,session_id,content) VALUES (?,?,?)',(identifier,session,data))
 
     def file(self,identifier):
-        with self.repo._transaction():
+        with self._read_transaction():
             # bytea in text mode doubles the payload with hexadecimal encoding.
             row=self.db.execute('SELECT content FROM preparation_files WHERE id=?',
                                 (identifier,), binary=True).fetchone()

@@ -1,4 +1,5 @@
 import importlib.util
+from threading import Event
 
 import pytest
 
@@ -14,6 +15,80 @@ def test_missing_llm_configuration_is_explicit(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     with pytest.raises(RuntimeError, match='KG_LLM_API_KEY'):
         adapter().SemanticaExtractor().extract('Alice', None)
+
+
+def test_snapshot_rejects_invalid_time_before_loading_context_graph(monkeypatch):
+    import builtins
+
+    mod = adapter()
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == 'semantica.context.context_graph':
+            pytest.fail('An invalid snapshot request started the expensive ContextGraph import')
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', guarded_import)
+    with pytest.raises(ValueError, match='ISO'):
+        mod.snapshot([], 'invalid-time')
+
+
+def test_snapshot_warmup_starts_once_and_does_not_wait_for_the_import(monkeypatch):
+    mod = adapter()
+    started = Event()
+    release = Event()
+
+    def load():
+        started.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(mod, '_load_snapshot_context_graph', load, raising=False)
+    monkeypatch.setattr(mod, '_snapshot_warmup', None, raising=False)
+    start_warmup = getattr(mod, 'start_snapshot_warmup', None)
+    assert callable(start_warmup)
+    worker = start_warmup()
+    try:
+        assert started.wait(timeout=5)
+        assert worker.is_alive()
+        assert start_warmup() is worker
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize(('requested', 'expected'), [
+    (None, ['entity', 'relation']),
+    (['attribute', 'entity'], ['entity']),
+    (['chunk'], []),
+    ([], []),
+])
+def test_snapshot_route_queries_only_requested_graph_kinds(requested, expected):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from knowledge_service.api.knowledge import install
+
+    class GraphService:
+        data = None
+
+        def scoped(self, project_id, scope):
+            assert project_id == 'project'
+            assert scope['kinds'] == expected
+            assert scope['valid_at'] == '2026-01-01'
+            return []
+
+        def semantica_snapshot(self, rows, valid_at):
+            assert rows == []
+            assert valid_at == '2026-01-01'
+            return {'nodes': [], 'edges': []}
+
+    app = FastAPI()
+    install(app, GraphService())
+    with TestClient(app) as client:
+        response = client.post('/api/projects/project/graph/semantica',
+                               json={'kinds': requested, 'valid_at': '2026-01-01'})
+        assert response.status_code == 200
+        assert response.json() == {'nodes': [], 'edges': []}
 
 
 def test_real_snapshot_preserves_types_parallel_edges_and_end_boundary():

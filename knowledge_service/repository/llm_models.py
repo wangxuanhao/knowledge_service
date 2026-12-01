@@ -67,13 +67,16 @@ class LLMModelStore:
                     tuple(value for _, value in fields) + (ident,))
         return self.get(ident)
 
-    def activate(self, ident):
+    def activate(self, ident, validate):
         with self.repository._transaction():
-            self._db.execute('SELECT singleton FROM llm_model_settings FOR UPDATE').fetchone()
-            if not self.get(ident):
+            current = self._db.execute('SELECT active_id FROM llm_model_settings FOR UPDATE').fetchone()
+            row = self._db.execute('SELECT * FROM llm_models WHERE id=? FOR UPDATE', (ident,)).fetchone()
+            if row is None:
                 raise KeyError(ident)
-            self._db.execute('UPDATE llm_model_settings SET active_id=?', (ident,))
-        return self.get(ident)
+            validate(row)
+            if current['active_id'] != ident:
+                self._db.execute('UPDATE llm_model_settings SET active_id=?', (ident,))
+            return {**dict(row), 'is_active': True}
 
     def snapshot(self, task_id):
         with self.repository._lock:

@@ -98,7 +98,6 @@ class GovernanceDeliveryTests(unittest.TestCase):
     def test_merge_guards_all_participating_attributes_even_the_unchanged_winner(self):
         from knowledge_service.core.ingest_context import ingest_commit_guard
         service, _ = self.service()
-        service.repository.list_assertions = lambda *args, **kwargs: []
         seen = {}
 
         def write(project, records, **kwargs):
@@ -109,10 +108,18 @@ class GovernanceDeliveryTests(unittest.TestCase):
 
         service.write = write
         governance = Governance(service)
-        preview = governance.merge_preview('p', 'keep', 'drop', {'keep': 1, 'drop': 1})
-        result = governance.merge('p', 'keep', 'drop', {'keep': 1, 'drop': 1},
-            attribute_winners=['age-a'], preview_fingerprint=preview['preview_fingerprint'])
+        with patch.object(governance._conflict_reads, 'support_versions', return_value=[
+            dict(id='source', canonical_record_id='age-b', decision_version=2, status='accepted'),
+            dict(id='unapproved', canonical_record_id='age-b', decision_version=1, status='pending'),
+        ]) as supports:
+            preview = governance.merge_preview('p', 'keep', 'drop', {'keep': 1, 'drop': 1})
+            supports.reset_mock()
+            result = governance.merge('p', 'keep', 'drop', {'keep': 1, 'drop': 1},
+                attribute_winners=['age-a'], preview_fingerprint=preview['preview_fingerprint'])
+            self.assertEqual(supports.call_count, 2)  # plan snapshot and locked recheck
         self.assertTrue(result['operation_id'])
+        self.assertEqual([(a['id'], a['status'], a['expected_version']) for a in seen['assertion_decisions']],
+                         [('source', 'contradicting', 2), ('source', 'superseded', 3)])
         self.assertEqual(seen['expected_versions']['age-a'], 2)
         self.assertEqual(seen['expected_versions']['age-b'], 2)
         self.assertEqual(seen['ledger']['expected_versions']['age-a'], 2)

@@ -56,6 +56,35 @@ def test_snapshot_survives_switch_edit_and_reopen(models, tmp_path):
     assert 'secret-one' not in json.dumps(pinned.public_identity())
 
 
+def test_activation_reads_one_profile_and_skips_same_selection_write(models, monkeypatch):
+    first = profile(models)
+    execute = models.store._db.execute
+    statements = []
+
+    def track(sql, *args, **kwargs):
+        statements.append(' '.join(sql.lower().split()))
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(models.store._db, 'execute', track)
+    for expected_updates in (1, 0):
+        statements.clear()
+        assert models.activate(first['id']) == {**first, 'is_active': True}
+        assert sum('from llm_models ' in sql for sql in statements) == 1
+        assert sum(sql.startswith('update llm_model_settings set active_id')
+                   for sql in statements) == expected_updates
+
+
+def test_activation_keeps_current_selection_if_target_ciphertext_is_invalid(models):
+    from knowledge_service.services.llm_models import LLMKeyError
+
+    current, broken = profile(models), profile(models, 'broken')
+    models.activate(current['id'])
+    models.store.update(broken['id'], api_key_encrypted='invalid')
+    with pytest.raises(LLMKeyError):
+        models.activate(broken['id'])
+    assert models.resolve().profile_id == current['id']
+
+
 @pytest.mark.parametrize('url', ['ftp://host/v1', 'https://user:pass@host/v1',
                                'https://host/v1?key=secret', 'https://host/#secret',
                                'https:///v1', 'https://host/\nheader'])
