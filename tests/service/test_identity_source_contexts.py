@@ -4,8 +4,9 @@ from copy import deepcopy
 import pytest
 
 from ontology_seed import seed_ontology
+from knowledge_service.core.time import utc_now
 from knowledge_service.integrations.embeddings import HashingEncoder
-from knowledge_service.repository import Repository
+from knowledge_service.repository import OntologyPublicationConflict, Repository
 from knowledge_service.repository.scoped_reads import ScopedReads
 from knowledge_service.services.entity_resolution import EntityResolver
 from knowledge_service.services.formal_writes import FormalFactWriter
@@ -131,6 +132,92 @@ def test_support_withdrawal_known_at_and_backfill_are_event_aware(tmp_path):
     assert first['support_count'] == second['support_count'] == 1
     assert not reads.by_ids(project, {}, ['manual'])
     assert reads.by_ids(project, {'known_at': accepted_at}, ['manual'])
+
+
+def test_bulk_support_insert_preserves_exact_versions_and_rolls_back(tmp_path):
+    repo, _, project = system(tmp_path)
+    first = repo.put_record(project, entity('first', kind='Legacy'))
+    second = repo.put_record(project, entity('second', kind='Legacy'))
+    # Two exact mappings for the first event must retain its oldest record version.
+    repo.put_record(project, {**entity('first', kind='Legacy'), 'text': 'Changed'}, expected_version=1)
+    for record, platform in ((first, '美团'), (second, '淘宝')):
+        repo.create_assertion(project, {'id': record['id'] + '-claim', 'kind': 'entity',
+            'payload': entity(record['id'], platform=platform, kind='Legacy'), 'actor': 'author'})
+    accepted_at = utc_now()
+
+    def accept_and_map():
+        repo._db.execute('''UPDATE assertions SET status='accepted',decision_version=2,
+            canonical_record_id=split_part(id,'-',1),decision_reason='approved',
+            actor='reviewer',decided_at=? WHERE project_id=?''', (accepted_at, project))
+        repo._db.execute('''INSERT INTO assertion_events
+            (id,assertion_id,project_id,from_status,to_status,decision_version,reason,actor,
+             canonical_record_id,created_at)
+            SELECT id || '-accept',id,project_id,'pending','accepted',2,'approved','reviewer',
+                   canonical_record_id,decided_at
+            FROM assertions WHERE project_id=?''', (project,))
+        repo._db.execute('''INSERT INTO record_version_assertions
+            (project_id,record_id,record_version_id,assertion_id,assertion_event_id,created_at)
+            SELECT event.project_id,event.canonical_record_id,record.version_id,event.assertion_id,
+                   event.id,event.created_at
+            FROM assertion_events event JOIN record_versions record
+              ON record.project_id=event.project_id AND record.id=event.canonical_record_id
+            WHERE event.project_id=? AND event.to_status='accepted'
+            ''',
+            (project,))
+
+    def support():
+        return [tuple(row[key] for key in ('id', 'record_version_id', 'known_from',
+                    'known_until', 'platform_values')) for row in repo._db.execute('''
+            SELECT id,record_version_id,known_from,known_until,platform_values
+            FROM source_context_support WHERE project_id=? ORDER BY id''', (project,))]
+
+    expected = [('first-claim-accept', first['version_id'], accepted_at, None, ['美团']),
+                ('second-claim-accept', second['version_id'], accepted_at, None, ['淘宝'])]
+    with pytest.raises(RuntimeError, match='rollback batch'), repo.unit_of_work():
+        accept_and_map()
+        assert support() == expected
+        raise RuntimeError('rollback batch')
+    assert repo.list_record_version_assertions(project) == []
+    assert support() == []
+    assert [item['status'] for item in repo.list_assertions(project)] == ['pending', 'pending']
+    with repo.unit_of_work():
+        accept_and_map()
+    assert support() == expected
+    assert len(repo.list_record_version_assertions(project)) == 3
+    triggers = repo._db.execute('''SELECT tgnewtable FROM pg_trigger
+        WHERE tgrelid IN ('assertion_events'::regclass, 'record_version_assertions'::regclass)
+          AND tgname IN ('identity_support_event', 'identity_support_mapping')
+          AND (tgtype & 1)=0''').fetchall()
+    assert len(triggers) == 2 and all(row['tgnewtable'] for row in triggers)
+
+
+def test_serializable_support_mapping_cannot_reopen_a_withdrawn_assertion(tmp_path):
+    repo, _, project = system(tmp_path)
+    record = repo.put_record(project, entity('target', kind='Legacy'))
+    item = repo.create_assertion(project, {'id': 'claim', 'kind': 'entity',
+        'payload': entity('target', kind='Legacy'), 'actor': 'author'})
+    repo.transition_assertion(project, item['id'], 1, 'accepted', 'accepted', 'reviewer', record['id'])
+    accepted = repo.list_assertion_events(project, item['id'])[-1]
+    mapping = (project, record['id'], record['version_id'], item['id'], accepted['id'])
+    concurrent = Repository(tmp_path / 'identity.sqlite')
+    try:
+        with pytest.raises(OntologyPublicationConflict) as error, repo._publication_transaction():
+            assert repo.get_assertion(project, item['id'])['status'] == 'accepted'
+            concurrent.transition_assertion(project, item['id'], 2, 'superseded', 'withdrawn', 'reviewer')
+            repo._insert_record_version_assertion(*mapping)
+    finally:
+        concurrent.close()
+    assert error.value.code == 'stale_source' and error.value.retryable
+    assert repo.list_record_version_assertions(project) == []
+    assert repo.source_context_diagnostics(project)['support_count'] == 0
+
+    late = repo.add_record_version_assertion(*mapping)
+    support = repo._db.execute('''SELECT known_from,known_until,invalid_reason
+        FROM source_context_support WHERE project_id=? AND id=?''',
+        (project, accepted['id'])).fetchone()
+    assert support['known_from'] == support['known_until'] == late['created_at']
+    assert support['invalid_reason'] == 'mapping_not_known_during_accepted_interval'
+    assert ScopedReads(repo).by_ids(project, {}, [record['id']]) == []
 
 
 def test_reference_endpoint_is_not_hidden_by_first_document_interval():
