@@ -110,14 +110,23 @@ def test_intake_receipt_reuses_current_preview_and_replays_same_body(tmp_path, m
 
     app, repo, project, path = _setup(tmp_path)
     _scoped_source(repo, project, 'receipt-source', [_scope_entity('receipt-candidate')])
+    repository = app.state.service.repository
     calls = []
+    operation_inserts = []
     plan = OntologyIntake._plan
+    execute = repository._db.execute
 
     def observed(self, *args, **kwargs):
         calls.append(True)
         return plan(self, *args, **kwargs)
 
+    def observed_execute(sql, params=(), **kwargs):
+        if 'INSERT INTO ontology_operations' in sql:
+            operation_inserts.append(' '.join(sql.split()))
+        return execute(sql, params, **kwargs)
+
     monkeypatch.setattr(OntologyIntake, '_plan', observed)
+    monkeypatch.setattr(repository._db, 'execute', observed_execute)
     with TestClient(app) as client:
         body = _request('receipt-candidate')
         preview = client.post(path + '/selection-preview', json=body).json()
@@ -127,11 +136,17 @@ def test_intake_receipt_reuses_current_preview_and_replays_same_body(tmp_path, m
         url = path + '/add-selection?view=receipt'
         first = client.post(url, json=confirmation)
         retry = client.post(url, json=confirmation)
+        draft_id = first.json()['draft']['id']
+        operations = repository._ontology_drafts.effective_operations(project, draft_id)
 
     assert first.status_code == retry.status_code == 200
     assert first.json() == retry.json()
     assert set(first.json()) == {'draft', 'receipt'}
     assert len(calls) == 1
+    assert len(operation_inserts) == 1
+    assert operation_inserts[0].endswith('RETURNING id,target_iri,action')
+    assert len(operations) == first.json()['receipt']['structure']['added']
+    assert all(operation['evidence'] and operation['fingerprint'] for operation in operations)
 
 
 def test_prepared_intake_rechecks_source_and_rolls_back_after_assertion_changes(tmp_path):

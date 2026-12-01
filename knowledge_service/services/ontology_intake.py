@@ -17,7 +17,7 @@ import os
 import secrets
 
 from httpx import HTTPError
-from rdflib import Graph, Literal, RDF, RDFS, URIRef
+from rdflib import Literal, RDF, RDFS, URIRef
 from rdflib.namespace import OWL, SKOS
 
 from .intake_vocabulary import IntakeVocabulary, suggest_type_equivalences
@@ -30,7 +30,7 @@ from .ontology_drafts_core import (
     EDITABLE_STATES, RevisionConflict, StaleBase, StaleSource, ValidationChanged,
     ValidationFailed, _fingerprint, _status_guard,
 )
-from .ontology_operations import canonical_turtle_diff
+from .ontology_operations import canonical_graph_diff
 from ..core.logging import log_operation
 from ..domain.ontology_names import canonical_name
 from ..repository.discovery_run_store import DiscoveryRunConflict
@@ -565,7 +565,8 @@ class OntologyIntake:
         terms = published_terms(baseline)
         formal = {x['iri']: x for x in terms}
         overlay_ontology = Ontology(overlay)
-        graph = Graph().parse(data=overlay, format='turtle')
+        desired_ontology = Ontology.from_graph(overlay_ontology.graph)
+        graph = desired_ontology.graph
         vocabulary = IntakeVocabulary(selected, graph, mappings)
         vocabulary.validate(equivalences)
         original = set(graph)
@@ -724,9 +725,8 @@ class OntologyIntake:
                 graph.add((URIRef(attribute), RDFS.domain, URIRef(domain)))
         # Only append new triples; all pre-existing manual structure survives.
         assert original <= set(graph)
-        desired = graph.serialize(format='turtle')
-        operations = canonical_turtle_diff(overlay, desired, published=parent_id is not None,
-                                           base_ontology_id=parent_id)
+        operations = canonical_graph_diff(
+            overlay_ontology, desired_ontology, published=parent_id is not None)
         suggestions = [{**{key: op.get(key) for key in ('action', 'target_iri', 'before', 'after')},
                         'fingerprint': _fingerprint({key: op.get(key) for key in ('action', 'target_iri', 'before', 'after')})}
                        for op in operations]
@@ -761,12 +761,12 @@ class OntologyIntake:
             # validating the entity prefix would drop a valid complete selection.
             accepted = records
             fact_context = materialization_context(accepted, existing)
-            ontology = Ontology(desired)
-            report = ontology.validate_timeline(fact_context)
+            report = desired_ontology.validate_timeline(fact_context)
             if not report['conforms']:
                 conflicts.append({'code': 'ontology_validation_failed',
                     'message': '所选事实与现有知识合并后未通过本体校验，请核对约束和冲突事实',
-                    'report': report, 'validation_details': validation_details(ontology, report, fact_context, existing)})
+                    'report': report, 'validation_details': validation_details(
+                        desired_ontology, report, fact_context, existing)})
             accepted_ids = _materialized_candidate_ids(accepted)
             for candidate in selected:
                 candidate_id = candidate['id']
@@ -903,7 +903,8 @@ class OntologyIntake:
             'intake_receipt': receipt, 'intake_result': _replay_result(response),
             'assertion_snapshots': assertions, 'source_documents': frozen_sources}
 
-    def add(self, p, request, *, actor, actor_identity=None, compact_response=False):
+    def add(self, p, request, *, actor, actor_identity=None, compact_response=False,
+            receipt_only=False):
         run_id, request_hash = self._request_identity(p, request, actor, 'add', actor_identity)
         # 在正式确认事务内先检查已有回执，重复请求可直接复用成功结果。没有回执时再按照当前状态核验预览。
         with log_operation(LOG, '候选确认事务'), self.repository.intake_transaction():
@@ -983,7 +984,8 @@ class OntologyIntake:
             with log_operation(LOG, '候选确认编译草案操作'):
                 compiled = self.drafts._compile_intake_commands(p, source_draft, commands, Ontology(working))
             with log_operation(LOG, '候选确认批量保存操作'):
-                saved = self.drafts.store.append_operations(p, draft['id'], compiled)
+                saved = self.drafts.store.append_operations(p, draft['id'], compiled,
+                                                            summary=receipt_only)
             operations_by_target = {(row['target_iri'], row['action']): row['id']
                                     for row in [*previous, *saved]}
             bindings = deepcopy([*result['new'], *result['reused']])
@@ -1004,7 +1006,9 @@ class OntologyIntake:
             # preview here reapplied every accumulated operation (≈7s and ~49MB
             # for a 578-candidate batch), so the transport layer may request a
             # compact draft. Service callers keep the full preview by default.
-            if compact_response:
+            if receipt_only:
+                current = updated
+            elif compact_response:
                 current = {**updated, 'draft': updated, 'operations': saved}
             else:
                 current = self.drafts._preview(p, updated)

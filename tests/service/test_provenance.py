@@ -751,7 +751,8 @@ def test_concurrent_ingest_update_cannot_produce_mixed_captured_states(
             # 用**独立的 PostgreSQL 连接**做真正的并发写入：MVCC 下它不会被
             # 阻塞（这正是与 SQLite 文件锁的区别）。必须设 lock_timeout，
             # 否则若该行已被捕获事务锁定，这里会一直等待导致用例挂死。
-            with psycopg.connect(repo._db.raw.info.dsn, autocommit=True) as connection:
+            # Psycopg omits passwords from ConnectionInfo.dsn.
+            with psycopg.connect(repo._db._dsn, autocommit=True) as connection:
                 connection.execute("SET lock_timeout = '200ms'")
                 connection.execute("SET statement_timeout = '2s'")
                 updated = connection.execute("UPDATE ingest_runs SET status='completed' WHERE id=%s",

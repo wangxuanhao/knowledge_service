@@ -2245,18 +2245,8 @@ class Repository:
                 'validation_changed', 'ontology validation report changed')
         runs = self._recheck_ontology_publish_source(project_id, draft)
 
-        operations = [row for row in self._ontology_drafts.effective_operations(
-            project_id, draft_id, with_evidence=False)
-            if row['action'] != 'withdraw_operation'
-            and not (row.get('validation') or {}).get('withdrawn')]
-        decisions = {
-            row['operation_id']: row
-            for row in self._ontology_drafts.effective_decisions(project_id, draft_id)
-        }
-        approved = [row for row in operations
-                    if decisions.get(row['id'], {}).get('action') == 'approve'
-                    and decisions[row['id']]['operation_fingerprint'] == row['fingerprint']]
-        expected = [(row['id'], row['fingerprint']) for row in approved]
+        approved = self._ontology_drafts.approved_operation_signatures(project_id, draft_id)
+        expected = [(operation_id, fingerprint) for operation_id, fingerprint, _ in approved]
         supplied = [(row['id'], row['fingerprint'])
                     for row in prepared.get('operations') or []]
         if supplied != expected:
@@ -2264,8 +2254,8 @@ class Repository:
                 'validation_changed', 'approved ontology operation set changed')
         supplied_decisions = [(row['id'], row['operation_id'])
                               for row in prepared.get('decisions') or []]
-        expected_decisions = [(decisions[row['id']]['id'], row['id'])
-                              for row in approved]
+        expected_decisions = [(decision_id, operation_id)
+                              for operation_id, _, decision_id in approved]
         if supplied_decisions != expected_decisions:
             raise OntologyPublicationConflict(
                 'validation_changed', 'ontology review decision set changed')

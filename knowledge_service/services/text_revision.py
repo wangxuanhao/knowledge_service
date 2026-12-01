@@ -8,7 +8,7 @@ import logging
 from rdflib.namespace import RDFS, SH
 
 from ..core.time import normalize_time
-from ..domain.formal_facts import SOURCE_METADATA, manual_assertion_id
+from ..domain.formal_facts import SOURCE_METADATA, manual_assertion_candidates
 from ..models import RecordWrite
 from .formal_writes import FormalFactWriter
 from .ontology import Ontology
@@ -131,9 +131,9 @@ def try_manual_revision(service, project_id, records, *, expected_version,
             return _fallback('实体类型尚未在绑定本体中解析')
         if session.requires_full_validation(bound_row['id']):
             return _fallback('项目端点、时态或跨本体依赖需要完整校验')
-        assertion_id = manual_assertion_id(
-            repository.storage_namespace, operation, candidate, expected_version)
-        snapshot = session.snapshot(candidate, assertion_id, latest_row)
+        assertion_ids = manual_assertion_candidates(
+            repository.storage_namespace, operation, candidate, expected_version, project_id=project_id)
+        snapshot = session.snapshot(candidate, assertion_ids, latest_row)
         plan = FormalFactWriter(repository).prepare(
             operation, project_id, [], {candidate['id']: expected_version},
             {'records': [candidate], 'manual_actor': manual_actor},

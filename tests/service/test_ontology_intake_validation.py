@@ -229,11 +229,11 @@ class IntakeAggregateValidationTests(unittest.TestCase):
                     for candidate in discovery._materialized_candidate_ids(records)]}
                  for index, records in enumerate(child_records)}
         drafts = SimpleNamespace(repository=Repository(existing),
-            _single_publication_effect_plan=lambda p, draft, turtle, approved, **_:
+            _single_publication_effect_plan=lambda p, draft, ontology, approved, **_:
                 deepcopy(plans[draft['source_context']['publication_effects']['discovery_run_id']]))
         draft = {'id': 'draft', 'source_kind': 'manual', 'source_context': {
             'intake_bindings': [{'discovery_run_id': run_id} for run_id in plans]}}
-        return publication_module.composite_plan(drafts, 'p', draft, TURTLE, [])
+        return publication_module.composite_plan(drafts, 'p', draft, review.Ontology(TURTLE), [])
 
     def test_composite_rejects_cross_batch_max_count_violation(self):
         first, _ = materialize({'shared', 'first'})
@@ -333,7 +333,7 @@ class IntakeAggregateValidationTests(unittest.TestCase):
                 draft = {'id': 'draft', 'source_kind': 'discovery',
                          'source_context': {'publication_effects': effects}}
                 with self.assertRaises(intake_module.StaleSource):
-                    drafts._publication_effect_plan('p', draft, TURTLE, [])
+                    drafts._publication_effect_plan('p', draft, review.Ontology(TURTLE), [])
                 self.assertEqual(drafts.repository.records, [])
                 self.assertEqual(drafts.repository.runs, [])
 
@@ -348,7 +348,7 @@ class IntakeAggregateValidationTests(unittest.TestCase):
         with self.assertRaises(intake_module.StaleSource):
             drafts._publication_effect_plan('p', {'id': 'draft', 'source_kind': 'import',
                 'source_context': {'publication_effects': {'kind': 'import', 'records': records}}},
-                TURTLE, [])
+                review.Ontology(TURTLE), [])
 
     def test_preview_counts_only_explicit_intake_bindings(self):
         drafts_module = importlib.import_module(PACKAGE + '.services.ontology_drafts')
@@ -370,7 +370,7 @@ class IntakeAggregateValidationTests(unittest.TestCase):
             {'id': 'retire-c', 'action': 'retire_term', 'target_iri': 'urn:C'},
         ]
         dependencies = publication_module.ApprovedDependencies(
-            operations, operations, operations, final_turtle)
+            operations, operations, operations, review.Ontology(final_turtle))
         self.assertEqual(dependencies.missing({
             'candidate_id': 'shared', 'target_iri': 'urn:C', 'required_operation_ids': []}), [])
         plan = self.required_field_plan([{'shared', 'first'}], turtle=final_turtle,
@@ -412,7 +412,7 @@ class IntakeAggregateValidationTests(unittest.TestCase):
         draft = {'id': 'draft', 'source_kind': 'manual',
                  'source_context': {'intake_bindings': [
                      {'discovery_run_id': run_id} for run_id in runs]}}
-        return drafts._publication_effect_plan('p', draft, turtle, list(operations))
+        return drafts._publication_effect_plan('p', draft, review.Ontology(turtle), list(operations))
 
     def test_validation_context_preserves_unrelated_history_and_receipt_scope(self):
         intake, repository, request = intake_with_existing()

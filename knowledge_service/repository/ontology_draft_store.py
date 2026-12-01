@@ -15,6 +15,17 @@ SOURCE_KINDS = {'manual', 'turtle', 'import', 'ai', 'discovery', 'candidate', 'r
 DRAFT_STATUSES = {'pending', 'accepted', 'rejected'}
 DECISION_ACTIONS = {'approve', 'reject', 'request_changes'}
 
+_EFFECTIVE_OPERATION = '''NOT EXISTS (
+    SELECT 1 FROM ontology_operations AS replacement
+    WHERE replacement.project_id=operation.project_id
+      AND replacement.draft_id=operation.draft_id
+      AND replacement.supersedes_operation_id=operation.id)'''
+_EFFECTIVE_DECISION = '''NOT EXISTS (
+    SELECT 1 FROM ontology_review_decisions AS replacement
+    WHERE replacement.project_id=decision.project_id
+      AND replacement.draft_id=decision.draft_id
+      AND replacement.supersedes_decision_id=decision.id)'''
+
 
 class OntologyDraftConflict(ValueError):
     """A draft changed after the caller read its revision."""
@@ -287,9 +298,12 @@ class OntologyDraftStore:
             selected = row
         return draft_count, open_draft_count, selected
 
-    def append_operations(self, project_id, draft_id, operations):
+    def append_operations(self, project_id, draft_id, operations, *, summary=False):
+        """Persist complete operations, with an optional return value for intake receipts."""
         if not isinstance(operations, (list, tuple)):
             raise ValueError('本体操作必须是列表')
+        returning = 'id,target_iri,action' if summary else '*'
+        decode = dict if summary else self._operation
         saved = []
         with self.repo._transaction():
             self.get(project_id, draft_id)
@@ -321,9 +335,9 @@ class OntologyDraftStore:
                        (id,project_id,draft_id,action,target_iri,before_json,after_json,
                         evidence_json,impact_json,validation_json,risk,fingerprint,reason,
                         supersedes_operation_id,created_at)
-                       VALUES {placeholders} RETURNING *''',
+                       VALUES {placeholders} RETURNING {returning}''',
                     [value for operation in batch for value in operation]).fetchall()
-                by_id = {row['id']: self._operation(row) for row in rows}
+                by_id = {row['id']: decode(row) for row in rows}
                 saved.extend(by_id[operation_id] for operation_id, *_ in batch)
         return saved
 
@@ -441,13 +455,9 @@ class OntologyDraftStore:
                        'operation.seq')
         with self._lock:
             rows = self._db.execute(
-                '''SELECT ''' + columns + ''' FROM ontology_operations AS operation
+                f'''SELECT {columns} FROM ontology_operations AS operation
                    WHERE operation.project_id=? AND operation.draft_id=?
-                     AND NOT EXISTS (
-                       SELECT 1 FROM ontology_operations AS replacement
-                       WHERE replacement.project_id=operation.project_id
-                         AND replacement.draft_id=operation.draft_id
-                         AND replacement.supersedes_operation_id=operation.id)
+                     AND {_EFFECTIVE_OPERATION}
                    ORDER BY operation.created_at,operation.seq''',
                 (project_id, draft_id)).fetchall()
         return [self._operation(row, with_evidence=with_evidence) for row in rows]
@@ -456,16 +466,40 @@ class OntologyDraftStore:
         self.get(project_id, draft_id)
         with self._lock:
             rows = self._db.execute(
-                '''SELECT decision.* FROM ontology_review_decisions AS decision
+                f'''SELECT decision.* FROM ontology_review_decisions AS decision
                    WHERE decision.project_id=? AND decision.draft_id=?
-                     AND NOT EXISTS (
-                       SELECT 1 FROM ontology_review_decisions AS replacement
-                       WHERE replacement.project_id=decision.project_id
-                         AND replacement.draft_id=decision.draft_id
-                         AND replacement.supersedes_decision_id=decision.id)
+                     AND {_EFFECTIVE_DECISION}
                    ORDER BY decision.created_at,decision.seq''',
                 (project_id, draft_id)).fetchall()
         return [self._decision(row) for row in rows]
+
+    def approved_operation_signatures(self, project_id, draft_id):
+        """Project approved operation and decision identities for an already loaded draft."""
+        with self._lock:
+            rows = self._db.execute(
+                f'''WITH current_decisions AS (
+                       SELECT DISTINCT ON (decision.operation_id)
+                              decision.operation_id,decision.id,decision.action,
+                              decision.operation_fingerprint
+                       FROM ontology_review_decisions AS decision
+                       WHERE decision.project_id=? AND decision.draft_id=?
+                         AND {_EFFECTIVE_DECISION}
+                       ORDER BY decision.operation_id,decision.created_at DESC,decision.seq DESC
+                   )
+                   SELECT operation.id,operation.fingerprint,operation.validation_json,
+                          decision.id AS decision_id
+                   FROM ontology_operations AS operation
+                   LEFT JOIN current_decisions AS decision
+                     ON decision.operation_id=operation.id AND decision.action='approve'
+                    AND decision.operation_fingerprint=operation.fingerprint
+                   WHERE operation.project_id=? AND operation.draft_id=?
+                     AND operation.action<>'withdraw_operation'
+                     AND {_EFFECTIVE_OPERATION}
+                   ORDER BY operation.created_at,operation.seq''',
+                (project_id, draft_id, project_id, draft_id)).fetchall()
+        return [(row['id'], row['fingerprint'], row['decision_id']) for row in rows
+                if not (json.loads(row['validation_json']) or {}).get('withdrawn')
+                and row['decision_id'] is not None]
 
     def history(self, project_id, draft_id, *, with_evidence=True):
         """Read one draft's full audit chains in their original append order.

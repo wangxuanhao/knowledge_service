@@ -61,6 +61,33 @@ def test_formal_revision_tombstones_prior_version_and_enqueues_new_version_once(
         ('tombstone', old['version_id']), ('upsert', new['version_id'])]
 
 
+def test_manual_assertions_are_independent_for_identical_records_in_two_projects(tmp_path):
+    repo, service, first = _system(tmp_path)
+    second = repo.create_project('第二个正式图谱')['id']
+    ontology = repo.get_ontology(first)
+    seed_ontology(repo, second, ontology['turtle'], ontology['summary'])
+    entry = {'id': 'shared-person', 'kind': 'entity', 'type': 'Person', 'text': 'Original'}
+    project_assertions = []
+
+    for project in (first, second):
+        initial, = service.write(project, [entry])
+        revision = {key: value for key, value in initial.items() if key in RecordWrite.model_fields}
+        revision['text'] = 'Revised'
+        updated, = service.write(project, [revision], revision=True,
+                                 expected_version=initial['version'])
+        replay, = service.write(project, [revision], revision=True,
+                                expected_version=updated['version'])
+        assert replay['version_id'] == updated['version_id']
+        assertions = repo.list_assertions(project, status='accepted', canonical_record_id=entry['id'])
+        mapping_by_version = {row['record_version_id']: row['assertion_id'] for row in
+                              repo.list_record_version_assertions(project)}
+        assert set(mapping_by_version) == {initial['version_id'], updated['version_id']}
+        assert {row['id'] for row in assertions} == set(mapping_by_version.values())
+        project_assertions.append(set(mapping_by_version.values()))
+
+    assert project_assertions[0].isdisjoint(project_assertions[1])
+
+
 def test_formal_write_plan_rechecks_ontology_snapshot_before_execution(tmp_path):
     repo, _, project_id = _system(tmp_path)
     writer = FormalFactWriter(repo)
@@ -275,6 +302,32 @@ def test_same_relation_key_reuses_immutable_fact_and_adds_support(tmp_path):
     support = repo.list_assertions(project_id, status='accepted', canonical_record_id='fact-z')
     assert len(support) == 2
     assert repo.list_fact_keys(project_id)[0]['canonical_record_id'] == 'fact-z'
+
+
+def test_replay_of_preexisting_manual_support_preserves_assertion_and_event(tmp_path, monkeypatch):
+    from knowledge_service.services import formal_writes
+
+    repo, service, project = _system(tmp_path)
+    original = {'id': 'relation', 'kind': 'relation', 'type': 'knows', 'text': 'Original',
+                'subject_id': 'a', 'object_id': 'b'}
+    service.write(project, [_entity('a'), _entity('b'), original])
+    additional_support = {**original, 'id': 'support', 'text': 'Same knowledge, separate support'}
+    candidates = formal_writes.manual_assertion_candidates
+    with monkeypatch.context() as legacy:
+        def legacy_candidates(*args, **kwargs):
+            _, legacy_id = candidates(*args, **kwargs)
+            return legacy_id, legacy_id
+
+        legacy.setattr(formal_writes, 'manual_assertion_candidates', legacy_candidates)
+        accepted, = service.write(project, [additional_support])
+    before = _mapping_ids(repo, project)
+    assert len(repo.list_assertions(project, canonical_record_id=original['id'])) == 2
+
+    replayed, = service.write(project, [additional_support])
+
+    assert replayed['version_id'] == accepted['version_id']
+    assert _mapping_ids(repo, project) == before
+    assert len(repo.list_assertions(project, canonical_record_id=original['id'])) == 2
 
 
 def test_source_anchor_is_stored_on_assertion_not_canonical_relation(tmp_path):

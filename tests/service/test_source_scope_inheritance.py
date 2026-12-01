@@ -2,6 +2,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import pytest
 from knowledge_service.domain.applicability import normalize_applicability
+from knowledge_service.services.ontology import Ontology
 from knowledge_service.services.ontology_discovery import _materialize_candidates
 
 SCOPE = normalize_applicability({'platforms': {'mode': 'specific', 'values': ['美团']}, 'businesses': {'mode': 'specific', 'values': ['外卖']}})
@@ -169,6 +170,6 @@ def test_governed_draft_publication_inherits_frozen_source_scope():
         def _history(self, *args):return [], []
     draft = {'id':'draft','source_kind':'discovery','source_context':{'publication_effects':{'kind':'discovery','discovery_run_id':'run'}}}
     effects = Drafts()._single_publication_effect_plan('p', draft,
-        '<urn:Thing> a <http://www.w3.org/2002/07/owl#Class> .', [])
+        Ontology('<urn:Thing> a <http://www.w3.org/2002/07/owl#Class> .'), [])
     assert len(effects['records']) == 1
     assert effects['records'][0]['metadata']['applicability'] == SCOPE

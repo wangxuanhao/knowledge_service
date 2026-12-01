@@ -236,7 +236,7 @@ def test_text_revision_protects_governance_and_incident_absence_until_commit(
     contender = Repository(tmp_path / 'scoped-text.sqlite')
     candidate = _changed(original, text='after')
     assertion_id = manual_assertion_id(
-        repository.storage_namespace, 'manual_write', candidate, original['version'])
+        repository.storage_namespace, 'manual_write', candidate, original['version'], project_id=project)
     completed = Event()
     outcomes = []
 

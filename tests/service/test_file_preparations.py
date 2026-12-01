@@ -668,6 +668,7 @@ def test_repeated_staged_pdf_preview_reuses_the_package_index_and_render(prep, m
     from uuid import uuid4
 
     from knowledge_service.integrations import pdf_preview
+    from knowledge_service.repository.preparation_store import PreparationStore
     from knowledge_service.services import preparations
     from test_pdf_page_preview import pdf_bytes
 
@@ -681,25 +682,32 @@ def test_repeated_staged_pdf_preview_reuses_the_package_index_and_render(prep, m
     path = f"{root}/items/{item['id']}/attachments/1/pdf-preview"
     parses = []
     renders = []
+    package_reads = []
     parse = preparations.parse_markdown
-    run = pdf_preview.subprocess.run
+    read_file = PreparationStore.file
 
     def count_parse(text, *args, **kwargs):
         parses.append(text)
         return parse(text, *args, **kwargs)
 
-    def count_render(*args, **kwargs):
-        renders.append(kwargs['input'])
-        return run(*args, **kwargs)
+    def count_render(data, page_number):
+        renders.append(data)
+        return {'page_number': page_number, 'image_base64': 'fixture-preview'}
+
+    def count_read(store, identifier):
+        package_reads.append(identifier)
+        return read_file(store, identifier)
 
     monkeypatch.setattr(preparations, 'parse_markdown', count_parse)
-    monkeypatch.setattr(pdf_preview.subprocess, 'run', count_render)
+    monkeypatch.setattr(pdf_preview, '_render_pdf_page', count_render)
+    monkeypatch.setattr(PreparationStore, 'file', count_read)
     first_page = client.get(path)
     assert first_page.status_code == 200
     assert client.get(path).json() == first_page.json()
     assert client.get(path + '?page=2').json()['page_number'] == 2
     assert len(parses) == 1
     assert renders == [raw, raw]
+    assert package_reads == [item['id'], item['id']]
 
     operations = client.app.state.preparations
     with operations.store.guard(item['project_id']):

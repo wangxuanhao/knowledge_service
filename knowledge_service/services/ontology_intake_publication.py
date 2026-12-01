@@ -15,18 +15,18 @@ def required_operation_ids(binding, history, effective, approved, turtle):
     The resulting ontology still validates every candidate. A withdrawn/rejected
     creation cannot become accepted merely because a similarly named term exists.
     """
-    return ApprovedDependencies(history, effective, approved, turtle).missing(binding)
+    return ApprovedDependencies(history, effective, approved, Ontology(turtle)).missing(binding)
 
 
 class ApprovedDependencies:
     """One indexed final-operation snapshot for all candidates in a batch."""
-    def __init__(self, history, effective, approved, turtle):
+    def __init__(self, history, effective, approved, ontology):
         self.by_id = {x['id']: x for x in history}
         self.descendants = {x.get('supersedes_operation_id'): x for x in history
                             if x.get('supersedes_operation_id')}
         self.active = {x['id']: x for x in effective}
         self.approved_ids = {x['id'] for x in approved}
-        self.ontology = Ontology(turtle)
+        self.ontology = ontology
 
     def missing(self, binding):
         missing = []
@@ -47,7 +47,7 @@ class ApprovedDependencies:
         return list(dict.fromkeys(missing))
 
 
-def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=None):
+def composite_plan(drafts, project_id, draft, ontology, approved, *, dependencies=None):
     context = draft.get('source_context') or {}
     entries = []
     direct_effect = context.get('publication_effects')
@@ -56,7 +56,7 @@ def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=
                 or direct_effect.get('kind') not in {'candidate'}):
             raise StaleSource('obsolete source effects; select candidates through current intake')
         view = {**draft, 'source_context': {**context, 'intake_bindings': []}}
-        plan = drafts._single_publication_effect_plan(project_id, view, turtle, approved)
+        plan = drafts._single_publication_effect_plan(project_id, view, ontology, approved)
         entries.append({'effects': direct_effect, 'source_kind': draft['source_kind'], 'plan': plan})
     repository = drafts.repository
     snapshot = repository.formal_write_snapshot(project_id)
@@ -71,7 +71,7 @@ def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=
         view = {**draft, 'source_kind': 'discovery',
                 'source_context': {**context, 'publication_effects': effects, 'intake_bindings': []}}
         plan = drafts._single_publication_effect_plan(
-            project_id, view, turtle, approved, dependencies=dependencies,
+            project_id, view, ontology, approved, dependencies=dependencies,
             discovery_run=run, existing_records=materialized)
         entries.append({'effects': effects, 'source_kind': 'discovery', 'plan': plan})
         candidates.extend(run['candidate_snapshot'])
@@ -103,14 +103,13 @@ def composite_plan(drafts, project_id, draft, turtle, approved, *, dependencies=
         if record.get('kind') in {'entity', 'relation', 'attribute'}]
     existing = [row for row in snapshot['records']
                 if row['kind'] in {'entity', 'relation', 'attribute'}]
-    approved_ontology = dependencies.ontology if dependencies is not None else Ontology(turtle)
-    report = approved_ontology.validate_timeline(materialization_context(records, existing))
+    report = ontology.validate_timeline(materialization_context(records, existing))
     if not report['conforms']:
         raise ValidationFailed(
             '关联事实与现有知识合并后未通过最终获批本体校验，请核对批次和冲突事实',
             details={'report': report})
     formal = prepare_intake_facts(repository, project_id, records, candidates,
-                                  publication_ontology=approved_ontology, snapshot=snapshot)
+                                  publication_ontology=ontology, snapshot=snapshot)
     created = {action['record']['id'] for action in formal['actions'] if action['kind'] == 'record_put'}
     counted = set()
     for batch in batches:

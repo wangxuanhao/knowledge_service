@@ -39,21 +39,42 @@ class PDFPreviewError(ValueError):
 
 def render_pdf_page(data: bytes, page_number: int = 1) -> dict:
     """Return one PNG and native page geometry without modifying source bytes."""
+    _validate_page_number(page_number)
+    _validate_pdf_bytes(data)
+    return _cached_render((sha256(data).digest(), page_number), lambda: _render_pdf_page(data, page_number))
+
+
+def render_immutable_pdf_page(source_identity, page_number, read_bytes):
+    """Reuse a preview after the caller verifies access to its immutable source."""
+    _validate_page_number(page_number)
+
+    def render():
+        data = read_bytes()
+        _validate_pdf_bytes(data)
+        return _render_pdf_page(data, page_number)
+
+    return _cached_render((source_identity, page_number), render)
+
+
+def _validate_page_number(page_number):
     if type(page_number) is not int or not 1 <= page_number <= MAX_PAGE_NUMBER:
         raise PDFPreviewError('pdf_page_out_of_range', 'PDF 页码超出允许范围')
+
+
+def _validate_pdf_bytes(data):
     if len(data) > MAX_PDF_BYTES:
         raise PDFPreviewError('pdf_too_large', 'PDF 超过 25 MB 页面预览上限，请下载原件查看', 413)
     if not data.lstrip().startswith(b'%PDF-'):
         raise PDFPreviewError('invalid_pdf', 'PDF 原件无效或无法读取')
-    # Callers authorize and load the current original before rendering. Reuse
-    # successful rasters only for identical bytes and return a fresh mapping.
-    key = (sha256(data).digest(), page_number)
+
+
+def _cached_render(key, render):
     with _PAGE_CACHE_LOCK:
         cached = _PAGE_CACHE.get(key)
         if cached is not None:
             _PAGE_CACHE.move_to_end(key)
             return cached.copy()
-    page = _render_pdf_page(data, page_number)
+    page = render()
     _cache_page(key, page)
     return page
 

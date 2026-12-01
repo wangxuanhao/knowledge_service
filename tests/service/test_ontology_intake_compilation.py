@@ -31,6 +31,25 @@ def _selection(tmp_path, size):
     return intake, repo, project, body
 
 
+def test_new_draft_preview_compiles_and_validates_without_serializing_working_graphs(tmp_path, monkeypatch):
+    intake, _, project, body = _selection(tmp_path, 5)
+    serialized = []
+    original_serialize = Graph.serialize
+
+    def serialize(graph, *args, **kwargs):
+        serialized.append(len(graph))
+        return original_serialize(graph, *args, **kwargs)
+
+    monkeypatch.setattr(Graph, 'serialize', serialize)
+    preview, _, _ = intake._plan(project, body)
+
+    assert preview['can_add'], preview['conflicts']
+    assert {item['outcome'] for item in preview['fact_outcomes']} == {'pending'}
+    assert {'create_term', 'add_annotation', 'set_datatype', 'add_domain'} == {
+        item['action'] for item in preview['suggestions']}
+    assert not serialized
+
+
 @pytest.mark.parametrize('size', [1, 5, 24])
 def test_add_matches_sequential_commands_with_bounded_graph_and_record_work(tmp_path, monkeypatch, size):
     intake, repo, project, body = _selection(tmp_path, size)
@@ -66,9 +85,9 @@ def test_add_matches_sequential_commands_with_bounded_graph_and_record_work(tmp_
         counts['records'] += 1
         return original_records(repository, *args, **kwargs)
 
-    def append(project_id, draft_id, operations):
+    def append(project_id, draft_id, operations, **options):
         compiled.extend(deepcopy(operations))
-        return original_append(project_id, draft_id, operations)
+        return original_append(project_id, draft_id, operations, **options)
 
     with monkeypatch.context() as measured:
         measured.setattr(Graph, 'parse', parse)
@@ -149,6 +168,42 @@ def test_named_intake_batch_reuses_one_impact_index_and_bounds_full_graph_valida
     assert validations == [0, 120]
     assert len(indexes) == 1
     assert not ontology.graph
+
+
+def test_intake_compiler_indexes_frozen_evidence_once_and_preserves_requested_order(tmp_path, monkeypatch):
+    intake, _, project, _ = _selection(tmp_path, 1)
+    drafts = intake.drafts
+    draft = {'source_kind': 'discovery', 'source_context': {'documents': [
+        {'document_id': 'doc', 'expected_document_version_id': 'doc-v1',
+         'candidate_ids': ['first', 'second']}]}}
+    references = []
+    original = drafts._source_references
+
+    def source_references(context):
+        references.append(context)
+        return original(context)
+
+    monkeypatch.setattr(drafts, '_source_references', source_references)
+    commands = [
+        {'action': 'create_term', 'target_iri': 'urn:test:A', 'kind': 'class',
+         'evidence_refs': ['candidate:second', 'candidate:first', 'candidate:second']},
+        {'action': 'create_term', 'target_iri': 'urn:test:B', 'kind': 'class'},
+        {'action': 'create_term', 'target_iri': 'urn:test:C', 'kind': 'class', 'evidence_refs': []},
+    ]
+
+    operations = drafts._compile_intake_commands(project, draft, commands, Ontology(''))
+
+    assert [operation['evidence'] for operation in operations] == [
+        ['candidate:second', 'candidate:first'],
+        ['document-version:doc:doc-v1', 'candidate:first', 'candidate:second'],
+        [],
+    ]
+    assert references == [draft['source_context']]
+    with pytest.raises(ValueError, match='not present in the frozen source snapshot'):
+        drafts._compile_intake_commands(project, draft, [
+            *commands, {'action': 'create_term', 'target_iri': 'urn:test:D', 'kind': 'class',
+                        'evidence_refs': ['candidate:forged']},
+        ], Ontology(''))
 
 
 def test_intake_compiler_error_does_not_mutate_callers_graph(tmp_path):
@@ -315,9 +370,9 @@ def test_revision_change_after_compilation_rejects_final_cas_and_restores_exact_
         observed['precheck_passed'] = True
         return result
 
-    def append_then_advance_revision(project_id, draft_id, operations):
+    def append_then_advance_revision(project_id, draft_id, operations, **options):
         assert observed['precheck_passed']
-        saved = original_append(project_id, draft_id, operations)
+        saved = original_append(project_id, draft_id, operations, **options)
         assert saved
         observed['appended'] = len(drafts.store.history(project_id, draft_id)[0])
         raced = drafts.store.compare_and_set(project_id, draft_id, draft['revision'],

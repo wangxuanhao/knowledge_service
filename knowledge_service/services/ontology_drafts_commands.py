@@ -388,8 +388,8 @@ class DraftCommandMixin:
 
     def _rebuild_operations(self, project_id, draft, operations, ontology, command,
                             *, _intake_record_impacts=None, _intake_replay=None,
-                            _strict_replay=None):
-        evidence = self._authoritative_evidence(draft, command)
+                            _intake_evidence_index=None, _strict_replay=None):
+        evidence = self._authoritative_evidence(draft, command, _source_index=_intake_evidence_index)
         confidence = command.get('confidence')
         rebuilt = []
         turtle_command = command.get('action') in _TURTLE_ACTIONS
@@ -481,6 +481,7 @@ class DraftCommandMixin:
                                   for name in (target, local_name(target)) if '\x00' not in name})
         records = self.repository.ontology_impact_records(project_id, targets, candidate_names) if targets else []
         record_impacts = _TurtleRecordImpacts(records)
+        evidence_index = self._source_evidence_index(draft) if commands else None
         compiled = []
         for command in commands:
             working = replay.ontology
@@ -492,6 +493,7 @@ class DraftCommandMixin:
             built = self._compile_command(
                 project_id, draft, command, working,
                 _intake_record_impacts=record_impacts,
+                _intake_evidence_index=evidence_index,
                 _intake_replay=replay if in_place else None)
             if not in_place:
                 replay = _TurtleOperationReplay(apply_operations(
@@ -502,7 +504,8 @@ class DraftCommandMixin:
         return compiled
 
     def _compile_command(self, project_id, draft, command, ontology,
-                         *, _intake_record_impacts=None, _intake_replay=None):
+                         *, _intake_record_impacts=None, _intake_replay=None,
+                         _intake_evidence_index=None):
         if not isinstance(command, dict):
             raise ValueError('command must be an object')
         action = command.get('action')
@@ -594,7 +597,7 @@ class DraftCommandMixin:
             'action': action, 'target_iri': target,
             'before': before, 'after': after,
         }], ontology, command, _intake_record_impacts=_intake_record_impacts,
-            _intake_replay=_intake_replay)
+            _intake_replay=_intake_replay, _intake_evidence_index=_intake_evidence_index)
 
     def _impact(self, project_id, target_iri, *, ontology=None, records=None,
                 _turtle_order=False, _named_turtle_order=False, _record_impacts=None):

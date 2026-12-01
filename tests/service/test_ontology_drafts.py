@@ -900,7 +900,19 @@ def test_atomic_publish_rolls_back_is_idempotent_and_records_provenance(
     assert repo.list_provenance_activities(project_id, kind='ontology_publish') == []
 
     monkeypatch.setattr(repo, '_insert_ontology_version', insert)
-    ontology = repo.publish_ontology_draft(**prepared)
+    execute = repo._db.execute
+    recheck_reads = []
+
+    def track_review_reads(sql, *args, **kwargs):
+        if 'FROM ontology_operations' in sql or 'FROM ontology_review_decisions' in sql:
+            recheck_reads.append(sql)
+        return execute(sql, *args, **kwargs)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(repo._db, 'execute', track_review_reads)
+        ontology = repo.publish_ontology_draft(**prepared)
+    assert len(recheck_reads) == 1
+    assert 'operation.*' not in recheck_reads[0] and 'decision.*' not in recheck_reads[0]
     assert repo.publish_ontology_draft(**prepared)['id'] == ontology['id']
     with pytest.raises(OntologyPublicationConflict) as caught:
         repo.publish_ontology_draft(**conflicting)

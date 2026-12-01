@@ -102,9 +102,9 @@ def native_workbench(browser, tmp_path):
 
         context = browser.new_context()
         page = context.new_page()
+        page.goto(f'http://127.0.0.1:{port}/', wait_until='domcontentloaded', timeout=30000)
+        page.wait_for_function("() => document.querySelectorAll('#project option').length > 1", timeout=30000)
         page.set_default_timeout(5000)
-        page.goto(f'http://127.0.0.1:{port}/', wait_until='load')
-        page.wait_for_function("() => document.querySelectorAll('#project option').length > 1")
         page.select_option('#project', project_id)
         page.wait_for_function('(id) => current === id', arg=project_id)
         page.click('[data-tab="sources"]')

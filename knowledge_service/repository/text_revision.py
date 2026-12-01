@@ -113,15 +113,14 @@ class EntityTextRevision:
             sql, (self.record_id, self.record_id, ontology_id, ontology_id,
                   self.project_id, self.project_id)).fetchone()[0])
 
-    def snapshot(self, candidate, assertion_id, latest_ontology):
+    def snapshot(self, candidate, assertion_ids, latest_ontology):
         self._check_owner()
         repository = self.repository
         # The surrounding table locks protect both this point read and its
         # absence predicate against every assertion/ontology/record writer.
-        try:
-            assertion = repository.get_assertion(self.project_id, assertion_id)
-        except KeyError:
-            assertion = None
+        existing = repository.get_assertions(self.project_id, assertion_ids)
+        assertion_id = next((key for key in assertion_ids if key in existing), assertion_ids[0])
+        assertion = existing.get(assertion_id)
         events, mappings = [], []
         if assertion is not None:
             events = [dict(row) for row in repository._db.execute(

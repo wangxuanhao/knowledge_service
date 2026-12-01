@@ -67,20 +67,32 @@ def canonical_attribute_key(record):
         deterministic_json(identity).encode('utf-8')).hexdigest()
 
 
-def manual_assertion_id(namespace, operation, record, expected_version):
-    payload = json.dumps({
+def manual_assertion_id(namespace, operation, record, expected_version, *, project_id=None):
+    identity = {
         'namespace': namespace, 'operation': operation,
         'record_id': record['id'], 'version': expected_version + 1,
         'kind': record['kind'], 'type': record.get('type'),
         'subject_id': record.get('subject_id'),
         'object_id': record.get('object_id'), 'text': record.get('text'),
         'typed_value': typed_value_identity(record),
-    }, ensure_ascii=False, allow_nan=False, sort_keys=True,
-       separators=(',', ':')).encode('utf-8')
+    }
+    if project_id is not None:
+        identity['project_id'] = project_id
+    payload = json.dumps(identity, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                         separators=(',', ':')).encode('utf-8')
     return 'ast_manual_' + hashlib.sha256(payload).hexdigest()
+
+
+def manual_assertion_candidates(namespace, operation, record, expected_version, *, project_id):
+    """Prefer the project-scoped ID and accept existing legacy IDs for replay."""
+    return (
+        manual_assertion_id(namespace, operation, record, expected_version, project_id=project_id),
+        manual_assertion_id(namespace, operation, record, expected_version),
+    )
 
 
 __all__ = [
     'FORMAL_OPERATIONS', 'SOURCE_METADATA', 'canonical_attribute_key',
-    'canonical_relation_key', 'manual_assertion_id', 'typed_value_identity',
+    'canonical_relation_key', 'manual_assertion_candidates', 'manual_assertion_id',
+    'typed_value_identity',
 ]

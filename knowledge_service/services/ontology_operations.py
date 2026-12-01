@@ -1290,9 +1290,20 @@ def canonical_turtle_diff(base_turtle: str, edited_turtle: str, *,
                           restore_operation_builder=None,
                           staged_retirement: bool = False) -> list[dict]:
     """Compile a graph-semantic Turtle diff into reviewable atomic operations."""
+    return canonical_graph_diff(
+        Ontology(base_turtle), Ontology(edited_turtle), published=published,
+        source_ontology_id=source_ontology_id, restore_operation_builder=restore_operation_builder,
+        staged_retirement=staged_retirement)
+
+
+def canonical_graph_diff(base_ontology: Ontology, edited_ontology: Ontology, *,
+                         published: bool = True,
+                         source_ontology_id: str | None = None,
+                         restore_operation_builder=None,
+                         staged_retirement: bool = False) -> list[dict]:
+    """Compile and verify a diff without mutating either input graph."""
     immutable_source_id = source_ontology_id
-    base = _graph(base_turtle)
-    edited = _graph(edited_turtle)
+    base, edited = base_ontology.graph, edited_ontology.graph
     _validate_supported_bnodes(base)
     _validate_supported_bnodes(edited)
     if isomorphic(base, edited):
@@ -1357,7 +1368,6 @@ def canonical_turtle_diff(base_turtle: str, edited_turtle: str, *,
             operations.append(operation)
             restored_terms.add(term)
 
-    edited_ontology = Ontology(edited.serialize(format='turtle'))
     annotation_removals = []
     annotation_additions = []
     for term in [*term_order, *sorted(set(base_declarations) & set(edited_declarations), key=str)]:
@@ -1436,8 +1446,9 @@ def canonical_turtle_diff(base_turtle: str, edited_turtle: str, *,
         operations.sort(key=lambda operation: (
             2 if operation['action'] == 'retire_term' else
             0 if operation['action'].startswith('remove_') else 1))
-    candidate = apply_operations(base_turtle, operations)
-    if not isomorphic(_graph(candidate), edited):
+    candidate = Ontology.from_graph(base)
+    _apply_operations(candidate, operations)
+    if not isomorphic(candidate.graph, edited):
         raise ValueError('Turtle diff 包含无法安全编译的复杂 RDF 变更')
     return operations
 

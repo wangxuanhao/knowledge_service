@@ -77,7 +77,7 @@ class DraftReviewPublishMixin:
         })
 
     # 把获准的本体操作与来源影响统一纳入发布计划，提交时可一起验证和落库。
-    def _publication_effect_plan(self, project_id, draft, turtle, approved,
+    def _publication_effect_plan(self, project_id, draft, ontology, approved,
                                  operation_rows=None):
         context = draft.get('source_context') or {}
         direct_effect = context.get('publication_effects')
@@ -91,12 +91,12 @@ class DraftReviewPublishMixin:
                 operations = self._active_operations(project_id, draft['id'])
             else:
                 history, operations = operation_rows
-            dependencies = ApprovedDependencies(history, operations, approved, turtle)
-            return composite_plan(self, project_id, draft, turtle, approved,
+            dependencies = ApprovedDependencies(history, operations, approved, ontology)
+            return composite_plan(self, project_id, draft, ontology, approved,
                                   dependencies=dependencies)
-        return self._single_publication_effect_plan(project_id, draft, turtle, approved)
+        return self._single_publication_effect_plan(project_id, draft, ontology, approved)
 
-    def _single_publication_effect_plan(self, project_id, draft, turtle, approved, *,
+    def _single_publication_effect_plan(self, project_id, draft, ontology, approved, *,
                                         dependencies=None, discovery_run=None,
                                         existing_records=None):
         """Freeze service-owned source effects for the repository transaction.
@@ -139,7 +139,7 @@ class DraftReviewPublishMixin:
                 active_operations = self._active_operations(project_id, draft['id'])
                 operation_history = self._history(project_id, draft['id'])[0]
                 dependencies = ApprovedDependencies(operation_history, active_operations,
-                                                    approved, turtle)
+                                                    approved, ontology)
             initial_ids = {
                 outcome['candidate_id']
                 for outcome in run.get('initial_candidate_outcomes') or []}
@@ -263,7 +263,7 @@ class DraftReviewPublishMixin:
                     'fingerprint': _fingerprint(record) if record else None,
                 })
             result = revalidation_from_records(
-                records, document, candidate, Ontology(turtle),
+                records, document, candidate, ontology,
                 '__PUBLISHED_ONTOLOGY_ID__', proposal)
             result = json.loads(_canonical_json(result))
             revised_candidate = next(
@@ -364,6 +364,7 @@ class DraftReviewPublishMixin:
             raise ValidationFailed(
                 'approved operation subset failed validation',
                 details={'reason': str(exc)}) from exc
+        approved_ontology = Ontology(approved_turtle)
         request = {
             'project_id': project_id, 'draft': draft,
             'draft_id': draft_id, 'expected_revision': expected_revision,
@@ -372,7 +373,7 @@ class DraftReviewPublishMixin:
             'validation_report': report, 'operations': approved,
             'decisions': [decisions[row['id']] for row in approved],
             'turtle': approved_turtle,
-            'summary': Ontology(approved_turtle).summary(),
+            'summary': approved_ontology.summary(),
             'reuse_version': is_annotation_only(approved),
             'acknowledged_warning_codes': sorted(
                 set(acknowledged_warning_codes or [])),
@@ -380,7 +381,7 @@ class DraftReviewPublishMixin:
             'note': note,
         }
         request['source_effect_plan'] = self._publication_effect_plan(
-            project_id, draft, approved_turtle, approved, (history, operations))
+            project_id, draft, approved_ontology, approved, (history, operations))
         request['client_request_hash'] = self._client_publish_hash(
             project_id, draft_id, expected_revision, expected_ontology_id,
             validation_fingerprint, acknowledged_warning_codes,

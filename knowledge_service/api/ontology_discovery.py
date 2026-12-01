@@ -73,10 +73,11 @@ def install(app, service):
     @router.post('/add-selection')
     def add_selection(p: str, request: ConfirmSelectionRequest, http_request: HttpRequest,
                       view: Literal['full', 'receipt'] = 'full'):
+        receipt_only = view == 'receipt'
         result = intake.add(p, request.model_dump(), actor=audit_actor(http_request),
                             actor_identity=audit_identity(http_request)['id'],
-                            compact_response=True)
-        return intake_receipt_response(result) if view == 'receipt' else result
+                            compact_response=True, receipt_only=receipt_only)
+        return intake_receipt_response(result) if receipt_only else result
 
     # 当所选候选都能映射到已发布术语时，复核预演快照并校验合并后的事实约束，通过后写入或复用正式事实。
     # 术语仍使用原正式本体版本。响应记录写入、复用、跳过数量和后台索引任务，适合无需调整结构的选择。

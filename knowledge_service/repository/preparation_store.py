@@ -70,6 +70,13 @@ class PreparationStore:
     def put_file(self,identifier,session,data):
         self.db.execute('INSERT INTO preparation_files(id,session_id,content) VALUES (?,?,?)',(identifier,session,data))
 
+    def require_file(self, identifier, session):
+        with self._read_transaction():
+            row = self.db.execute('SELECT 1 FROM preparation_files WHERE id=? AND session_id=?',
+                                  (identifier, session)).fetchone()
+            if row is None:
+                raise KeyError('staged bytes expired')
+
     def file(self,identifier):
         with self._read_transaction():
             # bytea in text mode doubles the payload with hexadecimal encoding.

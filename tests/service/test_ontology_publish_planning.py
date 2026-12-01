@@ -4,11 +4,13 @@ from contextlib import contextmanager
 import pytest
 
 from knowledge_service.repository import Repository
+from knowledge_service.services.ontology import Ontology
 from knowledge_service.services.ontology_drafts import OntologyDrafts
 from knowledge_service.services.ontology_drafts_review import (
     DraftReviewPublishMixin,
 )
 from knowledge_service.services.ontology_operations import operation_fingerprint
+from knowledge_service.services import ontology_intake_publication
 
 
 BASE = '''
@@ -121,6 +123,29 @@ def test_all_approved_preflight_uses_one_history_and_validated_overlay(monkeypat
         'validation-fingerprint', [], 'once', 'publisher', 'one history')
     assert calls == [('project-1', 'draft-1')]
     assert plan['turtle'] == BASE
+
+
+def test_intake_preflight_uses_one_approved_graph_for_summary_and_dependencies(monkeypatch):
+    planner = PublishPlanner()
+    planner.store.draft['source_context']['intake_bindings'] = [{'discovery_run_id': 'run-1'}]
+    monkeypatch.setattr(planner, '_publication_effect_plan',
+        DraftReviewPublishMixin._publication_effect_plan.__get__(planner))
+    summarized = []
+    summary = Ontology.summary
+
+    def record_summary(ontology):
+        summarized.append(ontology)
+        return summary(ontology)
+
+    def record_dependencies(*args, dependencies):
+        assert summarized == [dependencies.ontology]
+        return {'kind': 'composite'}
+
+    monkeypatch.setattr(Ontology, 'summary', record_summary)
+    monkeypatch.setattr(ontology_intake_publication, 'composite_plan', record_dependencies)
+    plan = planner.publish_preflight('project-1', 'draft-1', 4, 'ontology-1',
+        'validation-fingerprint', [], 'once', 'publisher', 'reuse approved graph')
+    assert plan['source_effect_plan']['kind'] == 'composite'
 
 
 @pytest.mark.parametrize(('field', 'tampered'), [

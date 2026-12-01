@@ -13,7 +13,7 @@ import json
 
 from ..domain.formal_facts import (
     FORMAL_OPERATIONS, PUBLICATION_RELEASE, SOURCE_METADATA, canonical_attribute_key,
-    canonical_relation_key, manual_assertion_id, typed_value_identity)
+    canonical_relation_key, manual_assertion_candidates, typed_value_identity)
 from ..utils.assertions import ALLOWED_TRANSITIONS, occurrence_id
 from .ontology import Ontology, UnknownOntologyTerm
 from ..domain.entity_identity import (IdentityPolicy, IdentityResolutionStale, compatible_identity,
@@ -208,9 +208,11 @@ class _Planner:
                 self.snapshot['storage_namespace'], document_version_id, chunk_id,
                 record['kind'], ordinal, raw_terms)
         else:
-            assertion_id = manual_assertion_id(
+            scoped_id, legacy_id = manual_assertion_candidates(
                 self.snapshot['storage_namespace'], self.operation, record,
-                expected_version)
+                expected_version, project_id=self.snapshot['project_id'])
+            assertion_id = (legacy_id if scoped_id not in self.assertions and legacy_id in self.assertions
+                            else scoped_id)
         return {
             'id': assertion_id, 'kind': record['kind'],
             'document_id': record.get('source_id'),

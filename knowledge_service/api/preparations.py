@@ -11,7 +11,6 @@ from pydantic import Field,model_validator
 from ..models import Request
 from ..services.preparations import Preparations,PreparationConflict
 from ..services.preparation_runner import PreparationRunner
-from ..bootstrap import render_pdf_page
 from .audit_identity import audit_identity
 
 # 准备会话相当于私人的待入库清单。defaults 为随后上传的文件提供初始选项，可按文件覆盖。
@@ -189,8 +188,7 @@ def install(app,service):
     @router.get('/{identifier}/items/{item_id}/attachments/{attachment_id}/pdf-preview')
     def attachment_page(p: str, identifier: str, item_id: str, attachment_id: int,
                         http: HttpRequest, page: int = Query(default=1, ge=1, le=10_000)):
-        pdf = invoke(operations.pdf_attachment, p, identifier, owner(http), item_id, attachment_id)
-        return invoke(render_pdf_page, pdf['data'], page)
+        return invoke(operations.pdf_attachment_page, p, identifier, owner(http), item_id, attachment_id, page)
 
     # 把已经检查的原件、解析结果和入库选项交给后台入库批次。校验文件配置、切片、会话设置及来源版本，锁定用户确认的版本。
     # 发现同内容资料时，调用方须明确哪些文件要作为独立资料。相同幂等键和请求可取回原批次，避免因重发重复入库。

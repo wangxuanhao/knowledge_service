@@ -25,6 +25,7 @@ from ..repository.preparation_store import PreparationStore,encoded
 from ..integrations.document_package import SingleDocumentPackageReader
 from ..integrations.document_attachments import PdfAttachments
 from ..integrations.markdown_parser import parse_markdown
+from ..integrations.pdf_preview import render_immutable_pdf_page
 
 LOG = logging.getLogger(__name__)
 
@@ -591,6 +592,20 @@ class Preparations:
             else:
                 primary, members, pdfs = index
             return pdfs.read(attachment_id, archive, primary, members)
+
+    def pdf_attachment_page(self, project, identifier, owner, item_id, attachment_id, page):
+        with self.service.repository.independent_read_view() as reader:
+            reader.get_project(project)
+            store = PreparationStore(reader)
+            item = self.item(store.get(project, identifier, owner), item_id)
+            if Path(item['original_name']).suffix.lower() != '.zip':
+                raise KeyError('PDF attachment is unavailable')
+            store.require_file(item_id, identifier)
+        # Staged bytes are immutable. Each cache hit still checks ownership,
+        # session expiry and the existence of that particular staged file.
+        archive_attachment = ('prepared-zip', identifier, item_id, item['file_sha256'], attachment_id)
+        return render_immutable_pdf_page(archive_attachment, page,
+            lambda: self.pdf_attachment(project, identifier, owner, item_id, attachment_id)['data'])
 
     @project_operation(LOG, '发布已准备资料')
     # 提交时同时核对配置、条目和解析结果版本，以免发布用户尚未检查的新结果。

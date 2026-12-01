@@ -381,16 +381,10 @@ class OntologyDrafts(
             })
         return snapshots
 
-    def _authoritative_evidence(self, draft, command):
-        requested = command.get('evidence_refs', command.get('evidence'))
-        if requested is not None and (
-                not isinstance(requested, list)
-                or not all(isinstance(item, str) and item.strip()
-                           for item in requested)):
-            raise ValueError('evidence_refs must be a list of non-empty strings')
+    def _source_evidence_index(self, draft):
         if draft['source_kind'] not in {
                 'discovery', 'candidate', 'import', 'turtle'}:
-            return list(dict.fromkeys(requested or []))
+            return {}
 
         context = draft.get('source_context') or {}
         authoritative = []
@@ -415,15 +409,29 @@ class OntologyDrafts(
                 value if ':' in str(value) else f'{prefix}:{value}'
                 for value in values)
         authoritative.extend(context.get('evidence_refs') or [])
-        authoritative = list(dict.fromkeys(authoritative))
+        return dict.fromkeys(authoritative)
+
+    def _authoritative_evidence(self, draft, command, *, _source_index=None):
+        requested = command.get('evidence_refs', command.get('evidence'))
+        if requested is not None and (
+                not isinstance(requested, list)
+                or not all(isinstance(item, str) and item.strip()
+                           for item in requested)):
+            raise ValueError('evidence_refs must be a list of non-empty strings')
+        if draft['source_kind'] not in {
+                'discovery', 'candidate', 'import', 'turtle'}:
+            return list(dict.fromkeys(requested or []))
+
+        authoritative = self._source_evidence_index(draft) if _source_index is None else _source_index
         if requested is not None:
-            forged = sorted(set(requested) - set(authoritative))
+            requested = list(dict.fromkeys(requested))
+            forged = sorted(reference for reference in requested if reference not in authoritative)
             if forged:
                 raise ValueError(
                     'evidence_refs are not present in the frozen source snapshot: '
                     + ', '.join(forged))
-            return list(dict.fromkeys(requested))
-        return authoritative
+            return requested
+        return list(authoritative)
 
     @staticmethod
     def _document_evidence_ref(reference):
