@@ -26,18 +26,27 @@ class OCR:
             block_end_char=len(text), payload={})], metadata=dict(source_kind='image_ocr'))]
 
 
-def ingest(markdown):
+def ingest(markdown, dimensions=(), *, skip_small_icons=False, progress=None, saved_ocr=None):
     parsed = parse_markdown(markdown, 'source-version')
     assets = [dict(id=str(index), kind='local', status='available',
         original_path=ref.get('path', ref['url']), resolved_path='',
         source_start_line=ref['source_start_line'], source_end_line=ref['source_end_line'],
         provenance=dict(source_image_ordinal=index)) for index, ref in enumerate(parsed['images'])]
+    for asset, (width, height) in zip(assets, dimensions):
+        asset.update(width=width, height=height)
+    saved_ocr = saved_ocr or {}
+    for asset in assets:
+        if run := saved_ocr.get(asset['id']):
+            asset['status'] = 'completed' if run['status'] == 'completed' else 'needs_attention'
     source = dict(id='source-version', source_text=markdown, blocks=parsed['blocks'], assets=assets)
     ocr = OCR()
     options = UploadOptions(title='Rule', extraction_mode='documents',
                             chunk_size=100, chunk_overlap=0).model_dump()
-    chunks, text, warnings = prepare_source_ingest(SimpleNamespace(image_ocr=ocr),
-                                                   'project', source, options)
+    sources = SimpleNamespace(image_ocr=ocr,
+                              ocr=lambda project, version, asset: {'run': saved_ocr.get(asset)})
+    chunks, text, warnings = prepare_source_ingest(sources,
+                                                   'project', source, options,
+                                                   skip_small_icons=skip_small_icons, progress=progress)
     return source, ocr, chunks, text, warnings
 
 
@@ -72,6 +81,46 @@ def test_same_line_repeated_media_processes_each_occurrence_at_its_own_position(
     assert text.index('first') < text.index('recognized-0') < text.index('middle')
     assert text.index('middle') < text.index('recognized-1') < text.index('last')
     assert ocr.calls == ['0', '1']
+    assert_mapped_text(source, chunks, text)
+
+
+def test_body_ingest_skips_tiny_icons_before_ocr_but_keeps_the_assets():
+    progress_events = []
+    source, ocr, chunks, text, warnings = ingest(
+        'before ![](a.png) ![](b.png) ![](long.png) ![](normal.png) after',
+        dimensions=[(17, 14), (58, 20), (65, 28), (29, 29)], skip_small_icons=True,
+        progress=lambda: progress_events.append('ocr'))
+
+    assert ocr.calls == ['2', '3']
+    assert progress_events == ['ocr', 'ocr']
+    assert len(source['assets']) == 4
+    assert all(asset['status'] == 'available' for asset in source['assets'])
+    assert 'before' in text and 'after' in text
+    assert 'recognized-0' not in text and 'recognized-1' not in text
+    assert warnings[0]['code'] == 'ocr_skipped_small_icons' and warnings[0]['count'] == 2
+    assert_mapped_text(source, chunks, text)
+
+
+def test_tiny_image_still_uses_ocr_when_it_is_the_only_content():
+    _, ocr, _, text, warnings = ingest('![](only.png)', dimensions=[(17, 14)], skip_small_icons=True)
+    assert ocr.calls == ['0']
+    assert 'recognized-0' in text
+    assert not warnings
+
+
+def test_resumed_ingest_skips_tiny_ocr_failures_and_preserves_saved_text():
+    saved = {
+        '0': {'status': 'failed', 'error_code': 'ocr_low_confidence', 'blocks': []},
+        '1': {'status': 'partial', 'blocks': [{'id': 'old-1', 'normalized_text': 'previous partial'}]},
+        '2': {'status': 'completed', 'blocks': [{'id': 'old-2', 'normalized_text': 'previous complete'}]},
+    }
+    source, ocr, chunks, text, warnings = ingest(
+        'before ![](failed.png) ![](partial.png) ![](complete.png) after',
+        dimensions=[(11, 6), (45, 20), (58, 20)], skip_small_icons=True, saved_ocr=saved)
+
+    assert ocr.calls == []
+    assert 'previous partial' in text and 'previous complete' in text
+    assert warnings[0]['code'] == 'ocr_skipped_small_icons' and warnings[0]['count'] == 1
     assert_mapped_text(source, chunks, text)
 
 

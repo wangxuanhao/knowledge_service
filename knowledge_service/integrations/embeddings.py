@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+from math import isfinite
 from pathlib import Path
 
 import httpx
@@ -19,6 +20,23 @@ class EmbeddingDimensionConfigurationError(ValueError):
 
 class EmbeddingDimensionMismatch(RuntimeError):
     """模型权重的实际输出维度与轻量配置声明不一致。"""
+
+
+class _EmbeddingProviderUnavailable(RuntimeError):
+    """A remote failure for which an explicitly enabled fallback can recover."""
+
+
+def _validate_vectors(vectors, count, dimension):
+    if len(vectors) != count:
+        raise ValueError('embedding 返回的向量数量不正确')
+    for vector in vectors:
+        if not isinstance(vector, (list, tuple)):
+            raise ValueError('embedding 返回了无效向量')
+        if dimension is not None and len(vector) != dimension:
+            raise EmbeddingDimensionMismatch(
+                f'embedding 配置声明 {dimension} 维，实际向量 {len(vector)} 维；拒绝继续。')
+        if any(type(value) not in (int, float) or not isfinite(value) for value in vector):
+            raise ValueError('embedding 返回了无效向量')
 
 
 def _positive_dimension(value):
@@ -247,6 +265,7 @@ class LocalEncoder:
 
 class RemoteEncoder:
     semantic = True
+    _fallback_retry_seconds = 30
 
     def __init__(self):
         self.url = os.environ.get('KG_EMBEDDING_BASE_URL', '').rstrip('/')
@@ -265,14 +284,42 @@ class RemoteEncoder:
         else:
             self.dimension = None
             self.dimension_source = 'unavailable'
+        self._local_fallback = None
+        self._retry_remote_at = 0.0
+        if os.environ.get('KG_EMBEDDING_LOCAL_FALLBACK', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+            # Explicit opt-in asserts that the local model shares the remote vector space.
+            local = _configured_local_encoder()
+            if self.dimension is None or local.dimension != self.dimension:
+                raise EmbeddingDimensionConfigurationError(
+                    '启用本地 embedding 回退时，远程声明维度必须与本地模型维度一致。')
+            self._local_fallback = local
 
     def encode(self, texts):
         try:
-            output = self._encode_request(texts)
+            output = self._encode_with_fallback(texts)
         except Exception:
             self.runtime_ready = False
             raise
         self.runtime_ready = bool(output) and self.dimension is not None
+        return output
+
+    # 仅在允许回退的远程故障发生时使用本地编码器，返回前仍校验向量的数量和维度。
+    def _encode_with_fallback(self, texts):
+        local = self._local_fallback
+        if local is None:
+            return self._encode_request(texts)
+        if time.monotonic() >= self._retry_remote_at:
+            try:
+                return self._encode_request(texts)
+            except (_EmbeddingProviderUnavailable, EmbeddingDimensionMismatch) as exc:
+                self._retry_remote_at = time.monotonic() + self._fallback_retry_seconds
+                cause = exc.__cause__
+                reason = (f'HTTP {cause.response.status_code}' if isinstance(cause, httpx.HTTPStatusError)
+                          else type(cause or exc).__name__)
+                logging.getLogger('knowledge_service.embedding').warning(
+                    '远程 embedding 请求失败（%s），暂用本地模型。', reason)
+        output = local.encode(texts)
+        _validate_vectors(output, len(texts), self.dimension)
         return output
 
     def _encode_request(self, texts):
@@ -284,30 +331,34 @@ class RemoteEncoder:
                                        json={'model': self.model, 'input': texts})
                 response.raise_for_status()
                 data = sorted(response.json()['data'], key=lambda row: row['index'])
-                if len(data) != len(texts):
-                    raise RuntimeError('embedding 提供商返回的向量数量不正确')
+                if any(type(row['index']) is not int or row['index'] != index
+                       for index, row in enumerate(data)):
+                    raise ValueError('embedding 提供商返回的向量索引不正确')
                 output = [row['embedding'] for row in data]
-                if self.dimension is not None:
-                    for vector in output:
-                        if len(vector) != self.dimension:
-                            raise EmbeddingDimensionMismatch(
-                                f'embedding 配置声明 {self.dimension} 维，实际向量 {len(vector)} 维；拒绝继续。')
+                _validate_vectors(output, len(texts), self.dimension)
                 return output
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError) as exc:
             # 保留底层原因（经 redact 脱敏）：只报异常类型会让「模型名不存在」
             # 这类可自愈的配置错误看起来和网络故障一样，无法自查。
-            raise RuntimeError(f'embedding 提供商不可用或返回无效响应：{redact(exc)}') from exc
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            unavailable = status is None or status in {401, 402, 403, 408, 429} or 500 <= status < 600
+            error = _EmbeddingProviderUnavailable if unavailable else RuntimeError
+            raise error(f'embedding 提供商不可用或返回无效响应：{redact(exc)}') from exc
+
+
+def _configured_local_encoder():
+    root = Path(__file__).resolve().parents[2] / 'data' / 'model'
+    default = root / 'embedding' / 'bge-m3'
+    if not default.is_dir():
+        default = root
+    return LocalEncoder(os.environ.get('KG_EMBEDDING_PATH', str(default)),
+                        identity=os.environ.get('KG_EMBEDDING_IDENTITY') or None)
 
 
 def configured_encoder():
     backend = os.environ.get('KG_EMBEDDING_BACKEND', 'local')
     if backend == 'local':
-        root = Path(__file__).resolve().parents[2] / 'data' / 'model'
-        default = root / 'embedding' / 'bge-m3'
-        if not default.is_dir():
-            default = root
-        return LocalEncoder(os.environ.get('KG_EMBEDDING_PATH', str(default)),
-                            identity=os.environ.get('KG_EMBEDDING_IDENTITY') or None)
+        return _configured_local_encoder()
     if backend == 'openai':
         return RemoteEncoder()
     if backend == 'demo':

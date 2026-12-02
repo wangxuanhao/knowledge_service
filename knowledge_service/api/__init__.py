@@ -346,6 +346,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     install_users(app, users=users)
     from .llm_models import register as register_llm_models
     register_llm_models(app, service.llm_models)
+    from .model_runtime import register as register_model_runtime
+    register_model_runtime(app, ROOT / '.env')
 
     # 工作台入口和本地脚本、样式要求客户端重新验证缓存。这样即使打开了旧标签页，下次请求也能检查部署后的资源版本。
     @app.middleware('http')

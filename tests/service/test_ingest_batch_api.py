@@ -1,6 +1,5 @@
 from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
-from source_test_images import png
 
 def test_change_batch_concurrency_preserves_leases_and_survives_resume(tmp_path, monkeypatch):
     from knowledge_service.integrations.embeddings import HashingEncoder
@@ -128,6 +127,7 @@ def test_batch_item_summary_preserves_legacy_links_without_full_result(tmp_path)
 
 def test_zip_documents_ocr_spans_and_package_are_fixed(tmp_path):
     import io,zipfile,time
+    from PIL import Image
     from knowledge_service.integrations.embeddings import HashingEncoder
     app=create_app(tmp_path/'zip.sqlite',encoder=HashingEncoder())
     class OCR:
@@ -139,10 +139,13 @@ def test_zip_documents_ocr_spans_and_package_are_fixed(tmp_path):
                 'blocks':[{'text':'图片安全规则','normalized_text':'图片安全规则','confidence':.99,
                     'x':.1,'y':.1,'width':.5,'height':.3,'page_or_frame':1}]}
     fake=OCR();app.state.source_documents.image_ocr.adapter=fake
+    # Use an illustration larger than the decorative icon threshold.
+    illustration = io.BytesIO()
+    Image.new('RGB', (160, 80), 'red').save(illustration, format='PNG')
     buffer=io.BytesIO()
     with zipfile.ZipFile(buffer,'w') as archive:
         archive.writestr('a.md','# First\n\n![rule](assets/x.png)')
-        archive.writestr('assets/x.png',png())
+        archive.writestr('assets/x.png',illustration.getvalue())
     raw=buffer.getvalue()
     with TestClient(app) as client:
         project=client.post('/api/projects',json={'name':'zip','ontology_mode':'documents'}).json()['id']

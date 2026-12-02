@@ -39,6 +39,7 @@ aside [data-tab="llm-models"][hidden]{display:none!important}
 .llm-dialog::backdrop{background:rgba(18,50,50,.3)}
 .llm-form{display:grid;gap:16px;margin-top:20px}
 .llm-field{display:grid;gap:6px;font-size:13px;font-weight:500;margin:0}
-.llm-field input{width:100%;min-width:0;height:40px;margin:0;padding:8px 11px;box-sizing:border-box;border:1px solid var(--ks-line-strong,#bed0d0);border-radius:6px;background:var(--ks-surface,#fff);color:var(--ks-ink,#124242);font:inherit;box-shadow:none}
+.llm-field[hidden]{display:none}
+.llm-field :is(input,select){width:100%;min-width:0;height:40px;margin:0;padding:8px 11px;box-sizing:border-box;border:1px solid var(--ks-line-strong,#bed0d0);border-radius:6px;background:var(--ks-surface,#fff);color:var(--ks-ink,#124242);font:inherit;box-shadow:none}
 .llm-dialog-actions{justify-content:flex-end;margin-top:6px;padding-top:16px;border-top:1px solid var(--ks-line,#d5e4e4)}
 @media(max-width:720px){.llm-page{padding:16px}.llm-profile{align-items:flex-start;flex-direction:column}.llm-head{gap:10px}.llm-actions{width:100%}.llm-actions button{flex:1}.llm-dialog{padding:20px}.llm-head .llm-sub{max-width:34ch}}

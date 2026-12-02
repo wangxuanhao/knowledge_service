@@ -184,7 +184,8 @@ class DocumentIngestRunner:
             from .source_ingest import prepare_source_ingest
             with log_operation(LOG, '准备可检索正文和切片'):
                 chunks,text,warnings=prepare_source_ingest(self.sources,item['project_id'],source,options,
-                    ocr_semaphore=self.ocr_semaphore, progress=lambda:self.store.update_progress(
+                    ocr_semaphore=self.ocr_semaphore, skip_small_icons=options.get('extraction_mode')=='documents',
+                    progress=lambda:self.store.update_progress(
                         item['id'], owner, item['lease_token'], stage='ocr', progress=max(item.get('progress') or 0, 8)))
         LOG.debug('摄取资料就绪 · 切片数=%d 字符数=%d 警告数=%d 复用准备结果=%s',
                   len(chunks or ()), len(text or ''), len(warnings or ()), bool(prepared))

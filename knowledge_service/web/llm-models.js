@@ -2,6 +2,8 @@
 (function(){
 'use strict';
 const destination='llm-models',endpoint='/api/llm-models';
+const runtimeEndpoint='/api/model-runtime';
+const runtimeLabels={embedding:'向量化','image-ocr':'图片 OCR'};
 let ready=false,host=null,list=null,summary=null,message=null,count=null,busy=false,serial=0,dismissDialog=null;
 const gate=Promise.resolve(window.__authReady).then(()=>{ready=true;syncNavigation();});
 function canAccess(){return ready&&!!window.Auth&&(window.Auth.isSuperAdmin()||(!window.Auth.user()&&window.Auth.isAdmin()));}
@@ -14,7 +16,7 @@ async function request(path,method='GET',payload){
  if(!canAccess())throw Error('仅超级管理员可管理模型');
  let response;try{response=await window.fetch(path,{method,...(payload?{headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})});}catch{throw Error('无法连接知识服务，请检查网络后重试。');}
  let data;try{data=await response.json();}catch{throw Error('服务返回了无法解析的数据，请重试。');}
- if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'模型操作失败（HTTP '+response.status+'）');
+ if(!response.ok){const error=Error(typeof data.detail==='string'?data.detail:'模型操作失败（HTTP '+response.status+'）');error.status=response.status;throw error;}
  return data;
 }
 async function open(){
@@ -24,8 +26,92 @@ async function open(){
  const page=node('section','llm-page');summary=node('section','llm-active');summary.setAttribute('aria-label','当前默认模型');
  message=node('p','llm-flash');message.setAttribute('aria-live','polite');
  const listHead=node('div','llm-list-head');count=node('span','llm-sub');listHead.append(node('h2','','已保存模型'),count,button('刷新',()=>load()),button('新增模型',()=>edit(),false));
- list=node('div','llm-list');page.append(summary,message,listHead,list,node('p','llm-note','默认模型适用于平台的抽取、问答与本体建议。切换后，新操作使用新配置，进行中的任务继续使用启动时的模型。'));host.replaceChildren(page);
+ list=node('div','llm-list');page.append(summary,message,listHead,list,node('p','llm-note','默认模型适用于平台的抽取、问答与本体建议。切换后，新操作使用新配置，进行中的任务继续使用启动时的模型。'),runtimeSection());host.replaceChildren(page);
  await load();
+}
+// 文档处理提供方和问答模型列表分别配置。提供方入口沿用平台管理页的权限与反馈。
+function runtimeSection(){
+ const section=node('section'),heading=node('div','llm-list-head'),items=node('div','llm-list');
+ heading.append(node('h2','','资料处理模型'));
+ for(const [kind,label] of Object.entries(runtimeLabels)){
+  const row=node('div','llm-profile'),actions=node('div','llm-actions');
+  actions.append(button('配置'+label,()=>editRuntime(kind)));
+  row.append(node('h4','',label),actions);items.append(row);
+ }
+ section.append(heading,items);return section;
+}
+async function editRuntime(kind){
+ if(busy||!canAccess())return;
+ const previous=document.activeElement,path=runtimeEndpoint+'/'+kind,isEmbedding=kind==='embedding';
+ dismissDialog?.();setBusy(true);
+ let config;
+ try{config=await request(path);}
+ catch(error){flash(error.status===404?'服务下次启动后可配置资料处理模型。':error.message,'error');return;}
+ finally{setBusy(false);}
+ if(!canAccess())return;
+ const dialog=node('dialog','llm-dialog'),title=node('h2','','配置'+runtimeLabels[kind]);
+ title.id='runtime-model-title';dialog.setAttribute('aria-labelledby',title.id);
+ const help=node('p','llm-sub','保存到服务端 .env，下次启动服务时生效。');
+ const status=node('p','llm-flash');status.setAttribute('role','status');
+ const form=node('form','llm-form'),backend=node('select');backend.name='backend';
+ for(const [value,text] of [['local','本地'],['external','外部接口']]){
+  const option=node('option','',text);option.value=value;backend.append(option);
+ }
+ backend.value=config.backend==='external'?'external':'local';
+ const backendLabel=node('label','llm-field','运行方式');backendLabel.append(backend);form.append(backendLabel);
+ const fields={},remoteFields=[];
+ let protocol=null;
+ if(!isEmbedding){
+  const wrap=node('label','llm-field','接口协议');protocol=node('select');protocol.name='protocol';
+  for(const [value,text] of [['blocks','OCR 文字块接口'],['deepseek-chat','DeepSeek-OCR 对话接口']]){
+   const option=node('option','',text);option.value=value;protocol.append(option);
+  }
+  protocol.value=config.protocol==='deepseek-chat'?'deepseek-chat':'blocks';
+  wrap.append(protocol);form.append(wrap);remoteFields.push(wrap);
+ }
+ const definitions=[['url',isEmbedding?'Base URL':'识别接口地址','url',isEmbedding?'https://api.example.com/v1':'https://ocr.example.com/recognize'],
+  ['model',isEmbedding?'模型名':'模型名（可选）','text',''],
+  ['api_key','API key','password',config.has_api_key?'留空保留已保存密钥':'']];
+ if(isEmbedding)definitions.splice(2,0,['dimension','向量维度','number','例如 1024']);
+ for(const [name,label,type,placeholder] of definitions){
+  const wrap=node('label','llm-field',label),input=node('input');input.name=name;input.type=type;input.placeholder=placeholder;
+  input.autocomplete=type==='password'?'new-password':'off';
+  input.value=name==='api_key'?'':String(config[name]??'');
+  if(name==='dimension'){input.min='1';input.max='65536';input.step='1';}
+  wrap.append(input);form.append(wrap);fields[name]=input;remoteFields.push(wrap);
+ }
+ const syncFields=()=>{
+  const external=backend.value==='external';
+  remoteFields.forEach(wrap=>{wrap.hidden=!external;});
+  if(protocol){
+   protocol.disabled=!external;
+   fields.url.placeholder=protocol.value==='deepseek-chat'?'https://api.example.com/v1/chat/completions':'https://ocr.example.com/recognize';
+  }
+  for(const [name,input] of Object.entries(fields)){
+   input.disabled=!external;input.required=external&&(name==='url'||(isEmbedding&&name!=='api_key'));
+  }
+ };
+ backend.onchange=syncFields;if(protocol)protocol.onchange=syncFields;syncFields();
+ const actions=node('div','llm-dialog-actions'),save=button('保存配置',null,false);save.type='submit';
+ actions.append(button('取消',()=>dialog.close()),save);form.append(actions);dialog.append(title,help,status,form);document.body.append(dialog);
+ const dismiss=()=>dialog.close();dismissDialog=dismiss;
+ dialog.addEventListener('close',()=>{fields.api_key.value='';dialog.remove();if(dismissDialog===dismiss)dismissDialog=null;previous?.focus();});
+ dialog.addEventListener('cancel',event=>{event.preventDefault();dismiss();});
+ form.onsubmit=async event=>{
+  event.preventDefault();if(save.disabled||!canAccess())return;
+  const payload={backend:backend.value};
+  if(backend.value==='external'){
+   payload.url=fields.url.value.trim();payload.model=fields.model.value.trim();payload.api_key=fields.api_key.value;
+   if(isEmbedding)payload.dimension=Number(fields.dimension.value);
+   else payload.protocol=protocol.value;
+  }
+  save.disabled=true;status.textContent='正在保存…';
+  const pending=request(path,'PATCH',payload);fields.api_key.value='';delete payload.api_key;
+  try{await pending;dismiss();flash(runtimeLabels[kind]+'配置已保存，下次启动服务时生效。','success');}
+  catch(error){status.className='llm-flash is-error';status.setAttribute('role','alert');status.textContent=error.message;}
+  finally{save.disabled=false;}
+ };
+ dialog.showModal();backend.focus();
 }
 async function load(){
  const ticket=++serial;setBusy(true);count.textContent='正在读取…';list.replaceChildren(node('p','llm-empty','正在读取模型配置…'));

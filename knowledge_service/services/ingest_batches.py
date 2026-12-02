@@ -35,8 +35,8 @@ def capabilities():
         markdown_package=package_enabled,source_reader=_flag('KNOWLEDGE_INGEST_SOURCE_READER'))
 
 def _ocr_available():
-    from ..integrations.image_ocr import RapidOCRAdapter
-    return RapidOCRAdapter().available()
+    from ..integrations.image_ocr import image_ocr_adapter
+    return image_ocr_adapter().available()
 
 def _asr_available():
     from ..integrations.video_asr import FunASRAdapter

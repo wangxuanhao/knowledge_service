@@ -58,6 +58,27 @@ test('failed saves show server detail and clear the password; cancel clears it t
  await env.dialog().all().find(x=>x.tagName==='form').onsubmit({preventDefault(){}});assert.match(env.dialog().textContent,/模型地址不可用/);assert.equal(env.field('api_key').value,'');
  const key=env.field('api_key');key.value='another-secret';env.button('取消').onclick();assert.equal(key.value,'');assert.equal(env.dialog(),undefined);
 });
+test('model management edits embedding and image OCR endpoints with masked credentials',async()=>{
+ const env=setup('superadmin',url=>url.startsWith('/api/model-runtime/')?
+  {backend:'external',url:'https://configured.example/ocr',model:'existing',dimension:1024,has_api_key:true,protocol:'deepseek-chat'}:
+  {items:[],active:null,environment_available:false});
+ await env.window.LLMModels.open();
+ await env.button('配置图片 OCR').onclick();
+ assert.equal(env.calls[1].url,'/api/model-runtime/image-ocr');
+ assert.equal(env.field('url').value,'https://configured.example/ocr');
+ assert.equal(env.field('protocol').value,'deepseek-chat');
+ assert.equal(env.field('api_key').type,'password');
+ assert.equal(env.field('api_key').value,'');
+ env.field('url').value='https://updated.example/recognize';
+ await env.dialog().all().find(x=>x.tagName==='form').onsubmit({preventDefault(){}});
+ assert.equal(env.calls[2].method,'PATCH');
+ assert.equal(JSON.parse(env.calls[2].body).url,'https://updated.example/recognize');
+ assert.equal(JSON.parse(env.calls[2].body).protocol,'deepseek-chat');
+ assert.match(env.host.textContent,/下次启动/);
+ await env.button('配置向量化').onclick();
+ assert.equal(env.calls[3].url,'/api/model-runtime/embedding');
+ assert.equal(env.field('dimension').value,'1024');
+});
 test('model page is wired into versioned management navigation',()=>{
  const web=path.resolve(__dirname,'../../knowledge_service/web');const html=fs.readFileSync(path.join(web,'index.html'),'utf8');
  assert.match(html,/<button data-tab="llm-models"[^>]*hidden[^>]*>模型管理<\/button>/);

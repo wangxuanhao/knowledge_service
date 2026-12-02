@@ -1,16 +1,22 @@
-"""Local-only RapidOCR adapter. Validation completes before engine construction."""
+"""Local RapidOCR and remote HTTP adapters for image evidence."""
 # 本地与远程 OCR 统一返回文本、块与坐标，下游无需依赖具体提供方的响应格式。
 import hashlib
 import io
 import json
+import math
 import os
 import threading
-import math
 from copy import deepcopy
-from time import monotonic
 from importlib.metadata import version
+from importlib.util import find_spec
 from pathlib import Path
+from time import monotonic
+
+import httpx
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+from ..core.llm_config import validate_base_url
+from ..core.net import external_client
 from .image_ocr_tiles import (LONG_IMAGE_RATIO, SPARSE_INK_MAX_AREA_RATIO, SPARSE_INK_PADDING,
                               SPARSE_INK_THRESHOLD, merge_tile_blocks, plan_tiles, sparse_ink_crop)
 
@@ -35,7 +41,7 @@ def _file_identity(path):
 class OcrBlock(BaseModel):
     text: str
     normalized_text: str
-    confidence: float = Field(ge=0,le=1,allow_inf_nan=False)
+    confidence: float | None = Field(ge=0,le=1,allow_inf_nan=False)
     x: float = Field(ge=0,le=1,allow_inf_nan=False)
     y: float = Field(ge=0,le=1,allow_inf_nan=False)
     width: float = Field(gt=0,le=1,allow_inf_nan=False)
@@ -62,7 +68,7 @@ class OcrResult(BaseModel):
     engine: str
     engine_version: str
     normalized_text: str
-    average_confidence: float = Field(ge=0,le=1,allow_inf_nan=False)
+    average_confidence: float | None = Field(ge=0,le=1,allow_inf_nan=False)
     languages: list[str]
     configuration_fingerprint: str
     preprocess_fingerprint: str
@@ -77,6 +83,27 @@ class OCRError(RuntimeError):
         self.code = code
         self.partial_result = partial_result
         super().__init__(message)
+
+
+class ExternalOCRError(OCRError):
+    """A provider or provider-configuration failure that permits local fallback."""
+
+
+def _canonical_image(source, max_pixels):
+    from PIL import Image, ImageOps
+
+    if source.format not in {'PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP'}:
+        raise OCRError('ocr_failed', 'Unsupported source image format')
+    if source.width * source.height > max_pixels:
+        raise OCRError('ocr_failed', 'Image pixel limit exceeded')
+    orientation = source.getexif().get(274, 1)
+    with ImageOps.exif_transpose(source) as canonical:
+        if 'A' not in canonical.getbands() and 'transparency' not in canonical.info:
+            return canonical.convert('RGB'), orientation
+        with canonical.convert('RGBA') as rgba:
+            image = Image.new('RGB', rgba.size, 'white')
+            image.paste(rgba, mask=rgba.getchannel('A'))
+    return image, orientation
 
 
 def verify_models(root, manifest_path=MANIFEST):
@@ -100,7 +127,8 @@ class RapidOCRAdapter:
     preprocess_version = 'exif-white-rgb-overlap-tiles-v3'
 
     def __init__(self, model_root=None, config_path=None, max_pixels=40_000_000, max_side=2400,
-                 tile_overlap=None, max_tiles=128, timeout_seconds=180):
+                 tile_overlap=None, max_tiles=128, timeout_seconds=180, *, as_fallback=False):
+        self._as_fallback = as_fallback
         self.model_root = Path(model_root or os.getenv('KG_IMAGE_OCR_MODEL_ROOT', 'data/model/ocr/pp-ocr-v6-small')).resolve()
         self.config_path = config_path or os.getenv('KG_IMAGE_OCR_CONFIG')
         self.max_pixels, self.max_side = max_pixels, max_side
@@ -127,7 +155,7 @@ class RapidOCRAdapter:
             raise OCRError('ocr_engine_unavailable','OCR runtime is not installed') from exc
         if os.getenv('KG_IMAGE_OCR_DEVICE','cpu')!='cpu':
             raise OCRError('ocr_engine_unavailable','This OCR configuration supports CPU only')
-        if os.getenv('KG_IMAGE_OCR_BACKEND','rapidocr')!='rapidocr':
+        if not self._as_fallback and os.getenv('KG_IMAGE_OCR_BACKEND','rapidocr')!='rapidocr':
             raise OCRError('ocr_engine_unavailable','Unsupported image OCR backend')
         if not isinstance(self.max_side,int) or not isinstance(self.max_pixels,int) or self.max_side<1 or self.max_pixels<1:
             raise OCRError('ocr_engine_unavailable','Invalid OCR image limits')
@@ -177,7 +205,7 @@ class RapidOCRAdapter:
                 _file_identity(self.config_path) if self.config_path else None,
                 self.preprocess_fingerprint, self.max_side, self.max_pixels, self.languages,
                 os.getenv('KG_IMAGE_OCR_DEVICE', 'cpu'),
-                os.getenv('KG_IMAGE_OCR_BACKEND', 'rapidocr'))
+                os.getenv('KG_IMAGE_OCR_BACKEND', 'rapidocr'), self._as_fallback)
 
     def available(self):
         global _AVAILABILITY_CACHE
@@ -264,6 +292,8 @@ class RapidOCRAdapter:
             if not isinstance(previous.get('blocks'), list):
                 return None
             blocks = [OcrBlock.model_validate(block).model_dump() for block in previous['blocks']]
+            if any(block['confidence'] is None for block in blocks):
+                return None
             width, height = original_size
             left, top, right, bottom = tile['region']
             epsilon = 1e-7
@@ -322,25 +352,12 @@ class RapidOCRAdapter:
         Every callback includes tiles_total, including reused and blank tiles.
         An incomplete run raises OCRError with the full result in partial_result.
         """
-        from PIL import Image, ImageOps
+        from PIL import Image
         try:
             fingerprint = self.configuration_fingerprint
             deadline = monotonic() + self.timeout_seconds
             with Image.open(io.BytesIO(data)) as source:
-                if source.format not in {'PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP'}:
-                    raise OCRError('ocr_failed', 'Unsupported source image format')
-                if source.width * source.height > self.max_pixels:
-                    raise OCRError('ocr_failed', 'Image pixel limit exceeded')
-                orientation = source.getexif().get(274, 1)
-                canonical = ImageOps.exif_transpose(source)
-                if 'A' in canonical.getbands() or 'transparency' in canonical.info:
-                    rgba = canonical.convert('RGBA')
-                    image = Image.new('RGB', rgba.size, 'white')
-                    image.paste(rgba, mask=rgba.getchannel('A'))
-                    rgba.close()
-                else:
-                    image = canonical.convert('RGB')
-                canonical.close()
+                image, orientation = _canonical_image(source, self.max_pixels)
             with image:
                 original_size = image.size
                 try:
@@ -392,3 +409,142 @@ class RapidOCRAdapter:
             raise
         except Exception as exc:
             raise OCRError('ocr_failed', 'Image recognition failed') from exc
+
+
+
+class ExternalOCRAdapter:
+    """An external OCR backend with a locally available RapidOCR fallback."""
+
+    def __init__(self):
+        self.fallback_adapter = RapidOCRAdapter(as_fallback=True)
+
+    def available(self):
+        try:
+            self.configuration_fingerprint
+        except OCRError:
+            return self.fallback_adapter.available()
+        return True
+
+
+def _ocr_protocol():
+    return os.getenv('KG_IMAGE_OCR_PROTOCOL', '').strip().lower() or 'blocks'
+
+
+class RemoteOCRAdapter(ExternalOCRAdapter):
+    """Send one canonical frame to an HTTP OCR endpoint and validate its evidence."""
+
+    engine = 'remote'
+    engine_version = 'http-v1'
+    preprocess_version = 'exif-white-rgb-png-v1'
+    protocol = 'blocks'
+    default_model = ''
+    requires_api_key = False
+    grounded_unscored = False
+
+    def __init__(self):
+        super().__init__()
+        self._url = os.getenv('KG_IMAGE_OCR_URL', '').strip()
+        self._api_key = os.getenv('KG_IMAGE_OCR_API_KEY', '').strip()
+        self._model = os.getenv('KG_IMAGE_OCR_MODEL', '').strip() or self.default_model
+        self._configured_protocol = _ocr_protocol()
+        self._timeout = os.getenv('KG_IMAGE_OCR_TIMEOUT_SECONDS', '').strip() or '120'
+        self._max_pixels = os.getenv('KNOWLEDGE_OCR_MAX_PIXELS', '40000000')
+        self.languages = os.getenv('KG_IMAGE_OCR_LANGUAGES', 'ch,en')
+
+    @property
+    def preprocess_fingerprint(self):
+        payload = dict(version=self.preprocess_version, max_pixels=int(self._max_pixels))
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    @property
+    def configuration_fingerprint(self):
+        try:
+            if self._configured_protocol != self.protocol or (self.requires_api_key and not self._api_key):
+                raise ValueError('Invalid OCR protocol configuration')
+            validate_base_url(self._url)
+            httpx.URL(self._url)
+            timeout = float(self._timeout)
+            if not math.isfinite(timeout) or timeout <= 0 or int(self._max_pixels) < 1:
+                raise ValueError('Invalid OCR limits')
+            if any(not 33 <= ord(character) <= 126 for character in self._api_key):
+                raise ValueError('Invalid OCR API key')
+        except (ValueError, httpx.InvalidURL):
+            raise ExternalOCRError('ocr_engine_unavailable', 'Remote image OCR configuration is invalid') from None
+        if find_spec('PIL') is None:
+            raise ExternalOCRError('ocr_engine_unavailable', 'Image OCR requires Pillow')
+        payload = dict(engine=self.engine, version=self.engine_version, endpoint=self._url,
+                       model=self._model, languages=self.languages, preprocess=self.preprocess_fingerprint)
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def recognize(self, data):
+        fingerprint = self.configuration_fingerprint
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(data)) as source:
+                image, _ = _canonical_image(source, int(self._max_pixels))
+            with image, io.BytesIO() as encoded:
+                width, height = image.size
+                image.save(encoded, format='PNG')
+                payload = encoded.getvalue()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            raise OCRError('ocr_failed', 'Invalid source image') from None
+
+        headers = {'Authorization': f'Bearer {self._api_key}'} if self._api_key else {}
+        try:
+            with external_client(float(self._timeout), follow_redirects=False) as client:
+                response = self._request(client, headers, payload)
+                response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            raise ExternalOCRError('ocr_failed', f'Remote image OCR returned HTTP {error.response.status_code}') from None
+        except (httpx.HTTPError, ValueError):
+            raise ExternalOCRError('ocr_failed', 'Remote image OCR request failed') from None
+
+        try:
+            blocks = self._parse_response(response.json())
+            average_confidence = None
+            if not self.grounded_unscored:
+                average_confidence = sum(block.confidence for block in blocks) / len(blocks) if blocks else 0
+            return OcrResult(
+                blocks=blocks, width=width, height=height, engine=self.engine,
+                engine_version=self.engine_version,
+                normalized_text='\n'.join(block.normalized_text for block in blocks),
+                average_confidence=average_confidence,
+                languages=self.languages.split(','), configuration_fingerprint=fingerprint,
+                preprocess_fingerprint=self.preprocess_fingerprint,
+            ).model_dump()
+        except (ValueError, RecursionError):
+            raise ExternalOCRError('ocr_failed', 'Remote image OCR returned invalid block evidence') from None
+
+    def _request(self, client, headers, payload):
+        fields = {'model': self._model} if self._model else {}
+        return client.post(self._url, headers=headers, data=fields,
+                           files={'file': ('image.png', payload, 'image/png')})
+
+    @staticmethod
+    def _parse_response(result):
+        if not isinstance(result, dict) or not isinstance(result.get('blocks'), list):
+            raise ValueError('Missing OCR blocks')
+        blocks = []
+        for item in result['blocks']:
+            if not isinstance(item, dict):
+                raise ValueError('Invalid OCR block')
+            item = dict(item)
+            if 'normalized_text' not in item and isinstance(item.get('text'), str):
+                item['normalized_text'] = ' '.join(item['text'].split())
+            block = OcrBlock.model_validate(item, strict=True)
+            if block.confidence is None:
+                raise ValueError('OCR confidence is missing')
+            blocks.append(block)
+        blocks.sort(key=lambda block: (round(block.y, 2), block.x))
+        return blocks
+
+
+def image_ocr_adapter():
+    if os.getenv('KG_IMAGE_OCR_BACKEND') == 'remote':
+        if _ocr_protocol() == 'deepseek-chat':
+            from .deepseek_ocr import DeepSeekOCRAdapter
+
+            return DeepSeekOCRAdapter()
+        return RemoteOCRAdapter()
+    return RapidOCRAdapter()

@@ -37,9 +37,11 @@ def _block_fragment(block,start,end,*,heading=False,inline=False):
 
 
 # 组织供检索使用的正文流与位置映射，原件和阅读媒体则沿用固定的来源版本。
-def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None,progress=None,cached_only=False,strict_media=False):
+def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None,progress=None,cached_only=False,strict_media=False,skip_small_icons=False):
     chunks,text=[],''
     warnings=list(source.get('parser_metadata',{}).get('warnings',[]))
+    has_body=skip_small_icons and any(block['normalized_text'].strip() for block in source['blocks'])
+    skipped_icons=0
     def append(rows,body):
         nonlocal text
         if not body:return
@@ -62,18 +64,28 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
         warnings.append(warning)
 
     def media(asset,heading_path=None):
+        nonlocal skipped_icons
         if asset['kind'] not in {'local','base64'} or asset['status']=='ignored':return
         is_video=asset.get('provenance',{}).get('media_type')=='video'
         if not is_video and asset['status'] == 'missing':
             warn_missing_image(asset)
             return
-        if progress:progress()
         if not is_video and options.get('parse_config',{}).get('ocr_mode')=='disabled':
             warnings.append(dict(code='ocr_disabled',asset_id=asset['id'],message='已按解析设置禁用图片文字识别'))
             return
+        small_icon=False
+        if has_body and not is_video and not cached_only:
+            width,height=asset.get('width'),asset.get('height')
+            # DeepSeek rejects a side of 28 px or less. Keep narrow banners
+            # and image-only sources on the normal recognition path.
+            small_icon=(type(width) is int and type(height) is int
+                        and 0<min(width,height)<=28 and max(width,height)<=64)
+        if progress and not small_icon:progress()
         processor=sources.video_asr if is_video else sources.image_ocr
         try:
-            if cached_only:
+            if small_icon and asset['status']=='available':
+                run={}
+            elif cached_only or small_icon:
                 receipt=sources.asr(project_id,source['id'],asset['id']) if is_video else sources.ocr(project_id,source['id'],asset['id'])
                 run=receipt.get('run') or {'status':'pending'}
             else:
@@ -93,7 +105,9 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
         if not is_video and run.get('error_code') == 'source_asset_missing':
             warn_missing_image(asset)
             return
-        if run.get('status') not in {'completed','partial'}:return
+        if run.get('status') not in {'completed','partial'} or (small_icon and not run.get('blocks')):
+            if small_icon:skipped_icons+=1
+            return
         quality=run.get('processing_details',{}).get('quality',{})
         if quality.get('discarded_blocks',0):
             warnings.append(dict(code='ocr_text_filtered',severity='warning',asset_id=asset['id'],
@@ -169,4 +183,7 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
         # searchable body text. The document can still show its actual Markdown.
         text=source['source_text']
         warnings.append(dict(code='no_searchable_text',message='媒体正文尚无可检索文字'))
+    if skipped_icons:
+        warnings.append(dict(code='ocr_skipped_small_icons',severity='info',count=skipped_icons,
+                             message=f'已跳过 {skipped_icons} 张小图标的文字识别，原图保留。'))
     return chunks,text,warnings[:100]
