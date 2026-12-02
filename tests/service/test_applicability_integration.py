@@ -144,7 +144,7 @@ def test_document_scope_and_effective_time_are_inherited_by_chunks(system):
 
 def test_reconciliation_does_not_merge_equal_names_across_platforms():
     class Repo:
-        def current_records(self, _project_id):
+        def current_records(self, _project_id, kinds=None):
             return [{
                 'id': 'old', 'kind': 'entity', 'type': 'Merchant', 'text': '直播',
                 'metadata': _scope('美团'), 'properties': {}, 'version': 1,

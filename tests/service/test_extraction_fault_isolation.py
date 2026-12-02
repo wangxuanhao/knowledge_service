@@ -30,7 +30,7 @@ def test_semantica_merge_advice_failure_does_not_abort_deterministic_alias_merge
     from knowledge_service.services.reconciliation import reconcile
 
     class Repository:
-        def current_records(self,project_id):
+        def current_records(self,project_id,kinds=None):
             return [dict(id='old',kind='entity',type='https://test/Person',ontology_id='v1',
                 text='甲',metadata={},properties={},version=1,version_id='old-v1',
                 valid_from=None,valid_until=None)]
@@ -49,7 +49,7 @@ def test_stable_type_iri_allows_entity_fusion_across_ontology_versions():
     from knowledge_service.services.reconciliation import reconcile
 
     class Repository:
-        def current_records(self,project_id):
+        def current_records(self,project_id,kinds=None):
             return [dict(id='old',kind='entity',type='urn:stable:Merchant',ontology_id='v1',
                 text='同一商户',metadata={},properties={},version=1,version_id='old-v1',
                 valid_from=None,valid_until=None)]
@@ -72,8 +72,11 @@ def test_stable_type_iri_allows_entity_fusion_across_ontology_versions():
 def test_same_relation_key_fuses_across_ontology_versions():
     from knowledge_service.services.reconciliation import reconcile
 
+    reads=[]
+
     class Repository:
-        def current_records(self,project_id):
+        def current_records(self,project_id,kinds=None):
+            reads.append((project_id,kinds))
             return [dict(id='old-edge',kind='relation',type='urn:stable:uses',
                 subject_id='merchant',object_id='platform',ontology_id='v1',text='使用',
                 metadata={},version=1,version_id='edge-v1',valid_from=None,valid_until=None)]
@@ -88,6 +91,7 @@ def test_same_relation_key_fuses_across_ontology_versions():
 
     canonical=next(row for row in rows if row['id']=='old-edge')
     duplicate=next(row for row in rows if row['id']=='new-edge')
+    assert reads==[('project',['entity','relation'])]
     assert expected=={'old-edge':1}
     assert canonical['ontology_id']=='v2'
     assert canonical['metadata']['ontology_versions']==['v1','v2']

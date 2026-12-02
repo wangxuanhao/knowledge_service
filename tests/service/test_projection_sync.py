@@ -448,6 +448,78 @@ def test_rebuild_resumes_persisted_destination_without_starting_new_build():
     assert all('expected_projection' not in state for state in store.progress)
 
 
+def test_rebuild_catchup_batches_distinct_records_and_orders_repeated_records():
+    class BatchEncoder(Encoder):
+        def __init__(self):
+            super().__init__()
+            self.batch_sizes = []
+
+        def encode(self, texts):
+            self.batch_sizes.append(len(texts))
+            return super().encode(texts)
+
+    claim = batch(*range(4, 76), token='catchup-token', build_id='build-1')
+    for value in claim.events[:-2]:
+        envelope = value['payload']['_milvus_projection']
+        envelope.update(record_id=envelope['row']['record_id'], rows=[envelope['row']])
+    removed, replaced = claim.events[-2:]
+    removed['operation'] = 'tombstone'
+    removed['payload']['_milvus_projection'].update(record_id='r-73', row=None)
+    envelope = replaced['payload']['_milvus_projection']
+    row = build_projection(snapshot_record('r-73', 'v-75'), default_catalog(), index_version=1)
+    envelope.update(record_id='r-73', rows=[row], row=row)
+    adapter = FakeAdapter()
+    adapter._encoder = BatchEncoder()
+    store = FakeStore([claim], watermark=75, rebuild=resumed_build())
+    seed_snapshot(store, adapter)
+
+    result = ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild('project', 'milvus')
+
+    assert result['applied_seq'] == 75 and result['indexed'] == 71
+    assert store.acks == ['catchup-token']
+    assert adapter._store().rows['project', 1, 'r-73']['version_id'] == 'v-75'
+    assert adapter._encoder.batch_sizes == [64, 6, 1]
+    assert [len(ids) for ids, _, _ in adapter._store().deletes] == [64, 6, 1, 1]
+
+
+def test_cancelled_rebuild_releases_claim_before_catchup_writes():
+    claim = batch(4, 5, token='catchup-token', build_id='build-1')
+    store = FakeStore([claim], watermark=5, rebuild=resumed_build())
+    adapter = FakeAdapter()
+    seed_snapshot(store, adapter)
+
+    def cancelled(_stage, _percent):
+        raise RuntimeError('job cancelled')
+
+    with pytest.raises(RuntimeError, match='job cancelled'):
+        ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild(
+            'project', 'milvus', progress=cancelled)
+
+    assert len(adapter._store().writes) == 1
+    assert store.acks == []
+    assert store.failures == [('resume-token', 'job cancelled')]
+
+
+def test_rebuild_catchup_stops_after_batched_delete_when_fence_is_lost():
+    claim = batch(4, 5, token='catchup-token', build_id='build-1')
+    for event in claim.events:
+        envelope = event['payload']['_milvus_projection']
+        envelope.update(record_id=envelope['row']['record_id'], rows=[envelope['row']])
+    store = FakeStore([claim], watermark=5, rebuild=resumed_build())
+    adapter = FakeAdapter()
+    seed_snapshot(store, adapter)
+    milvus = adapter._store()
+    adapter._fence_is_current = lambda _project, _seq, _fence: not milvus.deletes
+
+    with pytest.raises(ProjectionLeaseLost):
+        ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild('project', 'milvus')
+
+    assert [tuple(ids) for ids, _, _ in milvus.deletes] == [('r-4', 'r-5')]
+    assert len(milvus.writes) == 1
+    assert store.acks == []
+    assert store.receipts.count('project', 1) == 1
+
+
 def test_rollback_window_dual_writes_then_retires_previous_projection():
     # Alias rollback remains the Neo4j contract; Milvus uses generation retirement.
     future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()

@@ -485,24 +485,31 @@ class PageReads:
                 ) event WHERE a.project_id=? AND a.document_id=ANY(?::text[])
                     AND event.to_status='accepted' AND event.canonical_record_id IS NOT NULL'''
             association_params=[known,project,ids]
-        # Build the source-linked key set first. An OR/subquery predicate on
-        # the outer fact scan prevents PostgreSQL from using source indexes.
-        # Window counts remain exact while samples/transport stay bounded.
-        rows=self.repo._db.execute('''WITH associations AS ('''+associations+'''), linked AS MATERIALIZED (
-            SELECT a.document_id,r.id,r.version FROM associations a
-              JOIN record_versions r ON r.project_id=? AND r.id=a.canonical_record_id
-            UNION
-            SELECT payload::jsonb->>'source_id',id,version FROM record_versions
-            WHERE project_id=? AND read_kind='chunk' AND payload::jsonb->>'source_id'=ANY(?::text[])
-        ), matches AS (
-            SELECT l.document_id,r.read_kind AS kind,r.id,r.read_type AS type,r.read_text AS text,
-                count(*) OVER (PARTITION BY l.document_id,r.read_kind) AS total,
-                row_number() OVER (PARTITION BY l.document_id,r.read_kind ORDER BY r.id,r.version) AS position
-            FROM linked l JOIN record_versions r ON r.id=l.id AND r.version=l.version
-            WHERE '''+sql+'''
-        ) SELECT document_id,kind,id,type,text,total FROM matches
-          WHERE position<=CASE kind WHEN 'chunk' THEN 10 WHEN 'attribute' THEN 1 ELSE 20 END
-          ORDER BY document_id,kind,position''', [*association_params,project,project,ids,*params]).fetchall()
+        # Resolve chunks by source for each document on the page. OFFSET 0
+        # keeps PostgreSQL from flattening the lookup into a project-wide scan.
+        # LLVM compilation of the scoped predicates can dominate this bounded read.
+        with self.repo.read_snapshot(disable_jit=True):
+            rows=self.repo._db.execute('''WITH associations AS ('''+associations+'''), linked AS MATERIALIZED (
+                SELECT a.document_id,r.id,r.version FROM associations a
+                  JOIN record_versions r ON r.project_id=? AND r.id=a.canonical_record_id
+                UNION
+                SELECT requested.document_id,c.id,c.version
+                FROM unnest(?::text[]) AS requested(document_id)
+                CROSS JOIN LATERAL (
+                    SELECT id,version FROM record_versions
+                    WHERE project_id=? AND read_kind='chunk'
+                      AND payload::jsonb->>'source_id'=requested.document_id
+                    OFFSET 0
+                ) c
+            ), matches AS (
+                SELECT l.document_id,r.read_kind AS kind,r.id,r.read_type AS type,r.read_text AS text,
+                    count(*) OVER (PARTITION BY l.document_id,r.read_kind) AS total,
+                    row_number() OVER (PARTITION BY l.document_id,r.read_kind ORDER BY r.id,r.version) AS position
+                FROM linked l JOIN record_versions r ON r.id=l.id AND r.version=l.version
+                WHERE '''+sql+'''
+            ) SELECT document_id,kind,id,type,text,total FROM matches
+              WHERE position<=CASE kind WHEN 'chunk' THEN 10 WHEN 'attribute' THEN 1 ELSE 20 END
+              ORDER BY document_id,kind,position''', [*association_params,project,ids,project,*params]).fetchall()
         by_id={doc['id']:doc for doc in docs}
         for row in rows:
             doc=by_id[row['document_id']];kind=row['kind']

@@ -76,6 +76,7 @@ class MilvusProjectionAdapter:
     """Apply frozen PG projection envelopes to one project/build scope."""
 
     INDEXED_KINDS = frozenset({'entity', 'relation', 'attribute', 'chunk'})
+    BATCH_SIZE = 64
 
     def __init__(self, store, *, fence_is_current=None, encoder=None):
         self._store_source = store
@@ -105,47 +106,131 @@ class MilvusProjectionAdapter:
             raise RuntimeError('embedding output count mismatch')
         return [dict(row, embedding=vector) for row, vector in zip(rows, vectors)]
 
-    def apply(self, project_id, event, destination=None, fence=None, *, index_version, catalog,
-              lease_is_current=None):
+    def _event_change(self, project_id, event, index_version, catalog):
         # A never-built project's CRUD event contains no Milvus envelope.
         envelope = (event.get('payload') or {}).get('_milvus_projection')
         if envelope is None:
-            return True
+            return None
         if (envelope.get('index_version') != index_version or
                 envelope.get('catalog_fingerprint') != catalog.fingerprint):
             raise ValueError('outbox 投影与冻结项目构建版本不符')
         if self._encoder is None or envelope.get('embedding_model') != self._encoder.identity:
             raise MilvusSchemaMismatch('项目构建模型与当前编码器不符，请重新向量化')
+        if event['operation'] == 'tombstone':
+            record_id = envelope['record_id']
+            if not isinstance(record_id, str) or not record_id:
+                raise ValueError('删除记录 ID 必须是非空字符串')
+            return record_id, ()
+        if event['operation'] != 'upsert':
+            raise ValueError('unsupported projection operation')
+        rows = envelope.get('rows')
+        record_id = envelope.get('record_id') if rows is not None else None
+        if rows is None:
+            rows = [envelope['row']] if envelope.get('row') is not None else []
+        if any(row['project_id'] != project_id or row['index_version'] != index_version for row in rows):
+            raise ValueError('outbox 投影项目范围不符')
+        return record_id or None, rows
+
+    def apply(self, project_id, event, destination=None, fence=None, *, index_version, catalog,
+              lease_is_current=None):
+        change = self._event_change(project_id, event, index_version, catalog)
+        if change is None:
+            return True
+        record_id, rows = change
         seq = int(event['seq'])
+
         def current():
             if lease_is_current is not None and not lease_is_current():
                 raise ProjectionLeaseLost('Milvus projection heartbeat was lost')
             self._check(project_id, seq, fence)
+
+        scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
         with self._lock:
             current()
             if event['operation'] == 'tombstone':
-                self._store().delete_records([envelope['record_id']], project_id=project_id,
-                                            index_version=index_version, catalog=catalog)
-            elif event['operation'] == 'upsert':
-                rows=envelope.get('rows')
-                if rows is None:rows=[envelope['row']] if envelope.get('row') is not None else []
-                if any(row['project_id']!=project_id or row['index_version']!=index_version for row in rows):
-                    raise ValueError('outbox 投影项目范围不符')
+                self._store().delete_records([record_id], **scope)
+            else:
                 # Missing/incompatible storage must fail before loading or
                 # invoking a potentially expensive semantic model.
                 self._store().check_collection(catalog=catalog)
                 current()
-                first=self._encode(rows[:64]) if rows else []
+                first = self._encode(rows[:self.BATCH_SIZE])
                 current()
-                if envelope.get('rows') is not None and envelope.get('record_id'):
-                    self._store().delete_records([envelope['record_id']],project_id=project_id,index_version=index_version,catalog=catalog)
-                for start in range(0,len(rows),64):
-                    prepared=first if start==0 else self._encode(rows[start:start+64]);current()
-                    self._store().upsert_rows(prepared,project_id=project_id,index_version=index_version,catalog=catalog)
-            else:
-                raise ValueError('unsupported projection operation')
+                if record_id is not None:
+                    self._store().delete_records([record_id], **scope)
+                for start in range(0, len(rows), self.BATCH_SIZE):
+                    prepared = first if start == 0 else self._encode(rows[start:start + self.BATCH_SIZE])
+                    current()
+                    self._store().upsert_rows(prepared, **scope)
             current()
             return True
+
+    def apply_batch(self, project_id, events, *, fence, index_version, catalog, lease_is_current):
+        """Group independent changes from one contiguous claim for rebuild catch-up."""
+        scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
+        sequences, delete_ids, rows = [], [], []
+        records = set()
+        has_upsert = False
+
+        def current():
+            if not lease_is_current():
+                raise ProjectionLeaseLost('Milvus projection heartbeat was lost')
+            # The authority protects a contiguous interval. Checking both ends
+            # covers every event in the group even if some have no indexed rows.
+            self._check(project_id, sequences[0], fence)
+            if sequences[0] != sequences[-1]:
+                self._check(project_id, sequences[-1], fence)
+
+        def flush():
+            nonlocal has_upsert
+            if not sequences:
+                return
+            current()
+            if has_upsert:
+                self._store().check_collection(catalog=catalog)
+                current()
+            prepared = self._encode(rows)
+            current()
+            if delete_ids:
+                self._store().delete_records(tuple(delete_ids), **scope)
+                current()
+            if prepared:
+                self._store().upsert_rows(prepared, **scope)
+                current()
+            sequences.clear()
+            delete_ids.clear()
+            rows.clear()
+            records.clear()
+            has_upsert = False
+
+        with self._lock:
+            for event in events:
+                change = self._event_change(project_id, event, index_version, catalog)
+                if change is None:
+                    continue
+                record_id, event_rows = change
+                if len(event_rows) > self.BATCH_SIZE:
+                    flush()
+                    if self.apply(project_id, event, fence=fence, index_version=index_version,
+                                  catalog=catalog, lease_is_current=lease_is_current) is False:
+                        raise ProjectionLeaseLost('Milvus projection lease was lost')
+                    continue
+                touched = {row['record_id'] for row in event_rows}
+                if record_id is not None:
+                    touched.add(record_id)
+                # Keep the order of operations on the same record, including
+                # legacy single-row envelopes and empty replacement envelopes.
+                if (records & touched or len(rows) + len(event_rows) > self.BATCH_SIZE
+                        or len(sequences) == self.BATCH_SIZE):
+                    flush()
+                records.update(touched)
+                sequences.append(int(event['seq']))
+                if record_id is not None:
+                    delete_ids.append(record_id)
+                rows.extend(event_rows)
+                has_upsert = has_upsert or event['operation'] == 'upsert'
+            flush()
+        return True
 
     def index_configuration(self):
         from ..integrations.milvus_store import VectorDimensionMismatch
@@ -195,7 +280,7 @@ class MilvusProjectionAdapter:
         iterator = iter(rows)
         while True:
             check_lease()
-            page = list(islice(iterator, 64))
+            page = list(islice(iterator, self.BATCH_SIZE))
             if not page:
                 break
             prepared = self._encode(page)

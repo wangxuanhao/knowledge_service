@@ -54,13 +54,16 @@ def test_source_reads_load_only_the_data_each_view_uses(tmp_path, monkeypatch):
         block_id=source['blocks'][1]['block_id'], chunk_start_char=0, chunk_end_char=4,
         block_start_char=0, block_end_char=4)])
     calls = []
-    execute = repo._db.execute
+    connection_type = type(repo._db)
+    execute = connection_type.execute
 
-    def observe(statement, params=()):
-        calls.append(statement)
-        return execute(statement, params)
+    def observe(connection, sql, params=(), *, binary=False):
+        # The private reader begins its own transaction before the data queries.
+        if not sql.lstrip().upper().startswith('BEGIN '):
+            calls.append(sql)
+        return execute(connection, sql, params, binary=binary)
 
-    monkeypatch.setattr(repo._db, 'execute', observe)
+    monkeypatch.setattr(connection_type, 'execute', observe)
     assert 'Rule' in service.rendered(project, source['id'])['html']
     assert all('chunk_source_spans' not in statement for statement in calls)
 
@@ -161,6 +164,27 @@ def test_source_lists_only_latest_successful_fragment_per_record(tmp_path):
     pinned = service.get(project_id, source['id'], chunk_version_id=earlier_success)
     assert [chunk['version_id'] for chunk in pinned['chunks']] == [earlier_success]
     assert service.locate(project_id, source['id'], earlier_success)['block_id'] == span['block_id']
+    repo.close()
+
+
+def test_source_lists_extraction_chunks_in_numeric_order_with_stable_spans(tmp_path):
+    repo = Repository(target(tmp_path / 'numbered-chunks'))
+    project = repo.create_project('Numbered chunks')['id']
+    service = SourceDocumentService(repo, SourceObjectStore(tmp_path / 'objects'))
+    document_id = 'platform:rule:12'
+    source = service.persist(project, document_id, b'Rule text', 'rule.md')
+    spans = [dict(block_id=source['blocks'][0]['block_id'], chunk_start_char=start,
+                  chunk_end_char=end, block_start_char=start, block_end_char=end)
+             for start, end in ((0, 4), (4, 9))]
+    expected = [f'{document_id}:chunk:{index}' for index in (0, 1, 2, 3, 10, 11)]
+    legacy_id = 'legacy-fragment'
+    for identifier in reversed([legacy_id, *expected]):
+        chunk = repo.put_record(project, {'id': identifier, 'kind': 'chunk', 'text': 'Rule text'})
+        service.store.add_spans(project, source['id'], chunk['version_id'], spans)
+
+    chunks = service.get(project, source['id'])['chunks']
+    assert [chunk['id'] for chunk in chunks] == [legacy_id, *expected]
+    assert all([span['chunk_start_char'] for span in chunk['spans']] == [0, 4] for chunk in chunks)
     repo.close()
 
 

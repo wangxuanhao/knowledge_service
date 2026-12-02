@@ -9,9 +9,10 @@ from ..utils.diagnostics import event
 # 融合会改写派生记录的实体指向，同时保留每次来源出现，便于后续追溯和撤回。
 def reconcile(service,p,derived,request,receipt):
     if not request.get('resolve_entities',True):return derived,{}
-    existing={r['id']:r for r in service.repository.current_records(p)
+    current = service.repository.current_records(p, kinds=['entity', 'relation'])
+    existing={r['id']:r for r in current
               if r['kind']=='entity' and not r.get('metadata',{}).get('_deleted')}
-    existing_relations={r['id']:r for r in service.repository.current_records(p)
+    existing_relations={r['id']:r for r in current
               if r['kind']=='relation' and not r.get('metadata',{}).get('_deleted')}
     pool=dict(existing);updates={};redirects={};expected={}
     from semantica.deduplication import EntityMerger

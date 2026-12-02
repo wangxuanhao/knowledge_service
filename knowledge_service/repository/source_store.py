@@ -148,6 +148,7 @@ class SourceStore:
         """Read the latest successful output or a retained parsed-text fallback."""
         # The composite project/version lookup is unique. Fetch that row before
         # evaluating its JSON payload so other versions aren't read for each span.
+        # Extraction IDs end in :chunk:<index>. Legacy IDs keep their text order.
         rows=self.repo._db.execute('''WITH mapped AS (
                 SELECT s.*,r.id AS record_id,r.payload AS record_payload,r.version,
                     r.payload::jsonb#>>'{metadata,run_id}' AS run_id,
@@ -180,7 +181,10 @@ class SourceStore:
                    OR (chunk_version_id=? AND (mapped.run_id IS NULL OR run.status='completed'
                        OR (run.status='failed' AND mapped.retained_text)))
             )
-            SELECT * FROM ranked WHERE position=1 ORDER BY record_id,ordinal''',
+            SELECT * FROM ranked WHERE position=1
+            ORDER BY regexp_replace(record_id, ':chunk:[0-9]+$', ':chunk:'),
+                     substring(record_id FROM ':chunk:([0-9]+)$')::numeric NULLS FIRST,
+                     record_id,ordinal''',
             (project_id,version_id,version_id,project_id,version_id,chunk_version_id,chunk_version_id)).fetchall()
         chunks={}
         for row in rows:

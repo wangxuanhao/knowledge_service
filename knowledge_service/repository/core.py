@@ -1549,10 +1549,16 @@ class Repository:
         """Current live chunks of one document, including all business dates."""
         self.get_project(project_id)
         with self._lock:
-            rows=self._db.execute("""SELECT * FROM record_versions WHERE project_id=?
-                AND superseded_at IS NULL AND payload::jsonb->>'kind'='chunk'
-                AND payload::jsonb->>'source_id'=?
-                AND payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true' ORDER BY id""",
+            # Read the requested source through its index before filtering by
+            # kind. A single query can prefer the project-wide kind index to
+            # satisfy ORDER BY, scanning every current chunk in the project.
+            rows=self._db.execute("""WITH document_versions AS MATERIALIZED (
+                SELECT project_id,id,version,version_id,recorded_at,superseded_at,payload,read_kind
+                FROM record_versions WHERE project_id=? AND payload::jsonb->>'source_id'=?
+                    AND superseded_at IS NULL
+            ) SELECT project_id,id,version,version_id,recorded_at,superseded_at,payload
+                FROM document_versions WHERE read_kind='chunk'
+                    AND payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true' ORDER BY id""",
                 (project_id,document_id)).fetchall()
             return [self._record(row) for row in rows]
 

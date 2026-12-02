@@ -149,7 +149,7 @@ class ProjectionSync:
     def _apply_claimed(self, adapter, project_id, claimed, destination=None,
                        *, renew_in_background=False):
         if claimed.target == 'milvus':
-            return self._apply_milvus_claimed(adapter, project_id, claimed, renew_in_background=renew_in_background)
+            return self._apply_milvus_claimed(adapter, project_id, claimed)
         active = destination if destination is not None else claimed.active_destination
         rollback = self._rollback_active(claimed)
         destinations = [active]
@@ -409,20 +409,35 @@ class ProjectionSync:
         self.store.freeze_milvus_event(claimed, event, envelope)
         return envelope
 
-    def _apply_milvus_claimed(self, adapter, project_id, claimed, *, renew_in_background=False):
+    def _apply_milvus_claimed(self, adapter, project_id, claimed):
         from ..domain.search_filter_catalog import FilterCatalog
         state = self.store.cursor(project_id, 'milvus')['rebuild_state']
         catalog = FilterCatalog.from_dict(state['catalog'])
         if state['index_version'] != claimed.index_version:
             raise ProjectionLeaseLost('project index version changed during delivery')
-        for event in claimed.events:
+
+        def freeze(event):
             envelope = (event.get('payload') or {}).get('_milvus_projection')
             if envelope is None and claimed.build_id:
                 envelope = self._freeze_build_event(project_id, claimed, event, state, catalog)
             if envelope is None:
                 raise ProjectionRebuildRequired(project_id, 'milvus',
                     current_schema=claimed.schema_version, required_schema=self.schema_for('milvus'))
-            kwargs = {'fence': claimed.token, 'index_version': claimed.index_version, 'catalog': catalog}
+
+        kwargs = {'fence': claimed.token, 'index_version': claimed.index_version, 'catalog': catalog}
+        apply_batch = getattr(adapter, 'apply_batch', None)
+        # Only an unpublished generation can group writes across different records.
+        if claimed.build_id and len(claimed.events) > 1 and callable(apply_batch):
+            with self._rebuild_lease_guard(claimed) as current:
+                for event in claimed.events:
+                    freeze(event)
+                applied = apply_batch(project_id, claimed.events, lease_is_current=current, **kwargs)
+                if applied is False:
+                    raise ProjectionLeaseLost('project index lease was lost during delivery')
+            return
+
+        for event in claimed.events:
+            freeze(event)
             # Cold encoding can outlive the claim even during ordinary delivery.
             # The same guard fences both incremental and explicit build writes.
             applied = self._rebuild_external(claimed, adapter.apply, project_id, event,
@@ -487,16 +502,21 @@ class ProjectionSync:
                 state.pop('expected_projection', None)
                 self.store.record_rebuild_progress(claimed, schema_version, state)
             applied = int(state.get('applied_seq', rebuild['snapshot_seq']))
+            progress_percent = 86
 
             def catch_up(watermark):
                 nonlocal claimed, applied, state
                 while applied < watermark:
+                    if progress:
+                        done = applied - rebuild['snapshot_seq']
+                        total = watermark - rebuild['snapshot_seq']
+                        progress(f'补齐快照后的变更 {done}/{total} 个事件', progress_percent)
                     next_claim = self.store.claim_contiguous_batch(project_id, 'milvus',
                         schema_version, after_seq=applied, owner=self.owner, build=claimed)
                     if next_claim is None:
                         raise RuntimeError('project index cannot reach watermark')
                     claimed = next_claim
-                    self._apply_milvus_claimed(adapter, project_id, claimed, renew_in_background=True)
+                    self._apply_milvus_claimed(adapter, project_id, claimed)
                     applied = self.store.ack_contiguous(claimed, schema_version)
                     state.update(phase='catchup', applied_seq=applied)
                     self.store.record_rebuild_progress(claimed, schema_version, state)
@@ -504,12 +524,17 @@ class ProjectionSync:
             activated = False
             for _attempt in range(3):
                 catch_up(self.store.project_watermark(project_id))
+                progress_percent = 94
+                if progress:
+                    progress('核对已写入的索引与投影回执', progress_percent)
                 state['phase'] = 'validating'
                 self.store.record_rebuild_progress(claimed, schema_version, state)
                 validation = self._rebuild_external(claimed, adapter.validate, project_id, state, catalog,
                     expected=self.store.receipts.manifest(project_id, state['index_version']))
                 if not _validation_ok(validation):
                     raise RuntimeError('project index validation failed')
+                if progress:
+                    progress('核对索引切换水位', progress_percent)
                 # The short PG guard contains only a watermark comparison and
                 # activation CAS. Encoding and Milvus RPCs always happen outside.
                 with self.store.activation_guard(project_id, claimed, schema_version) as watermark:

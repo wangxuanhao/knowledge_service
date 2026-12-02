@@ -152,6 +152,31 @@ def test_sources_count_shared_assertion_provenance_and_skip_unrelated_legacy_row
     assert [e['text'] for e in by_id['doc-a']['derived_entities']]==['body shared']
 
 
+def test_source_directory_limits_jit_override_to_derivative_read(tmp_path, monkeypatch):
+    from knowledge_service.repository.page_reads import PageReads
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+
+    repo = Repository(tmp_path / 'directory-jit')
+    project = repo.create_project('目录')['id']
+    record(repo, project, 'doc')
+    record(repo, project, 'chunk', 'chunk', source_id='doc')
+    execute = SqliteishConnection.execute
+    jit_settings = []
+
+    def observe(database, statement, *args, **kwargs):
+        if 'linked AS MATERIALIZED' in statement:
+            jit_settings.append(execute(database, 'SHOW jit').fetchone()[0])
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', observe)
+    with repo.independent_read_view() as reader:
+        reader._db.execute('SET LOCAL jit = on')
+        page = PageReads(reader).sources(project, {}, summary_only=True)
+        assert page['documents'][0]['derived_count'] == 1
+        assert jit_settings == ['off']
+        assert reader._db.execute('SHOW jit').fetchone()[0] == 'on'
+
+
 def test_source_directory_point_and_cursor_respect_project_scope_and_history(tmp_path):
     repo=Repository(tmp_path/'scope');p=repo.create_project('p')['id'];q=repo.create_project('q')['id']
     first=record(repo,p,'doc',metadata={'region':'east'})
