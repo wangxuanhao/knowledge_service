@@ -24,7 +24,7 @@ def test_reader_locates_entity_without_painting_whole_blocks(tmp_path):
                blocks=[dict(block_id='evidence', type='paragraph', normalized_text=paragraph,
                             source_start_line=3, source_end_line=3)], assets=[],
                chunks=[dict(id='model-chunk', version_id='chunk-v', text=chunk_text,
-                            metadata={}, spans=[mapped])])
+                            metadata={'article_number': '第十五条'}, spans=[mapped])])
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True, executable_path=
             r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
@@ -55,12 +55,14 @@ def test_reader_locates_entity_without_painting_whole_blocks(tmp_path):
         marks = page.locator('.source-reader-body mark')
         assert marks.count() == 1, 'only the selected entity occurrence should be marked'
         assert marks.inner_text() == '《电子商务法》'
+        assert page.locator('#source-reader > .source-reader-note').inner_text().startswith('第十五条 · 固定版本')
         assert page.locator('p.source-highlight,section.source-highlight').count() == 0, 'no whole paragraph yellow'
         assert marks.evaluate('(n)=>{const r=n.getBoundingClientRect(),b=n.closest("article").getBoundingClientRect();return r.top>=b.top&&r.bottom<=b.bottom;}')
         page.get_by_role('button', name='解析视图').click()
         page.locator('.source-parsed-block[open]').wait_for()
         chunk = page.locator('details[data-chunk-version-id="chunk-v"]')
         assert chunk.get_attribute('open') is not None
+        assert chunk.locator('summary').inner_text() == '第十五条'
         assert chunk.locator('mark').inner_text() == '《电子商务法》'
         assert page.locator('section[data-block-id="evidence"] mark').inner_text() == '《电子商务法》'
         page.screenshot(path=str(tmp_path / 'source-reader-exact-parsed.png'))
@@ -119,7 +121,7 @@ def test_reader_tabs_wait_until_initial_source_metadata_is_ready():
 
 
 @pytest.mark.parametrize('chunk_version_id', [None, 'frozen-chunk'])
-def test_reader_initial_parsed_view_reuses_only_unpinned_source(browser, chunk_version_id):
+def test_reader_initial_parsed_view_reuses_matching_source(browser, chunk_version_id):
     page = browser.new_page()
     base = 'http://reader.test/api/projects/p/source-documents/v'
     reads = []
@@ -142,7 +144,7 @@ def test_reader_initial_parsed_view_reuses_only_unpinned_source(browser, chunk_v
     if chunk_version_id:
         location['chunk_version_id'] = chunk_version_id
     page.evaluate('(options)=>SourceReader.open(options)', dict(projectId='p', versionId='v', location=location))
-    expected_reads = ['', '?chunk_version_id=frozen-chunk'] if chunk_version_id else ['']
+    expected_reads = ['?chunk_version_id=frozen-chunk'] if chunk_version_id else ['']
     assert reads == expected_reads
     assert page.locator('.source-parsed-block pre').inner_text() == f'正文 {len(expected_reads)}'
     page.get_by_role('button', name='阅读视图').click()
@@ -186,7 +188,7 @@ def test_reader_uses_each_assertion_verified_range_with_the_same_quote(browser):
                 f'<p data-block-id="block-{index}">{text}</p>' for index, text in enumerate(sections)))
         if '/locate?' in url:
             return route.fulfill(json={'status':'available', 'spans':spans})
-        if url.endswith('/source-documents/v'):
+        if url.endswith(('/source-documents/v', '/source-documents/v?chunk_version_id=chunk-v')):
             return route.fulfill(json=doc)
         if url.endswith('/assertions/first/evidence'):
             return route.fulfill(json={'source_location':location(1), 'location':{'mode':'exact'}})

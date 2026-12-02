@@ -25,7 +25,7 @@ test('mode switch applies current draft, invalidates cached and slow responses, 
   old.resolve(response('stale'));await settle();assert.equal(ui.rows().length,0);
   semantic.resolve(response('semantic',{search_mode:'semantic',next_cursor:'semantic-page',total:2}));await settle();
   const before=pending.length;await ui.context.SourcesView.open();assert.equal(pending.length,before);
-  ui.get('source-search-input').value='unsubmitted';const more=ui.get('source-load-more').click();const append=pending.at(-1);
+  ui.get('source-search-input').value='unsubmitted';const more=ui.get('source-page-next').click();const append=pending.at(-1);
   assert.equal(params(append).get('retrieval_mode'),'semantic');assert.equal(params(append).get('query'),'current');assert.equal(params(append).get('cursor'),'semantic-page');
   ui.get('source-search-input').value='current';await mode(ui,'keyword');const keyword=pending.at(-1);assert.equal(params(keyword).get('cursor'),null);
   append.resolve(response('stale-page'));await more;await settle();assert.equal(ui.rows().length,0);
@@ -34,12 +34,17 @@ test('mode switch applies current draft, invalidates cached and slow responses, 
 
 test('semantic recall shows bounded corpus counts and plain text snippet',async()=>{
   const doc=documentRow('hit');doc.match={mode:'semantic',channels:['semantic'],score:0.9,chunk_id:'chunk',chunk_version_id:'version',text:'<img src=x onerror=alert(1)> & 正文'};
+  doc.metadata.material_category='regulatory';
   const ui=setup({sourceRead:url=>Promise.resolve(response('hit',{documents:[doc],search_mode:'semantic',result_limit:100,matched_chunk_count:3,total_is_exact:false,complete:false}))});await settle();
   ui.get('source-search-input').value='concept';await mode(ui);
   const summary=ui.document.querySelector('.source-summary').textContent;
   assert.match(summary,/向量检索召回/);assert.match(summary,/本次召回\s*1\s*份资料/);assert.match(summary,/最多\s*100\s*片段/);assert.match(summary,/不完整/);assert.doesNotMatch(summary,/当前范围共/);
   const snippet=ui.rows()[0].querySelector('.source-item__match');assert.ok(snippet);assert.ok(snippet.textContent.includes(doc.match.text));assert.equal(snippet.querySelector('mark'),null);assert.equal(snippet.querySelector('img'),null);
   assert.match(ui.document.querySelector('.source-filter-bar').getAttribute('aria-label'),/本次召回/);
+  const locate=ui.list.querySelector('.source-match-locate');
+  assert.equal(locate.textContent,'定位条款');
+  await locate.click();
+  assert.equal(JSON.stringify(ui.external[0].args),JSON.stringify({projectId:'project-one',versionId:'version-hit',chunkVersionId:'version',matchKind:'semantic'}));
 });
 
 test('empty query and clear retain mode but show ordinary directory; citations and projects reset keyword',async()=>{

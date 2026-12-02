@@ -53,12 +53,18 @@ class RegulatoryComparisonStore:
         ).fetchone()
         return row is not None
 
-    def listing(self, project, *, document=None, status=None, source_version=None, offset=0, limit=50):
+    def listing(self, project, *, document=None, status=None, source_version=None, offset=0, limit=50,
+                regulation_chunk_version=None, platform=None, requirement=None):
         filters = ['comparison.project_id=?']
         params = [project]
         if document is not None:
             filters.append('(regulation_document_id=? OR rule_document_id=?)')
             params.extend((document, document))
+        for field, value in (('regulation_chunk_version', regulation_chunk_version),
+                             ('platform', platform), ('requirement', requirement)):
+            if value is not None:
+                filters.append(f'comparison.{field}=?')
+                params.append(value)
         if source_version is not None:
             filters.append("""EXISTS (SELECT 1 FROM record_versions version
                 WHERE version.project_id=comparison.project_id AND version.version_id IN

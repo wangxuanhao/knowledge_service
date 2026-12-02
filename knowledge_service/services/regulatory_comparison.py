@@ -84,11 +84,13 @@ class RegulatoryComparison:
             raise ComparisonConflict('请完成当前平台的匹配并处理待审候选；已有确认结果或已保存的核查结果时无需重复记录。')
         return {'status': 'not_found'}
 
-    def listing(self, project, document=None, status=None, source_version=None, offset=0):
+    def listing(self, project, document=None, status=None, source_version=None, offset=0, *,
+                regulation_chunk_version=None, platform=None, requirement=None):
         with self.repo.independent_read_view() as reader:
             reader.get_project(project)
             rows = RegulatoryComparisonStore(reader).listing(
-                project, document=document, status=status, source_version=source_version, offset=offset, limit=51)
+                project, document=document, status=status, source_version=source_version, offset=offset, limit=51,
+                regulation_chunk_version=regulation_chunk_version, platform=platform, requirement=requirement)
             items = rows[:50]
             versions = list(dict.fromkeys(version for row in items
                         for version in (row['regulation_chunk_version'], row['rule_chunk_version']) if version))

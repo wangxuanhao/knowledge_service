@@ -160,18 +160,21 @@
       }
     });
   }
-  async function renderParsed({host:body,projectId,versionId,view,location=null,initialDocument=null,onLocate,onRefresh}){
+  async function renderParsed({host:body,projectId,versionId,view,location=null,
+    initialDocument=null,initialChunkVersion=null,onLocate,onRefresh}){
     const {signal}=view;
     const accepts=view.active;
-    const pinned=location?.chunk_version_id||location?.spans?.[0]?.chunk_version_id;
+    const pinned=location?.chunk_version_id||location?.spans?.[0]?.chunk_version_id||null;
     const query=pinned?'?'+new URLSearchParams({chunk_version_id:pinned}):'';
-    const doc=pinned||!initialDocument?await get(sourceUrl(projectId,versionId)+query,signal):initialDocument;
+    const doc=initialDocument&&initialChunkVersion===pinned
+      ?initialDocument:await get(sourceUrl(projectId,versionId)+query,signal);
     if(!accepts())return;
     body.replaceChildren();
     for(const chunk of doc.chunks||[]){
       const part=make('details','','source-parsed-block');
       part.dataset.chunkVersionId=chunk.version_id;
-      part.append(make('summary','模型片段 · '+chunk.id+' · 固定版本 '+chunk.version_id));
+      const article=chunk.metadata?.article_number;
+      part.append(make('summary',article||'模型片段 · '+chunk.id+' · 固定版本 '+chunk.version_id));
       const kind=chunk.metadata?.source_kind;
       part.append(make('p',kind==='mixed'?'正文与附件识别文字统一切片；来源位置分别保留。':kind==='video_asr'?'视频语音转写；点击下方语音时段定位原视频。':kind==='image_ocr'?'图片 OCR 文字；抽取时会附加识别误差提醒。':'Markdown / 文档正文片段'),make('pre',chunk.text));
       const blockIds=[...new Set((chunk.spans||[]).map(s=>s.block_id||s.ocr_block_id||s.asr_segment_id).filter(Boolean))];
@@ -262,7 +265,9 @@
       body.append(quote?make('pre',quote):make('p','该条证据未保存引文。'));
     }
     try{
-      let doc=await get(sourceUrl(projectId,versionId),signal);if(token!==serial)return;
+      const pinnedVersion=chunkVersionId||location?.chunk_version_id||location?.spans?.[0]?.chunk_version_id;
+      const query=pinnedVersion?'?'+new URLSearchParams({chunk_version_id:pinnedVersion}):'';
+      let doc=await get(sourceUrl(projectId,versionId)+query,signal);if(token!==serial)return;
       if(doc.document_id&&window.RegulatoryComparison){
         comparison.hidden=false;
         comparison.onclick=()=>window.RegulatoryComparison.openFromReader(projectId,doc.document_id,versionId);
@@ -292,6 +297,12 @@
       }
       if(token!==serial||!dialog.open)return;
       if(location?.media_locations?.length&&!location.asset_id)location={...location,...location.media_locations[0]};
+      const sourceArticles=()=>{
+        const locations=location?.spans||location?.locations||[];
+        const versions=new Set([chunkVersionId,location?.chunk_version_id,...locations.map(item=>item.chunk_version_id)].filter(Boolean));
+        return [...new Set((doc.chunks||[]).filter(chunk=>versions.has(chunk.version_id))
+          .map(chunk=>chunk.metadata?.article_number).filter(number=>typeof number==='string'&&number))].join('、');
+      };
       const documentSignal=signal;
       let rendered=null,raw=null;
       async function show(tab,initialDocument=null){
@@ -300,7 +311,9 @@
         const accepts=()=>token===serial&&display===viewSerial&&selectedTab===tab&&dialog.open;
         const view=window.SourceContent.createSession({host:body,projectId,versionId,signal:documentSignal,isCurrent:accepts});content=view;
         const signal=view.signal;
-        body.textContent='正在加载…';note.textContent=versionNote+(matchKind==='semantic'?' · 语义相关片段定位，非逐字命中':'');
+        body.textContent='正在加载…';
+        const articles=sourceArticles();
+        note.textContent=(articles?articles+' · ':'')+versionNote+(matchKind==='semantic'?' · 语义相关片段定位，非逐字命中':'');
         if(locationMissing)note.textContent+=' · 未找到证据位置';
         if(matchKind==='semantic'&&location)location={...location,precision:'chunk'};
         const chunkOnly=lookupAssertion&&location?.precision==='chunk';
@@ -330,10 +343,13 @@
             }
           }else{
             const source=await renderParsed({host:body,projectId,versionId,view,location,initialDocument,
+              initialChunkVersion:pinnedVersion||null,
               onLocate(target){if(accepts()){location=target;return show('reading');}},
               onRefresh:()=>show('parsed')});
             if(!source||!accepts())return;
             doc=source;
+            const loadedArticles=sourceArticles();
+            if(!articles&&loadedArticles)note.textContent=loadedArticles+' · '+note.textContent;
           }
           if(!accepts())return;
           if(['source_mapping_unavailable','mapping_unavailable'].includes(location?.code)||location?.status==='mapping_unavailable')note.textContent+=' · 历史数据没有原文映射';

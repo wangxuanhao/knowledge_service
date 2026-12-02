@@ -43,15 +43,15 @@
       get('batch').value=initialBatch;get('doc-submit-results').replaceChildren();
     }});
     const initialBatch=get('batch').value;
-    const shell=root.WorkspaceDrawers.create({id:'library-workspace-drawer',title:'添加文件',
+    const shell=root.WorkspaceDrawers.create({id:'library-workspace-drawer',title:'上传平台规则',
       description:'关闭可保留草稿，后台批次继续运行。',content:host,dismissOnBackdrop:false,
       onClose(){if(typeof closeChunkPreview==='function')closeChunkPreview();preparation?.close();state.close();host.classList.add('hidden');root.IngestBatches?.visibilityChanged();notice.textContent='';}});
     const title=get('library-workspace-drawer-title');
     const nav=node('nav','library-workspace-nav');nav.setAttribute('aria-label','资料操作');
     const sections={upload:node('section','library-operation'),batches:node('section','library-operation'),structured:node('section','library-operation')};
     const tabs={};
-    for(const [key,label] of [['upload','添加文件'],['batches','处理批次'],['structured','结构化导入']]){
-      tabs[key]=button(label,()=>open(key),key==='batches'?'secondary':'secondary admin-only');
+    for(const [key,label] of [['upload','上传平台规则'],['batches','处理批次'],['structured','结构化导入']]){
+      tabs[key]=button(label,()=>open(key,{materialCategory:uploadMaterial}),key==='batches'?'secondary':'secondary admin-only');
       tabs[key].dataset.libraryView=key;nav.append(tabs[key]);
     }
     sections.upload.append(panel);sections.batches.append(batches);
@@ -130,11 +130,13 @@
       try{
         const view=state.open(mode,project());
         mode=view.mode;
-        if(mode==='upload'&&materialCategory)uploadMaterial=materialCategory;
+        if(materialCategory)uploadMaterial=materialCategory;
         else if(mode==='upload'&&!progress)uploadMaterial='platform_rule';
         sections.upload.hidden=mode!=='upload';sections.batches.hidden=mode!=='batches';sections.structured.hidden=mode!=='structured';
         for(const [key,b] of Object.entries(tabs))b.setAttribute('aria-pressed',String(key===mode));
-        title.textContent=progress?'解析进度':{upload:uploadMaterial==='regulatory'?'上传监管依据':'添加文件',batches:'处理批次',structured:'结构化记录导入'}[mode];
+        const uploadLabel=uploadMaterial==='regulatory'?'上传监管依据':'上传平台规则';
+        tabs.upload.textContent=uploadLabel;
+        title.textContent=progress?'解析进度':{upload:uploadLabel,batches:'处理批次',structured:'结构化记录导入'}[mode];
         context.textContent='当前项目：'+(get('project').selectedOptions?.[0]?.textContent||view.project);
         notice.textContent='';clearTimeout(noticeTimer);host.classList.remove('hidden');shell.open({trigger});if(mode==='upload')setStep(view.step);
         if(preparation){if(mode==='upload')void preparation.open({progress,materialCategory:uploadMaterial});else preparation.close();}
@@ -143,17 +145,18 @@
         if(mode==='batches')root.IngestBatches?.loadRecent();return true;
       }catch(error){if(typeof status==='function')status(error.message,true);return false;}
     }
-    function openBatch({projectId,batchId,itemId,trigger}){
+    function openBatch({projectId,batchId,itemId,trigger,materialCategory}){
       if(projectId!==project()||!batchId||!root.IngestBatches)return false;
-      if(!open('batches',{trigger}))return false;
+      if(!open('batches',{trigger,materialCategory}))return false;
       const control=root.IngestBatches.monitor(projectId,{id:batchId},{itemId});
       control.card.scrollIntoView?.({block:'start'});
       return true;
     }
     const controls=get('tab-sources').querySelector('.panel > .row');
-    const batchesButton=button('处理批次',()=>open('batches',{trigger:batchesButton}));
+    const batchesButton=button('处理批次',()=>open('batches',{
+      trigger:batchesButton,materialCategory:root.SourcesView?.materialCategory?.(),
+    }));
     controls.append(batchesButton);
-    get('upload-source').onclick=()=>open('upload',{trigger:get('upload-source'),materialCategory:root.SourcesView?.materialCategory?.()});
     if(root.MutationObserver)new root.MutationObserver(()=>{
       if(!shell.dialog.open)return;
       const source=get('status'),text=source.textContent.trim();
@@ -169,8 +172,10 @@
       const slot=get('ingest-mode-slot');
       preparation=root.PreparationView.mount(preparationHost,{project,modeSlot:slot,advanced,
         settings(){
-          if(uploadMaterial==='regulatory')return {...readParseSettings(),chunk_strategy:'regulatory',extraction_mode:'documents'};
-          const p=project(),mode=get('extraction-mode').value;return {...readParseSettings(),...root.IngestOntology.settings(p,mode),extraction_mode:mode};
+          const mode=get('extraction-mode').value;
+          const parsing=readParseSettings();
+          if(uploadMaterial==='regulatory')parsing.chunk_strategy='regulatory';
+          return {...parsing,...root.IngestOntology.settings(project(),mode),extraction_mode:mode};
         },
         onPublished(result){
           const view=state.snapshot();

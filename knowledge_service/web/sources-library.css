@@ -50,6 +50,15 @@
 
 /* —— 结果工具栏：筛选胶囊 —— */
 #tab-sources .source-results-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 14px;padding:0 0 10px;border-bottom:1px solid var(--ks-line,#d5e4e4)}
+#tab-sources .source-result-info{display:flex;flex:1 1 auto;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:6px 14px;min-width:0}
+#tab-sources .source-result-info .source-summary{overflow-wrap:anywhere}
+#tab-sources .source-pager{display:inline-flex;align-items:center;gap:8px;margin:0;padding:0;white-space:nowrap}
+#tab-sources .source-pager[hidden]{display:none}
+#tab-sources .source-pager span{font-size:12px;font-variant-numeric:tabular-nums;color:var(--ks-ink-2,#3d5e5e)}
+#tab-sources .source-pager button{min-height:32px;margin:0;padding:4px 9px;border:1px solid var(--ks-line-2,#bccfcf);border-radius:6px;background:var(--ks-surface,#fff);color:var(--ks-ink,#124242);box-shadow:none;font-size:12px}
+#tab-sources .source-pager button:hover:not(:disabled){border-color:var(--ui-accent,#0e7c7b);background:var(--ks-sunken,#eef5f5)}
+#tab-sources .source-pager button:focus-visible{outline:2px solid var(--ui-accent,#0e7c7b);outline-offset:2px}
+#tab-sources .source-pager button:disabled{opacity:.45;cursor:default}
 #tab-sources .source-results-toolbar .source-filter-bar{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;background:transparent;border:0;border-radius:0}
 #tab-sources .source-filter-btn{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:5px 12px;border-radius:99px;white-space:nowrap}
 #tab-sources .source-filter-btn.active{background:var(--ui-accent-strong,#124242);border-color:var(--ui-accent-strong,#124242);color:#fff}
@@ -67,7 +76,8 @@
 #tab-sources .source-directory-row{display:flex;align-items:center;min-width:0;gap:10px;padding-right:12px;border:1px solid var(--ks-line);border-radius:10px;background:var(--ks-surface)}
 #tab-sources #source-list .source-directory-row .source-item{min-width:0;flex:1;border-color:transparent}
 #tab-sources #source-list .source-directory-row .source-item:hover{box-shadow:none;background:var(--ks-sunken)}
-#tab-sources .source-item-progress{flex:none;margin:0;min-height:34px;padding:5px 10px;white-space:nowrap}
+#tab-sources .source-directory-actions{display:flex;flex:none;flex-direction:column;align-items:stretch;gap:6px;padding:6px 0}
+#tab-sources .source-directory-actions button{margin:0;min-height:34px;padding:5px 10px;white-space:nowrap}
 #tab-sources .source-item__icon{width:38px;height:38px;border-radius:8px;background:#edf0f1;color:#50636b;display:grid;place-items:center;flex:none}
 #tab-sources .source-item__icon--zip{background:#f8edcf;color:#846117}
 #tab-sources .source-item__icon--pdf{background:var(--ui-danger-dim,#fbe0e7);color:var(--ui-danger,#be123c)}
@@ -109,12 +119,14 @@
   #tab-sources .source-item__open{display:none}
   #tab-sources .source-item__match{grid-column:2}
   #tab-sources .source-results-toolbar{gap:4px;padding-bottom:6px}
+  #tab-sources .source-result-info{flex-basis:100%;justify-content:space-between;gap:6px}
+  #tab-sources .source-pager button{min-height:36px}
   #tab-sources .source-results-toolbar .source-filter-bar{max-width:100%;flex-wrap:nowrap;gap:4px;overflow-x:auto;scrollbar-width:thin}
   #tab-sources .source-filter-btn{flex:none;gap:4px;font-size:11px;padding:5px 7px}
   #tab-sources .source-filter-btn .filter-count{padding-inline:4px}
   #tab-sources #source-list{margin-top:6px}
   #tab-sources .source-directory-row{align-items:stretch;flex-direction:column;gap:0;padding:0}
-  #tab-sources .source-item-progress{align-self:flex-start;margin:0 10px 10px 58px}
+  #tab-sources .source-directory-actions{flex-direction:row;flex-wrap:wrap;padding:0;margin:0 10px 10px 58px}
 }
 @media(max-width:1100px){#tab-sources .source-item__side{flex-wrap:wrap;gap:6px}#tab-sources .source-item__side .source-state{white-space:nowrap}}
 

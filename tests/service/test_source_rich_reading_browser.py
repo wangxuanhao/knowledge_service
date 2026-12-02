@@ -13,7 +13,7 @@ HOST = 'http://rich-reader.test'
 
 
 def reader_page(browser, width=1440, include_ocr=False, include_pdf=False, include_video=False, link_pdf=True,
-                first_attachment_read_unavailable=False):
+                first_attachment_read_unavailable=False, include_oriented_image=False):
     page = browser.new_page(viewport={'width': width, 'height': 960})
     calls, errors = [], []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -30,6 +30,13 @@ def reader_page(browser, width=1440, include_ocr=False, include_pdf=False, inclu
             '<p><img data-asset-id="outside" src="https://outside.invalid/leak.png" alt="外部未固化图片"></p>'
             '<p>' + '后续正文。' * 800 + '</p>'
             '<p><img data-asset-id="lazy" width="960" height="320" src="/api/projects/p/source-documents/v/assets/lazy" alt="后文图片"></p>')
+    if include_oriented_image:
+        rotated = io.BytesIO()
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new('RGB', (180, 72), '#b6d4c9').save(rotated, format='JPEG', exif=exif)
+        rich = ('<p><img data-asset-id="oriented" width="180" height="72" '
+                'src="/api/projects/p/source-documents/v/assets/oriented" alt="竖向图片"></p>') + rich
     if include_pdf:
         rich = '<span hidden data-package-pdf-list></span>' + rich
         if link_pdf:
@@ -63,6 +70,8 @@ def reader_page(browser, width=1440, include_ocr=False, include_pdf=False, inclu
             ]}})
         if include_video and path.endswith('/assets/clip'):
             return route.fulfill(content_type='video/mp4', body=clip)
+        if include_oriented_image and path.endswith('/assets/oriented'):
+            return route.fulfill(content_type='image/jpeg', body=rotated.getvalue())
         if '/assets/' in path:
             if path.endswith('/failed'):
                 return route.fulfill(status=404, body='missing')
@@ -270,6 +279,49 @@ def test_library_rich_reading_widths_zoom_and_fallback():
             body.locator('h1').wait_for()
             page.get_by_role('button', name='关闭 ×', exact=True).first.click()
             assert page.evaluate('liveUrls.size') == 0
+            assert errors == []
+            page.close()
+        browser.close()
+
+
+def test_library_images_fit_proportionally_without_enlarging_originals():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=EDGE,
+                                         args=['--disable-gpu', '--disable-gpu-compositing'])
+        for width in (1440, 390):
+            page, _, errors = reader_page(browser, width, include_oriented_image=True)
+            page.evaluate("""() => { const read = fetch;
+                window.fetch = (url, options) => String(url).endsWith('/assets/oriented')
+                    ? new Promise(resolve => { window.releaseImage = () => resolve(read(url, options)); })
+                    : read(url, options);
+            }""")
+            page.locator('.source-item').click()
+            body = page.locator('#source-body')
+            small = body.locator('img[data-asset-id="oriented"]')
+            wide = body.locator('img[data-asset-id="good"]')
+            page.wait_for_function("typeof window.releaseImage === 'function'")
+            assert small.evaluate('(img) => img.clientWidth') == 180
+            page.evaluate('releaseImage()')
+            page.wait_for_function("document.querySelector('img[data-asset-id=oriented]')?.naturalWidth === 72")
+            page.wait_for_function("document.querySelector('img[data-asset-id=good]')?.naturalWidth === 960")
+            dimensions = '(img) => [img.clientWidth, img.clientHeight]'
+            small_size = small.evaluate(dimensions)
+            wide_width, wide_height = wide.evaluate(dimensions)
+            assert 0 < wide_width <= min(960, body.evaluate('(n) => n.clientWidth'))
+            assert abs(wide_width / 3 - wide_height) <= 1
+
+            small.locator('..').click()
+            zoom = page.get_by_role('dialog', name='图片全屏查看')
+            zoom_image = zoom.locator('img')
+            page.wait_for_function("document.querySelector('.source-image-viewport img')?.naturalWidth === 72")
+            zoom_size = zoom_image.evaluate(dimensions)
+            assert (small_size, zoom_size) == ([72, 180], [72, 180]), (width, small_size, zoom_size)
+            scale = zoom.get_by_role('slider', name='图片缩放比例')
+            scale.fill('200')
+            assert zoom_image.evaluate(dimensions) == [144, 360]
+            zoom.get_by_role('button', name='原始比例').click()
+            assert zoom_image.evaluate(dimensions) == [72, 180]
+            page.keyboard.press('Escape')
             assert errors == []
             page.close()
         browser.close()

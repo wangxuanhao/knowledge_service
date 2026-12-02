@@ -23,7 +23,7 @@ test('deletion replays remaining conditions, semantic bounds survive keyword and
   await search(ui,'first');assert.ok(ui.get('source-search-refine'));await ui.get('source-search-refine').click();await mode(ui,'semantic');await search(ui,'second');
   await ui.get('source-search-refine').click();await mode(ui,'keyword');await search(ui,'third');
   assert.match(ui.document.querySelector('.source-summary').textContent,/召回范围内/);assert.match(ui.document.querySelector('.source-summary').textContent,/不完整/);assert.doesNotMatch(ui.document.querySelector('.source-summary').textContent,/当前范围共/);
-  await ui.get('source-load-more').click();assert.equal(params(ui.sourceRequests.at(-1)).get('cursor'),'next');assert.equal(steps(ui).length,2);
+  await ui.get('source-page-next').click();assert.equal(params(ui.sourceRequests.at(-1)).get('cursor'),'next');assert.equal(steps(ui).length,2);
   await ui.changeScope();await ui.refresh.click();assert.equal(steps(ui).length,2);
   const remove=ui.get('source-search-steps').querySelectorAll('button')[0];assert.equal(remove.getAttribute('aria-label'),'删除第 1 步：first');await remove.click();await settle();assert.deepEqual(steps(ui),[{query:'second',retrieval_mode:'semantic'}]);
   await ui.get('source-search-clear').click();assert.deepEqual(steps(ui),[]);assert.equal(ui.get('source-search-mode').value,'keyword');

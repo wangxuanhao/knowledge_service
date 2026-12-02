@@ -2,32 +2,66 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {setup,documentRow,settle}=require('./fixtures/sources-ui.cjs');
 
-test('source pagination keeps unchanged rows and applies overlapping updates in place',async()=>{
-  const one=documentRow('one'),two=documentRow('two'),three=documentRow('three');
-  const updated={...two,metadata:{...two.metadata,title:'资料 two 已更新',status:'processing',batch_id:'new-batch',batch_item_id:'item-two'}};
+test('source pagination replaces the visible rows and follows the saved cursor in both directions',async()=>{
+  const firstPage=Array.from({length:20},(_,index)=>documentRow(String(index+1)));
+  const last=documentRow('last','processing');
+  Object.assign(last.metadata,{batch_id:'new-batch',batch_item_id:'item-last'});
   const opened=[];
-  const env=setup({documents:[one,updated,three],sourceRead:url=>{
+  let fail=true;
+  const env=setup({documents:[...firstPage,last],sourceRead:url=>{
     const cursor=new URL(url,'http://test').searchParams.get('cursor');
+    if(cursor&&fail)return Promise.reject(Error('读取失败'));
     return Promise.resolve(cursor
-      ?{documents:[{...one},two,updated,three],total:3,counts:{all:3,ready:2,processing:1,failed:0}}
-      :{documents:[one,two],total:3,next_cursor:'next'});
+      ?{documents:[last],total:21,counts:{all:21,ready:20,processing:1,failed:0}}
+      :{documents:firstPage,total:21,next_cursor:'next'});
   }});
   env.context.LibraryWorkspace.openBatch=options=>opened.push(options);
   await settle();
-  const [first,second]=env.rows();
-  await env.get('source-load-more').click();
-  const rows=env.rows();
-  assert.ok(rows[0]===first,'the first row keeps its original button');
-  assert.ok(rows[1]===second,'updating the second row keeps its original button');
-  assert.deepEqual(rows.map(row=>row.querySelector('b').textContent),['资料 one','资料 two 已更新','资料 three']);
-  assert.match(rows[1].textContent,/等待 \/ 处理中/);
-  const progress=env.list.querySelector('.source-item-progress');
-  await progress.click();
+  const next=env.get('source-page-next'),previous=env.get('source-page-prev'),status=env.get('source-page-status');
+  assert.ok(next);
+  assert.equal(previous.disabled,true);
+  assert.match(status.textContent,/1 \/ 2/);
+  await next.click();
+  assert.equal(env.rows().length,20);
+  assert.equal(next.disabled,false);
+  assert.match(env.document.querySelector('.source-summary').textContent,/读取失败/);
+  fail=false;
+  await next.click();
+  assert.deepEqual(env.rows().map(row=>row.dataset.source),['last']);
+  assert.match(status.textContent,/2 \/ 2/);
+  assert.equal(next.disabled,true);
+  assert.equal(previous.disabled,false);
+  await env.list.querySelector('.source-item-progress').click();
   assert.equal(opened[0].batchId,'new-batch');
-  assert.equal(opened[0].itemId,'item-two');
-  await rows[1].click();
-  assert.equal(env.title.textContent,'资料 two 已更新');
-  assert.equal(rows[1].getAttribute('aria-current'),'true');
+  assert.equal(opened[0].itemId,'item-last');
+  const requests=env.sourceRequests.length;
+  await previous.click();
+  assert.equal(env.sourceRequests.length,requests,'returning within the same directory uses the page already read');
+  assert.equal(env.rows().length,20);
+  assert.equal(env.rows()[0].dataset.source,'1');
+  assert.equal(previous.disabled,true);
+});
+
+test('the directory prefetches one page and shares the pending read with Next',async()=>{
+  const nextRequest=new Promise(resolve=>{globalThis.setTimeout(resolve,1000);});
+  let requestNext,finishNext;
+  const started=new Promise(resolve=>{requestNext=resolve;});
+  const env=setup({sourceRead:url=>{
+    const cursor=new URL(url,'http://test').searchParams.get('cursor');
+    if(cursor){
+      requestNext();
+      return new Promise(resolve=>{finishNext=resolve;});
+    }
+    return Promise.resolve({documents:[documentRow('first')],total:21,next_cursor:'next'});
+  }});
+  await settle();
+  const prefetched=await Promise.race([started.then(()=>true),nextRequest.then(()=>false)]);
+  assert.equal(prefetched,true,'the next page starts loading before the user clicks');
+  const click=env.get('source-page-next').click();
+  assert.equal(env.sourceRequests.length,2);
+  finishNext({documents:[documentRow('second')],total:21});
+  await click;
+  assert.equal(env.rows()[0].dataset.source,'second');
 });
 
 test('a processing document can reopen the progress for its own batch file from the library',async()=>{

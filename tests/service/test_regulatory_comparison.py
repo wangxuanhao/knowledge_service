@@ -2,6 +2,7 @@ from types import SimpleNamespace
 import time
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from knowledge_service.services.chunking import split_document
@@ -23,6 +24,36 @@ def test_platform_material_filter_includes_legacy_and_platform_rules_only():
     assert matches_filter({'metadata': {}}, PLATFORM_MATERIALS)
     assert matches_filter({'metadata': {'material_category': 'platform_rule'}}, PLATFORM_MATERIALS)
     assert not matches_filter({'metadata': {'material_category': 'regulatory'}}, PLATFORM_MATERIALS)
+
+
+def test_review_queue_filters_exact_match_scope(tmp_path):
+    from knowledge_service.api.regulatory_comparison import install
+    from knowledge_service.repository.core import Repository
+    from knowledge_service.repository.regulatory_comparison import RegulatoryComparisonStore
+
+    repo = Repository(tmp_path / 'comparison-review-scope')
+    project = repo.create_project('法规对照测试')['id']
+    rule = repo.put_record(project, {'id': 'rule', 'kind': 'chunk', 'source_id': 'rule-doc', 'text': '商家应当告知。'})
+    first = repo.put_record(project, {'id': 'first', 'kind': 'chunk', 'source_id': 'regulation', 'text': '第十条'})
+    second = repo.put_record(project, {'id': 'second', 'kind': 'chunk', 'source_id': 'regulation', 'text': '第十一条'})
+    store = RegulatoryComparisonStore(repo)
+    original = store.add(project, first, '', '', [rule], True)
+    store.add(project, first, '', '', [rule], True)
+    store.add(project, first, '淘宝', '', [rule], True)
+    store.add(project, first, '', '发出通知', [rule], True)
+    store.add(project, second, '', '', [rule], True)
+
+    app = FastAPI()
+    install(app, SimpleNamespace(repository=repo))
+    url = f'/api/projects/{project}/regulatory-comparison/reviews'
+    with TestClient(app) as client:
+        response = client.get(url, params={
+            'status': 'pending', 'document_id': 'regulation', 'regulation_chunk_version': first['version_id'],
+            'platform': '', 'requirement': '',
+        })
+        assert response.status_code == 200, response.text
+        assert [item['match_id'] for item in response.json()['items']] == [original]
+        assert len(client.get(url).json()['items']) == 4
 
 
 def test_matches_are_reviewed_once_and_readable_from_both_documents(tmp_path):

@@ -70,12 +70,16 @@ def install(app, service):
                 source_version: str | None = Query(default=None, max_length=200)):
         return invoke(comparisons.listing, p, document=document_id, source_version=source_version, offset=offset)
 
-    # 在项目工作台按待审、已确认、已驳回、未找到四种状态看对照记录，可再按法规文档过滤。
+    # 在项目工作台按待审、已确认、已驳回、未找到四种状态看对照记录，可按法规文档或匹配条件过滤。
     # 默认显示待审候选，通过 next_offset 分页。这条审核视图保留审核人员信息。
     @router.get('/reviews')
     def listing(p: str, status: Literal['pending', 'confirmed', 'rejected', 'not_found'] = 'pending',
-                offset: int = Query(default=0, ge=0), document_id: str | None = Query(default=None, max_length=200)):
-        return invoke(comparisons.listing, p, document=document_id, status=status, offset=offset)
+                offset: int = Query(default=0, ge=0), document_id: str | None = Query(default=None, max_length=200),
+                regulation_chunk_version: str | None = Query(default=None, min_length=1, max_length=200),
+                platform: str | None = Query(default=None, max_length=200),
+                requirement: str | None = Query(default=None, max_length=800)):
+        return invoke(comparisons.listing, p, document=document_id, status=status, offset=offset,
+                      regulation_chunk_version=regulation_chunk_version, platform=platform, requirement=requirement)
 
     # 对检索产生的待审证据作出确认或驳回，记录当前请求的操作者和审核理由。
     # 若记录已经处理或任一原文版本已更新，返回 409，要求基于当前证据重新核对，防止重复裁决或确认过期证据。

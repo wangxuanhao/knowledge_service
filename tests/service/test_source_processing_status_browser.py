@@ -7,13 +7,15 @@ import pytest
 from test_workspace_redesign_ui import redesign_page
 
 
-def test_source_load_more_appends_only_new_directory_rows(redesign_page):
+@pytest.mark.parametrize('width,height', [(1440, 950), (390, 844)])
+def test_source_pagination_keeps_the_directory_bounded(redesign_page, width, height):
     page, errors = redesign_page
+    page.set_viewport_size({'width': width, 'height': height})
 
     def sources(route):
         query = parse_qs(urlparse(route.request.url).query)
         start = int(query.get('cursor', ['0'])[0])
-        end = min(1000, start + 50)
+        end = min(1000, start + int(query['limit'][0]))
         route.fulfill(json={'documents': [
             {'id': f'd-{index}', 'metadata': {'title': f'资料 {index}', 'status': 'completed'}}
             for index in range(start, end)
@@ -22,33 +24,24 @@ def test_source_load_more_appends_only_new_directory_rows(redesign_page):
 
     page.route('**/api/projects/p/sources?*', sources)
     page.evaluate("() => window.KnowledgeTabs.open('sources')")
-    for count in range(50, 950, 50):
-        page.wait_for_function("count => document.querySelectorAll('#source-list .source-item').length === count", arg=count)
-        page.locator('#source-load-more').evaluate('button => button.click()')
-    page.wait_for_function("document.querySelectorAll('#source-list .source-item').length === 950")
-    page.evaluate("""() => {
-      const list = document.getElementById('source-list');
-      const originalRows = [...list.children];
-      let added = 0, removed = 0;
-      const start = performance.now();
-      const observer = new MutationObserver(entries => {
-        for (const entry of entries) {
-          added += entry.addedNodes.length;
-          removed += entry.removedNodes.length;
-        }
-        if (list.children.length !== 1000) return;
-        observer.disconnect();
-        window.sourceAppendMetrics = {added, removed, retained: originalRows.filter(row => row.isConnected).length,
-          elapsed_ms: performance.now() - start};
-      });
-      observer.observe(list, {childList: true});
-      document.getElementById('source-load-more').click();
-    }""")
-    page.wait_for_function('window.sourceAppendMetrics')
-    metrics = page.evaluate('window.sourceAppendMetrics')
-    print('Sources append:', metrics)
-    assert (metrics['added'], metrics['removed'], metrics['retained']) == (50, 0, 950)
-    assert page.locator('#source-list .source-item').last.locator('b').inner_text() == '资料 999'
+    rows = page.locator('#source-list .source-item')
+    status = page.locator('#source-page-status')
+    previous = page.locator('#source-page-prev')
+    next_page = page.locator('#source-page-next')
+    next_page.wait_for()
+    assert previous.is_disabled()
+    assert status.inner_text() == '第 1 / 50 页'
+    next_page.click()
+    page.locator('#source-list [data-source="d-20"]').wait_for()
+    assert rows.count() == 20
+    assert status.inner_text() == '第 2 / 50 页'
+    assert rows.first.locator('b').inner_text() == '资料 20'
+    assert page.locator('.source-results-toolbar').evaluate(
+        '(node) => node.scrollWidth <= node.clientWidth + 1')
+    previous.click()
+    page.locator('#source-list [data-source="d-0"]').wait_for()
+    assert rows.count() == 20
+    assert previous.is_disabled()
     assert errors == []
 
 

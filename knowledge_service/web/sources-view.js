@@ -40,7 +40,7 @@
     materialCategory=value;regulatoryType='';regulatoryIssuer='';typeSelect.value='';issuerInput.value='';
     typeLabel.hidden=issuerLabel.hidden=value!=='regulatory';
     for(const [key,button] of categoryButtons)button.setAttribute('aria-pressed',String(key===value));
-    $('upload-source').textContent=value==='regulatory'?'上传监管依据':'添加文件';
+    $('upload-source').textContent=value==='regulatory'?'上传监管依据':'上传平台规则';
   }
   // 将资料类别、监管文件类型和发布机关合并到公共时间与适用范围。监管依据需要显式类别，旧资料缺少类别时归在平台规则视图。
   // 同一个目录接口因此可服务两种资料页，筛选不会丢掉用户已设置的其他条件。
@@ -55,7 +55,11 @@
   }
   setMaterial(materialCategory);
   const allDocuments=new Map(),directoryRows=new Map();
-  let inFlight=null,nextCursor=null,total=0,directoryCounts=null,appliedQuery='',loadedQuery=null,composing=false;
+  const pageSize=20;
+  const directoryPages=new Map(),pageCacheMs=60000;
+  let prefetchTimer=null;
+  let pageIndex=0,pageCursors=[null];
+  let inFlight=null,nextCursor=null,total=0,directoryCounts=null,appliedQuery='',loadedQuery=null,loadedAt=0,composing=false;
   let retrievalMode='keyword',loadedMode=null,pendingModeChange=false,loadedRelevance=null;
   let searchSteps=[],loadedSteps=null,addingStep=false,searchSucceeded=false,searchLoading=false,boundedBySemantic=false;
   const stepsStamp=()=>JSON.stringify(searchSteps);
@@ -153,7 +157,40 @@
   const emptyClear=document.createElement('button');emptyClear.id='source-empty-clear-search';emptyClear.type='button';emptyClear.className='secondary';emptyClear.textContent='清空搜索';emptyClear.hidden=true;emptyClear.onclick=clearAndLoad;empty.append(emptyClear);
   let richContent=null,detailContent=null,readingControls=null,readingMode='rich',readingNote=null;
   const textReads=new Map();
-  const loadMore=document.createElement('button');loadMore.id='source-load-more';loadMore.type='button';loadMore.className='secondary';loadMore.textContent='加载更多资料';loadMore.hidden=true;layout.after(loadMore);
+  const pager=document.createElement('nav');pager.className='source-pager';pager.hidden=true;
+  pager.setAttribute('aria-label','资料分页');
+  pager.innerHTML='<button id="source-page-prev" type="button" class="secondary">‹ 上一页</button><span id="source-page-status" aria-live="polite"></span><button id="source-page-next" type="button" class="secondary">下一页 ›</button>';
+  const previousPage=pager.querySelector('#source-page-prev'),nextPage=pager.querySelector('#source-page-next');
+  const pageStatus=pager.querySelector('#source-page-status');
+  previousPage.onclick=()=>{if(!previousPage.disabled)return load({targetPage:pageIndex-1});};
+  nextPage.onclick=()=>{if(!nextPage.disabled)return load({targetPage:pageIndex+1});};
+  function renderPager(){
+    pager.hidden=pageIndex===0&&!nextCursor;
+    previousPage.disabled=searchLoading||pageIndex===0;
+    nextPage.disabled=searchLoading||!nextCursor;
+    const pageCount=Math.max(pageIndex+(nextCursor?2:1),Math.ceil(total/pageSize));
+    pageStatus.textContent=pager.hidden?'':`第 ${pageIndex+1} / ${pageCount} 页`;
+  }
+  function resetPager(){
+    clearTimeout(prefetchTimer);directoryPages.clear();
+    pageIndex=0;pageCursors=[null];nextCursor=null;total=0;renderPager();
+  }
+  // 相同检索条件下复用目录分页请求，切换项目或条件继续使用新的目录键。
+  // 前台翻页和预取可以共用同一 Promise。缓存只留四个目录键，成功页短期复用，不完整的结果或读取失败会被移除。
+  // 只有完整结果才可成为下一轮导航的复用依据，以便用户重试时重新向服务核对。
+  function readDirectoryPage(key,fetchPage){
+    const cached=directoryPages.get(key);
+    if(cached&&cached.expires>Date.now())return cached.promise;
+    const entry={promise:fetchPage(),expires:Infinity};
+    directoryPages.delete(key);directoryPages.set(key,entry);
+    if(directoryPages.size>4)directoryPages.delete(directoryPages.keys().next().value);
+    const discard=()=>{if(directoryPages.get(key)===entry)directoryPages.delete(key);};
+    entry.promise.then(result=>{
+      if(result.complete===false)discard();
+      else entry.expires=Date.now()+pageCacheMs;
+    },discard);
+    return entry.promise;
+  }
   const visible=()=>!page.classList.contains('hidden');
   const canWrite=()=>Boolean(window.Auth?.isAdmin?.());
   const scopeStamp=()=>{try{return JSON.stringify(scope());}catch{return null;}};
@@ -204,6 +241,21 @@
   }
   const sizeLabel=size=>typeof size!=='number'||!Number.isFinite(size)||size<0?'':size<1024?size+' B':size>=1048576?(size/1048576).toFixed(1)+' MB':(size/1024).toFixed(1)+' KB';
   const documentTitle=doc=>doc.metadata?.title||doc.metadata?.source_file||'资料 #'+String(doc.id).slice(0,8);
+  function matchLocationButton(doc,project,accepts){
+    const chunkVersionId=doc.match?.chunk_version_id,versionId=doc.metadata?.source_document_version_id;
+    if(!chunkVersionId||!versionId||!window.SourceReader?.open)return null;
+    const label=doc.metadata?.material_category==='regulatory'?'定位条款':'定位相关片段';
+    const button=detailNode('button',label,'secondary source-match-locate');button.type='button';
+    button.setAttribute('aria-haspopup','dialog');
+    button.setAttribute('aria-label',label+' · '+documentTitle(doc));
+    button.onclick=()=>{
+      if(!accepts())return;
+      window.WorkspaceDrawers.close({restoreFocus:false});
+      return window.SourceReader.open({projectId:project,versionId,chunkVersionId,
+        matchKind:doc.match.mode==='keyword'?'keyword':'semantic'});
+    };
+    return button;
+  }
   function buildState(doc){
     const state=doc.metadata?.status;
     if(state==='failed')return {label:'知识构建失败',className:'failed',detail:'原文已安全保留，但实体、关系和片段没有写入知识图谱。可查看后台任务定位原因后重新提交。'};
@@ -270,7 +322,8 @@
       <button type="button" class="source-filter-btn" data-filter="processing"><span class="filter-dot processing"></span>处理中 <span class="filter-count" id="processing-count">0</span></button>
       <button type="button" class="source-filter-btn" data-filter="failed"><span class="filter-dot failed"></span>失败 <span class="filter-count" id="failed-count">0</span></button>`;
     const resultToolbar=document.createElement('div');resultToolbar.className='source-results-toolbar';
-    layout.before(resultToolbar);resultToolbar.append(filterBar,summary);
+    const resultInfo=document.createElement('div');resultInfo.className='source-result-info';
+    layout.before(resultToolbar);resultToolbar.append(filterBar,resultInfo);resultInfo.append(summary,pager);
     filterBar.querySelectorAll('.source-filter-btn').forEach(button=>{
       button.setAttribute('aria-pressed',String(button.dataset.filter===currentFilter));
       button.addEventListener('click',()=>{
@@ -284,40 +337,25 @@
       const active=button.dataset.filter===currentFilter;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));
     });
   }
-  function renderDocumentList(documents,{reset=false}={}){
-    if(reset)list.replaceChildren();
-    const added=document.createDocumentFragment();
-    for(const [id,doc] of new Map(documents.map(doc=>[doc.id,doc]))){
-      const previous=allDocuments.get(id),row=directoryRows.get(id);
-      if(previous&&sameValue(previous,doc))continue;
-      allDocuments.set(id,doc);
+  function renderDocumentList(documents){
+    allDocuments.clear();directoryRows.clear();
+    for(const doc of documents)allDocuments.set(doc.id,doc);
+    const rows=document.createDocumentFragment();
+    for(const [id,doc] of allDocuments){
       const state=buildState(doc);
-      if(currentFilter!=='all'&&state.className!==currentFilter){
-        row?.element.remove();directoryRows.delete(id);continue;
-      }
-      const updated=renderDocumentRow(doc,state,row);
-      directoryRows.set(id,updated);
-      if(row)continue;
-      // An overlapping entry may become visible again after a status change.
-      // Keep its original position even when its new data arrived out of order.
-      let next;
-      if(previous){
-        let after=false;
-        for(const key of allDocuments.keys()){
-          if(after&&directoryRows.has(key)){next=directoryRows.get(key).element;break;}
-          if(key===id)after=true;
-        }
-      }
-      if(next)next.before(updated.element);else added.append(updated.element);
+      if(currentFilter!=='all'&&state.className!==currentFilter)continue;
+      const {element,button}=renderDocumentRow(doc,state);
+      directoryRows.set(id,button);
+      rows.append(element);
     }
-    list.append(added);updateCounts();
+    list.replaceChildren(rows);updateCounts();
     if(!allDocuments.size){
       if(appliedQuery){
         if(boundedSearch())message('本次召回范围内无资料',`本次最多100片段召回范围内，当前条件和处理状态下没有可展示的资料。可调整条件、切换状态或清空搜索。`);
         else message('没有匹配的资料',`当前范围和处理状态下，搜索“${appliedQuery}”无结果。可调整关键词、切换状态或清空搜索。`);return;
       }
       if(currentFilter!=='all'&&directoryCounts?.all){message('当前筛选无结果','可切换其他处理状态查看资料。');return;}
-      message('当前范围暂无原文',canWrite()?'可以切换项目、调整筛选条件，或点击“添加文件”上传资料。':'可以切换项目或调整筛选条件查看已有资料。');return;
+      message('当前范围暂无原文',canWrite()?`可以切换项目、调整筛选条件，或点击“${$('upload-source').textContent}”上传资料。`:'可以切换项目或调整筛选条件查看已有资料。');return;
     }
     if(!directoryRows.size){
       const labels={ready:'处理完成或待核验',processing:'处理中',failed:'失败',all:'所有'};
@@ -325,17 +363,14 @@
     }
     layout.classList.remove('is-empty');empty.hidden=true;
   }
-  function renderDocumentRow(doc,state,row){
-    const button=row?.button||document.createElement('button');
-    if(!row){
-      const id=doc.id;
-      button.type='button';button.className='source-item';button.dataset.source=String(id);
-      button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-controls','source-detail-drawer');
-      button.setAttribute('aria-current',String(selected===id));
-      button.addEventListener('click',()=>{
-        if(directoryRows.get(id)?.button===button)return openDocument(allDocuments.get(id),button);
-      });
-    }
+  function renderDocumentRow(doc,state){
+    const button=document.createElement('button'),id=doc.id;
+    button.type='button';button.className='source-item';button.dataset.source=String(id);
+    button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-controls','source-detail-drawer');
+    button.setAttribute('aria-current',String(selected===id));
+    button.addEventListener('click',()=>{
+      if(directoryRows.get(id)===button)return openDocument(doc,button);
+    });
     const file=documentFile(doc.metadata);
     const platform=platformLabel(doc);
     const stage=sourceProcessingStage(doc,state);
@@ -353,21 +388,29 @@
       }
     }
     const project=loadedProject,stamp=loadedScope;
+    const isVisibleRow=()=>directoryRows.get(id)===button&&loadedProject===project&&sameContext(project,stamp);
     const progress=doc.processing_task||state.className!=='ready'?
-      progressButton(doc,project,()=>loadedProject===project&&sameContext(project,stamp),doc.processing_task||doc.metadata,row?.progress):null;
-    const focused=document.activeElement===button||document.activeElement===row?.progress?document.activeElement:null;
-    let element=row?.element||button;
-    // Keep the document and progress actions separately focusable.
-    if(progress&&!row?.progress){
-      progress.classList.add('source-item-progress');
-      element=detailNode('div',undefined,'source-directory-row');
-      if(row)button.before(element);
-      element.append(button,progress);
-    }else if(!progress&&row?.progress){
-      element.before(button);element.remove();element=button;
+      progressButton(doc,project,isVisibleRow,doc.processing_task||doc.metadata):null;
+    let clauses;
+    if(state.className==='ready'&&doc.metadata?.material_category==='regulatory'&&window.RegulatoryComparison?.openRegulation){
+      clauses=detailNode('button','条款与关联','secondary source-clause-link');
+      clauses.type='button';clauses.setAttribute('aria-haspopup','dialog');
+      clauses.setAttribute('aria-label','条款与关联 · '+documentTitle(doc));
+      clauses.onclick=()=>{if(isVisibleRow())return window.RegulatoryComparison.openRegulation(project,doc,clauses);};
     }
-    if(focused&&focused!==document.activeElement)(focused===button?button:progress||button).focus({preventScroll:true});
-    return {element,button,progress};
+    const locate=appliedQuery?matchLocationButton(doc,project,isVisibleRow):null;
+    let element=button;
+    // Keep the document and progress actions separately focusable.
+    if(progress||clauses||locate){
+      element=detailNode('div',undefined,'source-directory-row');
+      element.append(button);
+      const actions=detailNode('div',undefined,'source-directory-actions');
+      if(locate)actions.append(locate);
+      if(clauses)actions.append(clauses);
+      if(progress){progress.classList.add('source-item-progress');actions.append(progress);}
+      element.append(actions);
+    }
+    return {element,button};
   }
   function sourceProcessingStage(doc,state){
     const task=doc.processing_task;
@@ -387,8 +430,9 @@
     button.setAttribute('aria-haspopup','dialog');
     button.onclick=()=>{
       if(!accepts()||!button.isConnected)return;
-      const trigger=button.classList.contains('source-item-progress')?button:directoryRows.get(doc.id)?.button;
-      if(batchAvailable)window.LibraryWorkspace.openBatch({projectId:project,batchId,itemId,trigger});
+      const trigger=button.classList.contains('source-item-progress')?button:directoryRows.get(doc.id);
+      if(batchAvailable)window.LibraryWorkspace.openBatch({projectId:project,batchId,itemId,trigger,
+        materialCategory:doc.metadata?.material_category||'platform_rule'});
       else{
         window.WorkspaceDrawers.close({restoreFocus:false});
         window.IngestResults.watch(jobId,documentTitle(doc),{projectId:project,mode:doc.metadata?.extraction_mode,focus:true,trigger});
@@ -424,11 +468,8 @@
     if(doc.match&&window.SourceMatchView){
       const explanation=detailNode('section',undefined,'source-match-explanation');
       explanation.append(detailNode('h4','为什么找到这份资料'));window.SourceMatchView.render(explanation,doc.match,{detail:true});meta.prepend(explanation);
-      if(doc.match.chunk_version_id&&doc.metadata?.source_document_version_id&&window.SourceReader){
-        const locate=detailNode('button','定位相关片段','secondary');locate.type='button';explanation.append(locate);
-        locate.onclick=()=>{window.WorkspaceDrawers.close({restoreFocus:false});window.SourceReader.open({projectId:project,versionId:doc.metadata.source_document_version_id,
-          chunkVersionId:doc.match.chunk_version_id,matchKind:'semantic'});};
-      }
+      const locate=matchLocationButton(doc,project,accepts);
+      if(locate)explanation.append(locate);
     }
     renderDetailTabs(doc,project,stamp,ticket);
     await showText(doc,project,accepts);if(!accepts())return;body.scrollTop=0;
@@ -556,8 +597,9 @@
     const runTools=detailNode('section',undefined,'source-run-tools');runTools.hidden=true;
     const runActions=detailNode('div',undefined,'source-run-actions');runTools.append(runActions);
     const currentDocument=()=>drawer.dialog.open&&selected===doc.id&&sameContext(project,stamp,ticket);
-    if(doc.version_id&&window.openDocumentDuplicateReview){
-      const duplicate=detailNode('button','查重本文件','secondary');duplicate.type='button';
+    if(doc.version_id&&doc.metadata?.extraction_mode!=='documents'&&window.openDocumentDuplicateReview){
+      const duplicate=detailNode('button','查找重复实体','secondary');duplicate.type='button';
+      duplicate.title='核对这份资料提取的实体，可切换到与项目其他实体比对';
       duplicate.setAttribute('aria-haspopup','dialog');duplicate.setAttribute('aria-controls','ledger-governance-drawer');
       duplicate.onclick=()=>{
         if(currentDocument())window.openDocumentDuplicateReview({projectId:project,id:doc.id,version_id:doc.version_id,title:documentTitle(doc)});
@@ -569,7 +611,8 @@
     renderReprocessing(runTools,runActions,doc,project,stamp,ticket);
     meta.append(readingToolbar,runTools);
     const views=[['text','原文'],['assertions','抽取结果'],['runs','处理记录'],['history','修订记录']];
-    if(window.RegulatoryComparison)views.splice(1,0,['regulatory','法规对照']);
+    if(window.RegulatoryComparison)views.splice(1,0,['regulatory',doc.metadata?.material_category==='regulatory'?'条款与关联':'关联法规']);
+    const regulatoryReads=new Map();
     let regulatoryLoad=null;
     for(const [name,label] of views){
       const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=label;button.setAttribute('aria-pressed',String(name==='text'));
@@ -582,7 +625,7 @@
         const accepts=()=>request===detailSerial&&drawer.dialog.open&&selected===id&&activeTab===name&&button.isConnected&&sameContext(project,stamp,ticket);
         if(name==='text')return showText(doc,project,accepts);
         if(name==='regulatory'){
-          const load={reads:regulatoryLoad?.reads||new Map()};
+          const load={reads:regulatoryReads};
           regulatoryLoad=load;
           try{
             await window.RegulatoryComparison.renderDocument(body,{doc,project,accepts,initialReads:load.reads});
@@ -808,54 +851,79 @@
       body.append(item);
     }
   }
-  function load({append=false,reuse=false}={}){
+  // 一次目录请求固定项目、已应用范围、类别、查询词、检索步骤、模式与相关性参数。游标只在这些条件一致时用于继续翻页。
+  // 切换查询从第一页重新读取，清空旧游标和详情选择。翻页失败会保留当前页。回包必须与最新序号和请求条件一致。
+  // 只有无关键词、页完整且有下一页时才预取，避免在检索切换时为即将丢弃的搜索批次再请求一页。
+  function load({targetPage,reuse=false}={}){
     const project=current,ticket=window.WorkspaceContext?.ticket(project,'sources');
     if(!project){searchSucceeded=false;searchLoading=false;renderSearchSteps();refresh.disabled=false;summary.textContent='尚未选择项目';message('选择项目后自动展示原文','请在左侧选择已有项目。');return false;}
     let filter,stamp,relevance,relevanceStamp;
     try{filter=scope();stamp=JSON.stringify(filter);relevance=window.SearchRelevance?.read('source')||{};relevanceStamp=JSON.stringify(relevance);}catch(error){searchSucceeded=false;searchLoading=false;renderSearchSteps();refresh.disabled=false;message('筛选条件不正确',error.message);return false;}
-    const state=currentFilter,term=appliedQuery,mode=retrievalMode,chain=stepsStamp(),cursor=append?nextCursor:null;
+    const paging=targetPage!==undefined;
+    const cursor=paging?(targetPage>pageIndex?nextCursor:pageCursors[targetPage]):null;
+    const state=currentFilter,term=appliedQuery,mode=retrievalMode,chain=stepsStamp();
     const material=materialCategory,regulatoryFilter=JSON.stringify([regulatoryType,regulatoryIssuer]);
-    const key=JSON.stringify([project,stamp,state,term,mode,chain,cursor,relevanceStamp,material,regulatoryFilter]);
+    const pageKey=after=>JSON.stringify([project,stamp,state,term,mode,chain,after,relevanceStamp,material,regulatoryFilter]);
+    const key=pageKey(cursor);
     if(inFlight?.key===key&&inFlight.serial===serial)return inFlight.promise;
-    if(reuse&&loadedProject===project&&loadedScope===stamp&&loadedState===state&&loadedQuery===term&&loadedMode===mode&&loadedSteps===chain&&loadedRelevance===relevanceStamp&&loadedMaterial===material&&loadedRegulatoryType===regulatoryFilter)return Promise.resolve(true);
+    if(reuse&&Date.now()-loadedAt<pageCacheMs&&loadedProject===project&&loadedScope===stamp&&loadedState===state&&loadedQuery===term&&loadedMode===mode&&loadedSteps===chain&&loadedRelevance===relevanceStamp&&loadedMaterial===material&&loadedRegulatoryType===regulatoryFilter)return Promise.resolve(true);
     const request=++serial,accepts=()=>request===serial&&sameContext(project,stamp,ticket)&&currentFilter===state&&appliedQuery===term&&retrievalMode===mode&&stepsStamp()===chain&&materialCategory===material&&JSON.stringify([regulatoryType,regulatoryIssuer])===regulatoryFilter&&JSON.stringify(window.SearchRelevance?.read('source')||{})===relevanceStamp;
+    clearTimeout(prefetchTimer);
     searchLoading=true;
-    if(!append){searchSucceeded=false;boundedBySemantic=false;}
+    if(!paging){searchSucceeded=false;boundedBySemantic=false;}
     renderSearchSteps();
-    if(!append){closeDetail();loadedProject=null;loadedScope=null;loadedState=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;nextCursor=null;setCountsLoading(true);
+    if(!paging){closeDetail();loadedProject=null;loadedScope=null;loadedState=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;resetPager();setCountsLoading(true);
       summary.textContent=semanticSearch()?'正在进行'+modeLabel(mode)+'召回…':'正在读取当前项目的原文…';
       // 检索进行中不显示空状态卡片，只保留列表占位，避免先呈现一张“没有结果”样式的卡片。
       empty.hidden=true;layout.classList.remove('is-empty');
       list.innerHTML='<div class="source-placeholder">'+(semanticSearch()?modeLabel(mode)+'召回中，首次查询需要编码，请稍候…':'正在加载文档目录…')+'</div>';}
-    refresh.disabled=true;loadMore.disabled=true;loadMore.hidden=!append;
+    refresh.disabled=true;renderPager();
     const promise=(async()=>{try{
-      const query='?limit=50&summary_only=true&state='+encodeURIComponent(state)+(term?'&query='+encodeURIComponent(term):'')+(rankedMode(mode)?'&retrieval_mode='+encodeURIComponent(mode):'')+(cursor?'&cursor='+encodeURIComponent(cursor):'');
+      const query='?limit='+pageSize+'&summary_only=true&state='+encodeURIComponent(state)+(term?'&query='+encodeURIComponent(term):'')+(rankedMode(mode)?'&retrieval_mode='+encodeURIComponent(mode):'');
       const scoped=withMaterial(filter);
-      const result=await api('/api/projects/'+encodeURIComponent(project)+'/sources'+query,searchSteps.length?{...scoped,...relevance,search_steps:JSON.parse(chain)}:{...scoped,...relevance});
+      const requestBody=searchSteps.length?{...scoped,...relevance,search_steps:JSON.parse(chain)}:{...scoped,...relevance};
+      const fetchPage=after=>readDirectoryPage(pageKey(after),()=>api('/api/projects/'+encodeURIComponent(project)+'/sources'+query+(after?'&cursor='+encodeURIComponent(after):''),requestBody));
+      const result=await fetchPage(cursor);
       if(!accepts())return false;
       loadedProject=project;loadedScope=stamp;loadedState=state;loadedQuery=term;loadedMode=mode;loadedSteps=chain;loadedRelevance=relevanceStamp;searchSucceeded=true;boundedBySemantic=result.bounded_by_semantic===true;
+      loadedAt=Date.now();
       loadedMaterial=material;loadedRegulatoryType=regulatoryFilter;
+      if(paging){closeDetail();pageIndex=targetPage;pageCursors[pageIndex]=cursor;}
       nextCursor=result.next_cursor||null;directoryCounts=result.counts||null;
-      renderDocumentList(result.documents||[],{reset:!append});total=result.total??allDocuments.size;
+      renderDocumentList(result.documents||[]);total=result.total??allDocuments.size;
       summary.textContent=searchSteps.length&&boundedSearch()
-        ?`召回范围内继续检索 · ${searchSteps.length+1} 步条件 · 已命中 ${directoryCounts?.all??total} 份 · 已加载 ${allDocuments.size} 份${result.complete===false?' · 召回不完整，请刷新重试':''}`
+        ?`召回范围内继续检索 · ${searchSteps.length+1} 步条件 · 已命中 ${directoryCounts?.all??total} 份${result.complete===false?' · 召回不完整，请刷新重试':''}`
         :semanticSearch()
-        ?`${modeLabel(mode)}召回 · “${term}” · 本次召回 ${directoryCounts?.all??total} 份资料（最多100片段）· 已加载 ${allDocuments.size} 份${result.complete===false?' · 召回不完整，请刷新重试':''}`
-        :(term?`搜索“${term}” · `:'')+`当前范围共 ${total} 篇 · 已加载 ${allDocuments.size} 篇 · 选择资料查看详情${result.complete===false?' · 结果不完整，请刷新重试':''}`;
-      loadMore.hidden=!nextCursor;
+        ?`${modeLabel(mode)}召回 · “${term}” · 本次召回 ${directoryCounts?.all??total} 份资料（最多100片段）${result.complete===false?' · 召回不完整，请刷新重试':''}`
+        :(term?`搜索“${term}” · `:'')+`当前范围共 ${total} 份资料${result.complete===false?' · 结果不完整，请刷新重试':''}`;
+      if(!term&&nextCursor&&result.complete!==false){
+        const upcoming=nextCursor;
+        prefetchTimer=setTimeout(()=>{
+          if(visible()&&accepts())fetchPage(upcoming).catch(()=>{});
+        },300);
+      }
       return true;
     }catch(error){
       if(accepts()){
-        if(append)summary.textContent='加载更多资料失败：'+error.message+'；可重试。';
+        if(paging)summary.textContent='加载第 '+(targetPage+1)+' 页失败：'+error.message+'；可重试。';
         else{summary.textContent=semanticSearch()?modeLabel(mode)+'召回失败':'原文加载失败';message(semanticSearch()?'暂时无法进行'+modeLabel(mode)+'召回':'暂时无法读取原文',error.message+'；请点击右上角“刷新”重试。');}
       }return false;
-    }finally{if(request===serial){searchLoading=false;setCountsLoading(false);renderSearchSteps();refresh.disabled=false;loadMore.disabled=false;if(inFlight?.serial===request)inFlight=null;}}
+    }finally{if(request===serial){searchLoading=false;setCountsLoading(false);renderSearchSteps();refresh.disabled=false;renderPager();if(inFlight?.serial===request)inFlight=null;}}
     })();
     inFlight={key,serial:request,promise};return promise;
   }
   createFilterUI();
   let loadedMaterial=null,loadedRegulatoryType=null;
-  window.SourcesView={materialCategory:()=>materialCategory,async open(){window.KnowledgeTabs?.open('sources');return load({reuse:true});}};
+  window.SourcesView={
+    materialCategory:()=>materialCategory,
+    async open(){window.KnowledgeTabs?.open('sources');return load({reuse:true});},
+    openRegulatoryCatalog(){
+      closeDetail();
+      if(materialCategory!=='regulatory'){setMaterial('regulatory');resetSearch();}
+      window.KnowledgeTabs?.open('sources');
+      return load({reuse:true});
+    }
+  };
   // Citation deep links are explicit selections, so they may open the matching drawer.
   // 证据跳转是用户明确选择。先清除资料列表的查询与状态筛选，再尝试按 ID 定位，并用独立的引用跳转序号处理连续点击。
   window.selectSource=async sourceId=>{
@@ -874,19 +942,17 @@
       if(doc){
         const category=doc.metadata?.material_category==='regulatory'?'regulatory':'platform_rule';
         if(category!==materialCategory||regulatoryType||regulatoryIssuer){setMaterial(category);await load();if(citation!==citationSerial||project!==current)return;}
-        renderDocumentList([doc]);
       }
     }
     if(!doc)throw Error('当前范围没有这条原文');
-    const button=directoryRows.get(sourceId)?.button;
-    if(!button)throw Error('当前范围没有这条原文');await openDocument(doc,button);
+    await openDocument(doc,directoryRows.get(sourceId)||refresh);
   };
-  refresh.onclick=()=>load();loadMore.onclick=()=>nextCursor&&load({append:true});
+  refresh.onclick=()=>load();
   // Auth resolves asynchronously; its body role classes own entry visibility.
   const upload=$('upload-source');upload.classList.add('admin-only');
-  upload.onclick=()=>{if(!canWrite())return;if(window.LibraryWorkspace)window.LibraryWorkspace.open('upload');else window.KnowledgeTabs.open('ingest');};
-  document.querySelector('[data-tab="sources"]')?.addEventListener('click',()=>load());
+  upload.onclick=()=>{if(!canWrite())return;if(window.LibraryWorkspace)window.LibraryWorkspace.open('upload',{trigger:upload,materialCategory});else window.KnowledgeTabs.open('ingest');};
+  document.querySelector('[data-tab="sources"]')?.addEventListener('click',()=>load({reuse:true}));
   document.addEventListener('workspace:scope-changed',event=>{if(event.detail.page==='sources'){serial++;closeDetail();if(visible())load();}});
-  $('project').addEventListener('change',()=>{serial++;resetSearch();closeDetail();loadedProject=null;loadedScope=null;loadedState=null;loadedQuery=null;loadedMode=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;nextCursor=null;loadMore.hidden=true;updateCounts();message('正在切换项目','进入资料库后会自动加载。');if(visible())load();});
+  $('project').addEventListener('change',()=>{serial++;resetSearch();closeDetail();loadedProject=null;loadedScope=null;loadedState=null;loadedQuery=null;loadedMode=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;resetPager();updateCounts();message('正在切换项目','进入资料库后会自动加载。');if(visible())load();});
   if(visible())load();
 })();

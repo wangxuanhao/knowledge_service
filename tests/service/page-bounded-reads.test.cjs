@@ -76,14 +76,14 @@ test('sources navigation and a citation share one directory read, then fetch onl
   const env=setup();await settle();const requests=[];
   env.context.api=(url,body,method)=>new Promise(resolve=>requests.push({url,body,method,resolve}));
   const loading=env.refresh.click(),opening=env.context.SourcesView.open(),citation=env.context.selectSource('one');await settle();
-  assert.equal(requests.length,1);assert.match(requests[0].url,/\/sources\?limit=50&summary_only=true&state=all/);
+  assert.equal(requests.length,1);assert.match(requests[0].url,/\/sources\?limit=20&summary_only=true&state=all/);
   requests[0].resolve({documents:[{...documentRow('one'),text:undefined}],total:1,counts:{all:1,ready:1,processing:0,failed:0},next_cursor:null});await settle();
   assert.equal(requests.length,2);assert.match(requests[1].url,/\/records\/one$/);
   assert.equal(requests[1].method,'GET');requests[1].resolve(documentRow('one'));
   await Promise.all([loading,opening,citation]);assert.equal(env.body.textContent,'原文 one');
 });
 
-test('source pages preserve global status counts, load more and resolve citations outside the page',async()=>{
+test('source pages preserve global status counts across pages and resolve citations outside the page',async()=>{
   const env=setup();await settle();const reads=[];
   env.context.api=async(url,body,method)=>{
     reads.push({url,body,method});
@@ -93,7 +93,7 @@ test('source pages preserve global status counts, load more and resolve citation
     return {documents:[{...documentRow(query.get('cursor')?'two':'one'),text:undefined}],next_cursor:query.get('cursor')?null:'next',total:70,counts:{all:100,ready:70,processing:20,failed:10}};
   };
   await env.refresh.click();assert.equal(env.get('all-count').textContent,'100');assert.equal(env.get('failed-count').textContent,'10');
-  const more=env.get('source-load-more');assert.ok(more);await more.click();assert.equal(env.rows().length,2);assert.match(reads.at(-1).url,/cursor=next/);
+  const more=env.get('source-page-next');assert.ok(more);await more.click();assert.equal(env.rows().length,1);assert.match(reads.at(-1).url,/cursor=next/);
   await env.filter('ready').click();await settle();assert.match(reads.at(-1).url,/state=ready/);assert.equal(env.rows().length,1);assert.equal(env.get('all-count').textContent,'100');
   await env.context.selectSource('remote');assert.ok(reads.some(item=>item.url.includes('document_id=remote')));assert.equal(env.title.textContent,'资料 remote');assert.equal(env.body.textContent,'原文 remote');
 });

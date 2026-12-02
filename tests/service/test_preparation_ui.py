@@ -18,7 +18,7 @@ def progress_workbench(browser):
     page.route('http://progress.test/', lambda r: r.fulfill(body=markup, content_type='text/html; charset=utf-8'))
     page.route('http://progress.test/api/**', lambda r: r.fulfill(json={
         'documents': [], 'items': [], 'concurrency_choices': ['auto']}))
-    page.goto('http://progress.test/')
+    page.goto('http://progress.test/', wait_until='domcontentloaded', timeout=30000)
     page.evaluate("""() => {
       document.documentElement.classList.remove('auth-pending');
       window.$ = id => document.getElementById(id);
@@ -47,6 +47,125 @@ def progress_workbench(browser):
         yield SimpleNamespace(page=page, project='p')
     finally:
         page.close()
+
+
+@pytest.mark.parametrize(('mode', 'action'), [
+    ('documents', '开始建立检索索引'),
+    ('discovery', '开始发现候选'),
+    ('ontology', '开始知识抽取'),
+])
+def test_regulatory_upload_saves_the_selected_processing_mode(progress_workbench, mode, action):
+    page = progress_workbench.page
+    page.evaluate("""() => {
+      const mode = document.createElement('select');
+      mode.id = 'extraction-mode';
+      for (const value of ['ontology', 'discovery', 'documents']) mode.add(new Option(value, value));
+      $('ingest-mode-slot').append(mode);
+      window.readParseSettings = () => ({chunk_strategy: $('parse-strategy').value});
+      window.IngestOntology = {
+        refresh() {},
+        settings(project, mode) { return mode === 'ontology' ? {ontology_id: 'released'} : {}; }
+      };
+      localStorage.setItem('kg_preparation:local:p:regulatory', 'law-draft');
+    }""")
+    evidence = {'id': 'law', 'original_name': '法规.md', 'status': 'staged',
+                'metadata_version': 1, 'options': {'metadata': {'material_category': 'regulatory'}}}
+    draft = {'id': 'law-draft', 'items': [evidence], 'settings_version': 0}
+    draft_path = '**/projects/p/preparations/law-draft'
+    submissions = []
+
+    def configure(route):
+        draft['publication_settings'] = route.request.post_data_json['settings']
+        draft['settings_version'] += 1
+        route.fulfill(json=draft)
+
+    def parse(route):
+        evidence.update(status='completed', result_ready=True, chunk_version='clauses')
+        route.fulfill(json=draft)
+
+    def publish(route):
+        submissions.append(route.request.post_data_json)
+        evidence['status'] = 'published'
+        route.fulfill(status=202, json={'session': draft})
+
+    page.route(draft_path, lambda route: route.fulfill(json=draft))
+    page.route(draft_path + '/settings', configure)
+    page.route(draft_path + '/parse', parse)
+    page.route(draft_path + '/publish', publish)
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    page.get_by_role('button', name='上传监管依据', exact=True).click()
+    page.get_by_role('button', name='下一步：配置资料', exact=True).click()
+    mode_select = page.locator('#extraction-mode')
+    assert mode_select.is_visible()
+    assert mode_select.input_value() == 'documents'
+    if mode != 'documents':
+        mode_select.select_option(mode)
+    assert page.locator('#parse-strategy').input_value() == 'regulatory'
+    assert page.locator('#parse-strategy').is_disabled()
+    page.get_by_role('button', name='开始解析（1 份）', exact=True).click()
+    page.get_by_role('button', name='下一步：确认处理', exact=True).click()
+    with page.expect_response(draft_path + '/publish') as response:
+        page.get_by_role('button', name=action + '（1 份）', exact=True).click()
+    assert response.value.status == 202
+    page.get_by_role('button', name='下一步：配置资料', exact=True).wait_for()
+    assert mode_select.input_value() == 'documents'
+    assert draft['publication_settings'] == {
+        'chunk_strategy': 'regulatory', 'extraction_mode': mode,
+        **({'ontology_id': 'released'} if mode == 'ontology' else {}),
+    }
+    assert submissions[0]['settings_version'] == draft['settings_version']
+    assert submissions[0]['result_versions'] == {'law': 'clauses'}
+
+
+def test_upload_entry_creates_a_draft_with_its_explicit_material_category(progress_workbench):
+    page = progress_workbench.page
+    drafts = {}
+    scopes = []
+    root = '**/projects/p'
+
+    def create(route):
+        defaults = route.request.post_data_json['defaults']
+        category = defaults.get('metadata', {}).get('material_category')
+        identifier = 'draft-' + str(len(drafts))
+        drafts[identifier] = category
+        route.fulfill(status=201, json={'id': identifier, 'defaults': defaults, 'items': []})
+
+    def upload(route):
+        identifier = route.request.url.split('/')[-2]
+        route.fulfill(status=201, json={'id': identifier + '-file', 'original_name': '样本.md',
+                                       'status': 'staged', 'metadata_version': 1, 'options': {}})
+
+    def sources(route):
+        scopes.append(route.request.post_data_json['filters'])
+        route.fulfill(json={'documents': [], 'total': 0})
+
+    page.route(root + '/preparations', create)
+    page.route(root + '/preparations/*/files', upload)
+    page.route(root + '/sources?*', sources)
+    page.route('**/api/ingest/capabilities', lambda route: route.fulfill(json={
+        'supported_extensions': ['.md'], 'max_file_bytes': 25_000_000,
+    }))
+    drawer = page.locator('#library-workspace-drawer')
+
+    for tab, category in [('平台规则', 'platform_rule'), ('监管依据', 'regulatory')]:
+        page.get_by_role('button', name=tab, exact=True).click()
+        with page.expect_response(root + '/sources?*'):
+            page.get_by_role('button', name='刷新', exact=True).click()
+        source_upload = page.locator('#upload-source')
+        assert source_upload.inner_text() == '上传' + tab
+        source_upload.click()
+        assert drawer.locator('#library-workspace-drawer-title').inner_text() == '上传' + tab
+        with page.expect_response(root + '/preparations/*/files') as response:
+            drawer.locator('#preparation-files').set_input_files({
+                'name': '样本.md', 'mimeType': 'text/markdown', 'buffer': b'Test source',
+            })
+        identifier = response.value.url.split('/')[-2]
+        assert drafts[identifier] == category
+        drawer.get_by_role('button', name='关闭 ×', exact=True).click()
+    classification = {'field': 'metadata.material_category', 'op': 'eq'}
+    assert {'or': [{**classification, 'value': 'platform_rule'},
+                   {**classification, 'op': 'exists', 'value': False}]} in scopes
+    assert {**classification, 'value': 'regulatory'} in scopes
 
 
 def test_library_reopens_the_current_file_progress_without_visiting_jobs(progress_workbench):
@@ -116,14 +235,16 @@ def test_regulatory_directory_matches_a_selected_article(progress_workbench):
     assert page.get_by_role('button', name='上传监管依据', exact=True).is_visible()
     page.locator('.source-item').filter(has_text='监管办法').click()
     detail = page.locator('#source-detail-drawer')
-    detail.get_by_role('button', name='法规对照', exact=True).click()
-    detail.get_by_text('自动续费前五日提醒用户。', exact=True).wait_for()
-    detail.get_by_label('匹配平台', exact=True).fill('淘宝')
-    detail.get_by_label('要核对的要求（可选）').fill('续费前提醒')
-    detail.get_by_role('button', name='匹配平台规则', exact=True).click()
-    detail.get_by_text('本次找到 2 条候选。', exact=False).wait_for()
+    detail.get_by_role('button', name='条款与关联', exact=True).click()
+    detail.get_by_text('逐条查看与匹配', exact=True).click()
+    detail.locator('blockquote').get_by_text('自动续费前五日提醒用户。', exact=True).wait_for()
+    detail.get_by_label('平台（可选）', exact=True).fill('淘宝')
+    detail.get_by_text('补充匹配要求（可选）', exact=True).click()
+    detail.get_by_label('匹配要求', exact=True).fill('续费前提醒')
+    detail.get_by_role('button', name='查找对应规则', exact=True).click()
+    detail.get_by_text('找到 2 条候选', exact=False).wait_for()
     assert sent == [{'chunk_version_id': 'article-18', 'platform': '淘宝', 'requirement': '续费前提醒'}]
-    assert detail.get_by_text('记录已检索资料中未找到', exact=True).is_visible()
+    assert detail.get_by_text('记录未找到对应规则', exact=True).is_visible()
 
 
 def test_regulatory_tab_reuses_pending_requests_and_can_retry(progress_workbench):
@@ -149,28 +270,29 @@ def test_regulatory_tab_reuses_pending_requests_and_can_retry(progress_workbench
     page.route(root + '/sources?*', lambda route: route.fulfill(json={'documents': [regulation], 'total': 1}))
     page.route(root + '/records/law', lambda route: route.fulfill(json=regulation))
     page.route(root + '/regulatory-comparison/articles/law', articles)
-    page.route(root + '/regulatory-comparison/documents/law?*', results)
+    page.route(root + '/regulatory-comparison/documents/law*', results)
     page.get_by_role('button', name='监管依据', exact=True).click()
     page.locator('.source-item').filter(has_text='监管办法').click()
     detail = page.locator('#source-detail-drawer')
-    comparison = detail.get_by_role('button', name='法规对照', exact=True)
+    comparison = detail.get_by_role('button', name='条款与关联', exact=True)
     with page.expect_request('**/regulatory-comparison/articles/law'):
         comparison.click()
-    empty_results = detail.get_by_text('该资料暂无已确认的法规对照。', exact=True)
-    empty_results.wait_for()
     comparison.click()
     detail.get_by_role('button', name='原文', exact=True).click()
     comparison.click()
-    empty_results.wait_for()
-    counts = (len(article_requests), len(result_requests))
+    detail.get_by_text('正在读取法规条款…', exact=True).wait_for()
+    assert (len(article_requests), len(result_requests)) == (1, 0)
     article_requests[0].fulfill(status=503)
-    assert counts == (1, 1)
-    detail.get_by_role('status').filter(has_text='暂时无法匹配').wait_for()
+    detail.get_by_role('status').filter(has_text='条款读取失败').wait_for()
 
-    comparison.click()
-    detail.get_by_text(article['text'], exact=True).wait_for()
+    detail.get_by_role('button', name='重试加载条款', exact=True).click()
+    detail.get_by_text('逐条查看与匹配', exact=True).click()
+    detail.locator('blockquote').get_by_text(article['text'], exact=True).wait_for()
+    assert (len(article_requests), len(result_requests)) == (2, 0)
+    detail.get_by_text('已关联结果', exact=True).click()
+    empty_results = detail.get_by_text('该资料暂无已确认的法规对照。', exact=True)
     empty_results.wait_for()
-    assert (len(article_requests), len(result_requests)) == (2, 2)
+    assert (len(article_requests), len(result_requests)) == (2, 1)
 
 
 def test_library_restores_submission_preview_progress_after_closing_the_drawer(progress_workbench):
@@ -352,7 +474,7 @@ def test_native_file_entry_uses_staged_api_and_documents_mode(native_workbench, 
     page.get_by_role('button', name='查看正文与切片').wait_for(timeout=10000)
     assert page.locator('#extraction-mode').input_value() == 'documents'
     page.get_by_role('button', name='下一步：确认处理').click()
-    with page.expect_response(lambda response: response.url.endswith('/publish')) as publication:
+    with page.expect_response(lambda response: response.url.endswith('/publish'), timeout=30000) as publication:
         page.get_by_role('button', name='开始建立检索索引（1 份）').click()
     assert publication.value.status == 202
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -458,7 +580,10 @@ def test_native_same_name_files_and_mixed_platform_bulk_configuration(native_wor
       files.items.add(new File(['第二份资料正文'], 'rules.txt', {type:'text/plain',lastModified:123}));
       input.files=files.files;input.dispatchEvent(new Event('change'));
     }""")
-    page.wait_for_function("document.querySelectorAll('[data-preparation-step=\"0\"] .preparation-file[data-item-id]').length===2")
+    page.wait_for_function(
+        "document.querySelectorAll('[data-preparation-step=\"0\"] .preparation-file[data-item-id]').length===2",
+        timeout=20000,
+    )
     page.get_by_role('button', name='下一步：配置资料').click()
     page.get_by_role('button', name='批量设置所选文件').click()
     editor = page.locator('.preparation-editor')

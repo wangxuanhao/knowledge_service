@@ -40,7 +40,7 @@ function setup(){
   make('section','ingest-batches',null,host);make('div',null,'ingest-results-bar',host);const structured=make('details',null,'structured-import',host);make('summary',null,null,structured);make('textarea','batch',null,structured);
   const sources=make('section','tab-sources'),sourcePanel=make('div',null,'panel',sources),controls=make('div',null,'row',sourcePanel);make('button','upload-source',null,controls);
   make('button','open-ingest-results');make('div','chunk-preview');make('div','status');const project=make('select','project');project.value='p';project.selectedOptions=[{textContent:'测试项目'}];
-  const context={document,current:'p',Auth:{isAdmin:()=>true},Event:class{constructor(type){this.type=type;}},IngestBatches:{loadCapabilities(){},visibilityChanged(){}},IngestOntology:{refresh(){}},
+  const context={document,current:'p',Auth:{isAdmin:()=>true},Event:class{constructor(type){this.type=type;}},IngestBatches:{loadCapabilities(){},loadRecent(){},visibilityChanged(){}},IngestOntology:{refresh(){}},
     WorkspaceDrawers:{create(options){const dialog=make('dialog',options.id),body=make('div',null,null,dialog);make('h2',options.id+'-title',null,dialog);body.append(options.content);return {dialog,body,open(){dialog.open=true;},close(){dialog.open=false;options.onClose();}};}}};
   context.window=context;vm.createContext(context);vm.runInContext(fs.readFileSync('knowledge_service/web/ingest-mode.js','utf8'),context);vm.runInContext(fs.readFileSync('knowledge_service/web/library-workspace.js','utf8'),context);
   const get=id=>document.getElementById(id),visible=node=>!node.hidden&&!node.classList.contains('hidden')&&(!node.parentNode||visible(node.parentNode));
@@ -90,4 +90,19 @@ test('later steps bound a long file list and queue changes refresh their compact
   const compact=env.get('library-upload-selection');assert.ok(compact);assert.match(compact.textContent,/8 份资料/);
   assert.match(compact.textContent,/doc-0\.pdf/);assert.doesNotMatch(compact.textContent,/doc-7\.pdf/);assert.match(compact.textContent,/另 5 份/);
   queue.remove(queue.items()[0].file);assert.match(compact.textContent,/7 份资料/);assert.doesNotMatch(compact.textContent,/doc-0\.pdf/);
+});
+
+test('returning to upload inside the drawer retains the regulatory entry',()=>{
+  const env=setup();
+  env.context.LibraryWorkspace.open('upload',{materialCategory:'regulatory'});
+  env.context.LibraryWorkspace.open('batches');
+  const upload=env.get('tab-ingest').querySelectorAll('button').find(button=>button.dataset.libraryView==='upload');
+  upload.onclick();
+  assert.equal(env.get('library-workspace-drawer-title').textContent,'上传监管依据');
+  assert.equal(upload.textContent,'上传监管依据');
+  env.context.SourcesView={materialCategory:()=> 'platform_rule'};
+  const batches=env.get('tab-sources').querySelectorAll('button').find(button=>button.textContent==='处理批次');
+  batches.onclick();
+  upload.onclick();
+  assert.equal(env.get('library-workspace-drawer-title').textContent,'上传平台规则');
 });

@@ -433,13 +433,14 @@
       const dialog=make('dialog',undefined,'source-image-zoom');dialog.setAttribute('aria-label','图片全屏查看');
       const heading=make('header'),caption=make('p',img.alt||'原文图片'),close=make('button','关闭图片 ×','secondary');close.type='button';
       const controls=make('div',undefined,'source-image-controls'),fit=make('button','按宽阅读','secondary'),original=make('button','原始比例','secondary');
-      const scale=make('input'),scaleLabel=make('label','缩放 '),output=make('span','100%');
+      const scale=make('input'),scaleLabel=make('label','缩放 '),output=make('span','适应宽度');
       fit.type=original.type='button';scale.type='range';scale.min='25';scale.max='300';scale.step='25';scale.value='100';scale.setAttribute('aria-label','图片缩放比例');
       scaleLabel.append(scale,output);controls.append(fit,original,scaleLabel);
-      const viewport=make('div',undefined,'source-image-viewport'),image=make('img');image.alt=img.alt||'原文图片';image.src=url;
+      const viewport=make('div',undefined,'source-image-viewport'),image=make('img');image.alt=img.alt||'原文图片';
+      image.style.width='auto';image.style.maxWidth='100%';image.src=url;
       const setScale=percent=>{image.style.width=Math.round((img.naturalWidth||img.width||1080)*percent/100)+'px';image.style.maxWidth='none';output.textContent=percent+'%';scale.value=String(percent);};
       fit.onclick=()=>{image.style.width='100%';image.style.maxWidth='100%';output.textContent='按宽';};
-      original.onclick=()=>setScale(100);scale.addEventListener('input',()=>setScale(Number(scale.value)));fit.onclick();
+      original.onclick=()=>setScale(100);scale.addEventListener('input',()=>setScale(Number(scale.value)));
       viewport.append(image);heading.append(caption,close);dialog.append(heading,controls,viewport);document.body.append(dialog);
       zoom={dialog,image,url,trigger};
       close.onclick=()=>closeZoom();dialog.addEventListener('cancel',event=>{event.preventDefault();closeZoom();});dialog.addEventListener('close',()=>{if(zoom?.dialog===dialog)closeZoom();});
@@ -498,11 +499,11 @@
         if(img.alt&&!wrapper.closest('figure')&&!wrapper.closest('.source-image-canvas'))wrapper.append(make('span',img.alt,'source-image-caption'));
         const fail=message=>{if(!scope.active())return;img.hidden=true;button.hidden=true;state.hidden=false;state.textContent=message+(img.alt?' · '+img.alt:'');wrapper.classList.add('source-image-failed');};
         if(!url){fail('图片未固化或地址不属于当前资料版本');continue;}
+        img.onload=()=>{if(scope.active()){state.hidden=true;button.disabled=false;}};
         let loading=false;
         const load=()=>{
           if(!scope.active()||loading)return;loading=true;state.textContent='正在读取图片…';
           scope.loadBlob(url,(objectUrl,blob)=>{
-            img.onload=()=>{if(scope.active()){state.hidden=true;button.disabled=false;}};
             img.onerror=()=>{scope.release(objectUrl);fail('图片无法显示');};
             img.src=objectUrl;button.onclick=()=>openZoom(button,img,blob);
           },()=>fail('图片读取失败，请下载原文件查看'));

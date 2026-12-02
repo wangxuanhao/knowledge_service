@@ -8,7 +8,7 @@
     const node=(tag,text,css)=>{const e=D.createElement(tag);if(text!==undefined)e.textContent=text;if(css)e.className=css;return e;};
     const makeButton=(text,fn,css='secondary')=>{const e=node('button',text,css);e.type='button';e.onclick=async()=>{const ticket=generation;e.disabled=true;try{await fn();}catch(error){if(ticket===generation)showError(error);}finally{e.disabled=false;if(e===next||e===retryAll)updateFooter();}};return e;};
     let session=null,viewData={items:[]},owner=null,step=0,active=false,timer=null,uploading=0,generation=0,editing=null,editorItemId=null,previewScope=null,busy=null,configurationVersion=0;
-    let material='platform_rule',platformStrategy=null;
+    let material='platform_rule',platformStrategy=null,platformMode=null;
     const selected=new Set(),independent=new Set(),locals=new Map(),uploads=new Map();
     let preparationRead=null;
     function restorePreparation(target){
@@ -57,7 +57,7 @@
       for(const list of new Set(changes.map(change=>change.target)))vocabularyRefreshers.get(list)?.();
     });
     bulk.setAttribute('aria-controls',editor.id);bulk.setAttribute('aria-expanded','false');
-    if(modeSlot)stages[1].append(modeSlot);
+    if(modeSlot)stages[1].prepend(modeSlot);
     if(advanced){
       stages[1].append(advanced);
       advanced.append(makeButton('将切片设置应用到所选文件',()=>run(async(target,current)=>{
@@ -108,7 +108,7 @@
     }));
     container.append(nav,notice,...stages,refreshTools,footer,overlay);host.append(container);
     const items=()=>(viewData.items||[]).filter(item=>item.status!=='published');
-    const processing=()=>P.processingCopy(material==='regulatory'?'documents':
+    const processing=()=>P.processingCopy(
       viewData.publication_settings?.extraction_mode||D.getElementById('extraction-mode')?.value||'documents');
     const retryable=item=>['failed','cancelled','stale'].includes(item.status);
     const ready=item=>['completed','reused'].includes(item.status)&&item.result_ready!==false;
@@ -139,7 +139,11 @@
     notice.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();hideNotice();}});
     function attach(id=null){
       session?.dispose();viewData={id,items:[]};const currentGeneration=++generation;
-      const defaults=material==='regulatory'?{metadata:{material_category:'regulatory',regulatory_type:'law'},chunk_strategy:'regulatory'}:{};
+      const defaults={metadata:{material_category:material}};
+      if(material==='regulatory'){
+        defaults.metadata.regulatory_type='law';
+        defaults.chunk_strategy='regulatory';
+      }
       session=P.createSession({project:owner,sessionId:id,defaults,upload:P.uploadRequest,onChange:data=>{
         if(currentGeneration!==generation)return;viewData=data;saveId(data.id);render();
       }});return session;
@@ -597,15 +601,23 @@
       clearTimeout(timer);target.dispose();session=null;viewData={items:[]};step=0;configurationVersion=0;
       selected.clear();independent.clear();locals.clear();uploads.clear();editing=null;editorItemId=null;editor.hidden=true;
       try{root.localStorage?.removeItem(key());}catch{}
+      if(material==='regulatory')selectMode('documents');
       return true;
     }
     function reset(){
       clearTimeout(timer);session?.dispose();session=null;viewData={items:[]};owner=null;generation++;step=0;selected.clear();independent.clear();locals.clear();uploads.clear();uploading=0;busy=null;editing=null;editorItemId=null;editor.hidden=true;hideNotice();previewScope?.dispose?.();previewScope=null;if(overlay.open)overlay.close();render();
     }
+    function selectMode(value){
+      const mode=D.getElementById('extraction-mode');
+      if(!mode||!value||mode.value===value)return;
+      mode.value=value;
+      mode.dispatchEvent(new Event('change'));
+    }
     function restoreSettings(){
       configurationVersion=session?.snapshot().settings_version||0;
-      const saved=session?.snapshot().publication_settings;if(!saved)return;
-      const mode=D.getElementById('extraction-mode');if(mode&&saved.extraction_mode){mode.value=saved.extraction_mode;mode.dispatchEvent(new Event('change'));}
+      const saved=session?.snapshot().publication_settings;
+      selectMode(saved?.extraction_mode||(material==='regulatory'?'documents':null));
+      if(!saved)return;
       for(const [key,element] of Object.entries({chunk_strategy:'parse-strategy',chunk_size:'parse-size',chunk_overlap:'parse-overlap',extract_attributes:'parse-attributes',relation_constraint_mode:'parse-relation-constraints',resolve_entities:'parse-resolve',auto_merge:'parse-merge',merge_threshold:'parse-threshold'})){
         const input=D.getElementById(element);if(!input||saved[key]===undefined)continue;if(input.type==='checkbox')input.checked=saved[key];else input.value=saved[key];
       }
@@ -613,15 +625,24 @@
     render();
     return {
       async open({progress=false,materialCategory=material}={}){
-        if(owner!==project()||material!==materialCategory)reset();
-        active=true;owner=project();
+        const projectId=project(),projectChanged=owner!==projectId,materialChanged=material!==materialCategory;
+        if(projectChanged||materialChanged)reset();
+        active=true;owner=projectId;
         const strategy=D.getElementById('parse-strategy');
-        if(strategy&&material!==materialCategory){
-          if(materialCategory==='regulatory'){platformStrategy=strategy.value;strategy.value='regulatory';}
-          else if(platformStrategy){strategy.value=platformStrategy;}
+        if(materialChanged){
+          if(materialCategory==='regulatory'){
+            platformStrategy=strategy?.value;
+            platformMode=D.getElementById('extraction-mode')?.value;
+          }else{
+            if(strategy&&platformStrategy)strategy.value=platformStrategy;
+            selectMode(platformMode);
+          }
         }
         material=materialCategory;
-        if(modeSlot)modeSlot.hidden=material==='regulatory';
+        if(material==='regulatory'&&(projectChanged||materialChanged)){
+          if(strategy)strategy.value='regulatory';
+          selectMode('documents');
+        }
         if(strategy)strategy.disabled=material==='regulatory';
         instruction.textContent=material==='regulatory'?'一份文件对应一个法规版本。上传后填写发布机关、文号、来源和生效日期，再检查按条切分的结果。':'文件先暂存，配置后可开始解析。';
         if(!session){let old;try{old=root.localStorage?.getItem(key());}catch{}

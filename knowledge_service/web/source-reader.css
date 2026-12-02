@@ -19,6 +19,7 @@
 .source-image-open:focus-visible{outline:3px solid var(--ks-accent,#216952);outline-offset:4px}
 .source-image-open:disabled{cursor:wait;opacity:1}
 .source-content-media img{display:block;max-width:100%;height:auto;object-fit:contain;margin:0 auto}
+.source-image-open:enabled img{width:auto}
 .source-image-state,.source-image-caption{display:block;font-family:inherit;font-size:12px;line-height:1.7;color:var(--ks-muted,#647875);margin-top:7px;overflow-wrap:anywhere}
 .source-image-state[hidden],.source-image-open[hidden]{display:none!important}
 .source-image-caption{font-size:12px;line-height:1.7}

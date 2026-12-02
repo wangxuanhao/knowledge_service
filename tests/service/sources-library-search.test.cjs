@@ -41,7 +41,7 @@ test('query identity protects pagination and cached opens against stale response
   first.resolve({documents:[documentRow('stale')]});await settle();assert.equal(ui.rows().length,0);
   second.resolve({documents:[documentRow('second')],total:2,next_cursor:'second-cursor',counts:{all:2,ready:2,processing:0,failed:0}});await settle();
   const before=pending.length;await ui.context.SourcesView.open();assert.equal(pending.length,before);
-  ui.get('source-search-input').value='unsubmitted';const more=ui.get('source-load-more').click();assert.equal(params(pending.at(-1)).get('query'),'second');assert.equal(params(pending.at(-1)).get('cursor'),'second-cursor');
+  ui.get('source-search-input').value='unsubmitted';const more=ui.get('source-page-next').click();assert.equal(params(pending.at(-1)).get('query'),'second');assert.equal(params(pending.at(-1)).get('cursor'),'second-cursor');
   const append=pending.at(-1);await search(ui,'third');append.resolve({documents:[documentRow('wrong-page')]});await more;await settle();assert.equal(ui.rows().length,0);
   pending.at(-1).resolve({documents:[documentRow('third')]});await settle();assert.match(ui.rows()[0].textContent,/third/);
 });
