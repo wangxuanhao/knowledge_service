@@ -310,11 +310,16 @@ class IngestCapabilities(BaseModel):
     source_reader: bool
 
 # 批次请求给出期望并发，执行时仍会按当前服务器并发上限确定实际并发。
+IngestConcurrency = Literal['auto', 1, 2, 4, 8]
+
 class IngestBatchSettings(IngestSettings):
-    requested_concurrency: Literal['auto',1,2,4,8] = 'auto'
+    requested_concurrency: IngestConcurrency = 'auto'
 
 class IngestBatchCreate(Request):
     settings: IngestBatchSettings = Field(default_factory=IngestBatchSettings)
+
+class IngestBatchConcurrency(Request):
+    requested_concurrency: IngestConcurrency
 
 # resume_checkpoint 可复用有效检查点，retry_failed_chunks 用于重跑失败切片，restart_document 请求从整份资料开始重试。
 class IngestItemRetry(Request):

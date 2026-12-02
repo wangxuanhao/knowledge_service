@@ -1,4 +1,5 @@
 """Application-owned worker pool, lease heartbeat and durable retries."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import logging
@@ -31,6 +32,7 @@ class IngestBatchRunner:
         self.ocr_semaphore = threading.BoundedSemaphore(ocr_limit)
         service.llm_semaphore = self.llm_semaphore
         self.active = {}
+        self.prefer_small = True
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.document_runner = DocumentIngestRunner(service,store,checkpoints,sources,self.ocr_semaphore,self.stop,file_limit)
@@ -70,17 +72,26 @@ class IngestBatchRunner:
                 else:
                     self.store.heartbeat(item_id,self.owner,item['lease_token'],self.lease_seconds)
             self.store.recover_expired()
-            if self._stopped():
+            if self._stopped() or len(self.active) >= self.document_limit:
                 return
+            candidates = {True: deque(), False: deque()}
             for batch in self.store.running_batches():
-                while len(self.active)<self.document_limit:
-                    if self._stopped():return
-                    # 只在本地线程池还有空位时从运行中的批次领取条目。领取令牌随后贯穿进度、检查点和提交阶段。
-                    item=self.store.claim(batch['id'],self.owner,self.lease_seconds)
-                    if item is None:
-                        break
-                    future=self.pool.submit(self._run,item,batch['settings'])
-                    self.active[item['id']]=(future,item)
+                candidates[batch['small']].append(batch)
+            while len(self.active) < self.document_limit and not self._stopped():
+                group = candidates[self.prefer_small] or candidates[not self.prefer_small]
+                if not group:
+                    break
+                batch = group[0]
+                item = self.store.claim(batch['id'], self.owner, self.lease_seconds)
+                if item is None:
+                    group.popleft()
+                    continue
+                future = self.pool.submit(self._run, item, batch['settings'])
+                self.active[item['id']] = (future, item)
+                # Alternate successful claims across size groups. Idle capacity can
+                # be borrowed by either group, and no in-flight work is preempted.
+                self.prefer_small = not batch['small']
+                group.rotate(-1)
 
     def _run(self,item,settings):
         with log_context(project_id=item['project_id'], batch_id=item['batch_id'],

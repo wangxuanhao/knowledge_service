@@ -5,6 +5,9 @@ import hashlib
 import json
 from uuid import uuid4
 
+_CLAIMABLE = """((status IN ('pending','interrupted') AND (lease_until IS NULL OR lease_until<=clock_timestamp()))
+                  OR (status='retry_wait' AND next_retry_at<=clock_timestamp()))"""
+
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'),allow_nan=False)
@@ -267,7 +270,7 @@ class IngestBatchStore:
 
     # 开始、恢复、暂停和取消都先锁批次再验证状态，避免控制请求与后台领取读取不同的批次状态。
     # 批次行、受影响的文档任务和尝试记录在同一事务中更新，进度界面可以用同一套状态解释当前结果。
-    def transition(self, project_id, batch_id, action):
+    def transition(self, project_id, batch_id, action, *, server_concurrency_limit=None):
         targets = {'start':'running','resume':'running','pause':'paused','cancel':'cancelled'}
         if action not in targets:
             raise ValueError('unknown batch action')
@@ -278,7 +281,14 @@ class IngestBatchStore:
             allowed = {'start':('draft','running'), 'resume':('paused','running'), 'pause':('running','paused'), 'cancel':('draft','running','paused','cancelled')}
             if batch['status'] not in allowed[action]:
                 raise ValueError('invalid batch transition')
-            self.db.execute('UPDATE ingest_batches SET status=?,updated_at=clock_timestamp(),started_at=CASE WHEN ?=\'running\' THEN COALESCE(started_at,clock_timestamp()) ELSE started_at END WHERE id=?', (targets[action],targets[action],batch_id))
+            effective = batch['effective_concurrency']
+            if server_concurrency_limit is not None and action in ('start', 'resume'):
+                requested = batch['requested_concurrency']
+                effective = (server_concurrency_limit if requested == 'auto'
+                             else min(int(requested), server_concurrency_limit))
+            self.db.execute('''UPDATE ingest_batches SET status=?,effective_concurrency=?,updated_at=clock_timestamp(),
+                            started_at=CASE WHEN ?='running' THEN COALESCE(started_at,clock_timestamp()) ELSE started_at END
+                            WHERE id=?''', (targets[action], effective, targets[action], batch_id))
             # 暂停把正在处理的任务放回待处理并保留短期租约，以便在途调用收尾时保存阶段凭据。
             # 取消会清空受影响任务的租约，已拿到令牌的执行者随后无法通过提交校验。
             if action in ('pause','cancel'):
@@ -304,9 +314,7 @@ class IngestBatchStore:
             running = self.db.execute("SELECT COUNT(*) FROM ingest_batch_items WHERE batch_id=? AND (status='running' OR (status='pending' AND lease_until>clock_timestamp() AND lease_owner IS NOT NULL))", (batch_id,)).fetchone()[0]
             if running >= batch['effective_concurrency']:
                 return None
-            item = self.db.execute('''SELECT * FROM ingest_batch_items WHERE batch_id=?
-                AND ((status IN ('pending','interrupted') AND (lease_until IS NULL OR lease_until<=clock_timestamp()))
-                  OR (status='retry_wait' AND next_retry_at<=clock_timestamp()))
+            item = self.db.execute(f'''SELECT * FROM ingest_batch_items WHERE batch_id=? AND {_CLAIMABLE}
                 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED''', (batch_id,)).fetchone()
             if item is None:
                 return None
@@ -317,11 +325,23 @@ class IngestBatchStore:
             self.db.execute('INSERT INTO ingest_item_attempts(id,item_id,attempt,lease_owner,lease_token) VALUES (?,?,?,?,?)', (uuid4().hex,row['id'],row['attempt'],owner,token))
             return _row(row)
 
-    def running_batches(self, limit=1000):
-        """Return dispatcher control rows without loading document content."""
+    def running_batches(self, limit=1000, *, small_batch_max=8):
+        """Return eligible batches in FIFO order, with a separate limit per size group."""
         limit, _ = self._page(limit, 0)
         with self.repo._transaction():
-            return [_row(row) for row in self.db.execute("SELECT * FROM ingest_batches WHERE status='running' ORDER BY created_at,id LIMIT ?", (limit,))]
+            rows = self.db.execute(f'''WITH eligible AS (
+                    SELECT b.id,b.created_at,NOT EXISTS (
+                        SELECT 1 FROM ingest_batch_items WHERE batch_id=b.id LIMIT 1 OFFSET ?
+                    ) AS small
+                    FROM ingest_batches b WHERE b.status='running'
+                      AND EXISTS (SELECT 1 FROM ingest_batch_items WHERE batch_id=b.id AND {_CLAIMABLE})
+                ), ranked AS (
+                    SELECT id,small,created_at,row_number() OVER (PARTITION BY small ORDER BY created_at,id) AS position
+                    FROM eligible
+                )
+                SELECT b.id,b.settings_json,r.small FROM ranked r JOIN ingest_batches b ON b.id=r.id
+                WHERE r.position<=? ORDER BY r.created_at,r.id''', (small_batch_max, limit)).fetchall()
+            return [_row(row) for row in rows]
 
     def update_progress(self, item_id, owner, token, **fields):
         allowed={'stage','progress','source_document_id','source_version_id'}
@@ -354,6 +374,21 @@ class IngestBatchStore:
             if row is None:
                 raise KeyError(batch_id)
             return _row(row)
+
+    def configure_concurrency(self, project_id, batch_id, requested, effective):
+        with self.repo._transaction():
+            batch = _row(self.db.execute('''SELECT status,settings_json FROM ingest_batches
+                WHERE project_id=? AND id=? FOR UPDATE''', (project_id, batch_id)).fetchone())
+            if batch is None:
+                raise KeyError(batch_id)
+            if batch['status'] not in ('draft', 'running', 'paused'):
+                raise ValueError('仅可调整待处理、运行中或已暂停批次的并发上限')
+            settings = _json({**batch['settings'], 'requested_concurrency': requested})
+            fingerprint = hashlib.sha256(settings.encode()).hexdigest()
+            self.db.execute('''UPDATE ingest_batches SET requested_concurrency=?,effective_concurrency=?,
+                settings_json=?::jsonb,settings_fingerprint=?,updated_at=clock_timestamp()
+                WHERE project_id=? AND id=?''', (str(requested), effective, settings, fingerprint, project_id, batch_id))
+            return self._read_batch(project_id, batch_id)
 
     # 检查点保存可用于恢复的阶段产物。暂停后已发出的模型请求仍可能返回，租约尚有效时允许保存该产物。
     # 任务要写入正式知识时使用更严格的 commit_guard，同时要求批次与任务处于运行中。

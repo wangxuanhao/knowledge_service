@@ -1,5 +1,6 @@
 """A thousand durable items stay bounded at the API and worker boundaries."""
 import hashlib
+from concurrent.futures import Future
 import threading
 import time
 
@@ -7,6 +8,68 @@ from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
 from knowledge_service.integrations.embeddings import HashingEncoder
 from knowledge_service.models import IngestBatchSettings
+
+
+def test_small_batches_share_next_free_slots_with_older_bulk_work(tmp_path, monkeypatch):
+    from knowledge_service.services.ingest_batch_runner import IngestBatchRunner
+
+    app = create_app(tmp_path / 'fair-scheduling', encoder=HashingEncoder())
+    service = app.state.service
+    store = service.data.ingest_batches
+
+    def start_batch(name, size):
+        project = service.data.create_project(name)['id']
+        batch = store.create_batch(project, {'extraction_mode': 'documents'})
+        for index in range(size):
+            store.add_item(project, batch['id'], f'{index}.md', b'rule', 'hash', str(index), 20, 1000)
+        store.set_concurrency(batch['id'], 2)
+        store.transition(project, batch['id'], 'start')
+        return batch['id']
+
+    bulk = start_batch('Bulk', 9)
+    runner = IngestBatchRunner(service, store, service.data.ingest_checkpoints,
+                              app.state.source_documents, document_limit=2)
+    claimed = []
+
+    def submit(fn, item, settings):
+        future = Future()
+        claimed.append((item, future))
+        return future
+
+    def finish(index):
+        item, future = claimed[index]
+        assert store.finish(item['id'], runner.owner, item['lease_token'], 'succeeded')
+        future.set_result(None)
+
+    monkeypatch.setattr(runner.pool, 'submit', submit)
+    try:
+        runner.run_once()
+        assert [item['batch_id'] for item, _ in claimed] == [bulk, bulk]
+        first_small = start_batch('Interactive one', 2)
+        second_small = start_batch('Interactive two', 1)
+        runner.run_once()
+        assert len(claimed) == 2
+        finish(0)
+        runner.run_once()
+        assert claimed[2][0]['batch_id'] == first_small
+        finish(1)
+        runner.run_once()
+        assert claimed[3][0]['batch_id'] == bulk
+        finish(2)
+        runner.run_once()
+        assert claimed[4][0]['batch_id'] == first_small
+        finish(3)
+        runner.run_once()
+        assert claimed[5][0]['batch_id'] == bulk
+        finish(4)
+        runner.run_once()
+        assert claimed[6][0]['batch_id'] == second_small
+    finally:
+        for _, future in claimed:
+            if not future.done():
+                future.cancel()
+        runner.close()
+        service.data.close()
 
 
 def test_thousand_items_are_paged_and_idempotent(tmp_path):

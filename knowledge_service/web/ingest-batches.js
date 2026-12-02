@@ -52,9 +52,9 @@
   const jobsVisible=()=>pageVisible('tab-runtime')&&pageVisible('tab-jobs');
   const listVisible=()=>batchesVisible()||jobsVisible();
   const pollingStates=new Set(['uploading','queued','running','parsing','parse','ocr','asr','chunking','reusing_chunks','extracting','extraction','merging','validating','committing','commit','retry_wait']);
-  async function request(path,body,headers={},signal){
+  async function request(path,body,headers={},signal,method=body===undefined?'GET':'POST'){
     const multipart=typeof FormData!=='undefined'&&body instanceof FormData;
-    const response=await fetch(path,{method:body===undefined?'GET':'POST',headers:{...(!multipart&&body!==undefined?{'Content-Type':'application/json'}:{}),...headers},body:body===undefined?undefined:multipart?body:JSON.stringify(body),...(signal?{signal}:{})});
+    const response=await fetch(path,{method,headers:{...(!multipart&&body!==undefined?{'Content-Type':'application/json'}:{}),...headers},body:body===undefined?undefined:multipart?body:JSON.stringify(body),...(signal?{signal}:{})});
     const data=await response.json();if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:data.detail?.message||'批次请求失败（'+response.status+'）');return data;
   }
   function loadCapabilities(){
@@ -139,6 +139,8 @@
     const parallel=node('p','','subtle'),error=node('p','','batch-error');error.setAttribute('role','status');
     const fileHeading=node('h4','本批文件'),fileToolbar=node('div','','batch-files-toolbar');
     const actions=node('div','','batch-actions'),filter=node('select');filter.setAttribute('aria-label','筛选文件状态');
+    const concurrencyEditor=node('div','','admin-only'),concurrencySelect=node('select');
+    concurrencyEditor.hidden=true;concurrencySelect.setAttribute('aria-label','批次并发');
     for(const [value,label] of [['','全部文件'],['needs_attention','需要处理'],['retry_wait','等待重试'],['completed','完成'],['interrupted','中断']]){const o=node('option',label);o.value=value;filter.append(o);}
     const rows=node('div','','batch-items'),pages=node('div','','batch-actions');
     const fileActions=node('div','','batch-file-toolbar-actions'),operations=node('div','','batch-operations');
@@ -147,10 +149,33 @@
     const url=base(project)+'/'+encodeURIComponent(batch.id);
     const showAll=button('查看本批全部文件',()=>control.show(null));
     fileActions.append(filter,showAll,button('刷新进度',()=>reload()));fileToolbar.append(fileHeading,fileActions);
-    operations.append(node('h4','批次操作','batch-controls-heading'),parallel,actions);
+    operations.append(node('h4','批次操作','batch-controls-heading'),parallel,actions,concurrencyEditor);
     detail.append(error,fileToolbar,rows,pages,operations);
     function requireWriter(){if(project!==currentProject())throw Error('项目已变化，请重新打开当前项目批次');if(!window.Auth?.isAdmin?.())throw Error('只有管理员可以更改处理批次');}
-    async function action(name,body={}){requireWriter();await request(url+'/'+name,body);await reload();}
+    async function action(name,body={},method='POST'){requireWriter();await request(url+'/'+name,body,{},undefined,method);await reload();}
+    const canAdjust=()=>batch.can_configure_concurrency===true&&Boolean(window.Auth?.isAdmin?.());
+    function showConcurrencyEditor(show){
+      concurrencyEditor.hidden=!show;
+      adjust.hidden=show||!canAdjust();
+    }
+    const adjust=button('调整并发',async()=>{
+      requireWriter();
+      const limits=await loadCapabilities();
+      if(!limits)throw Error('未取得批次并发选项，请重试。');
+      if(!visible()||!canAdjust())return;
+      concurrencySelect.replaceChildren(...limits.concurrency_choices.map(choice=>{
+        const option=node('option',choice==='auto'?'自动（服务上限）':String(choice));option.value=choice;return option;
+      }));
+      concurrencySelect.value=String(batch.requested_concurrency??'auto');
+      showConcurrencyEditor(true);concurrencySelect.focus();
+    });
+    adjust.classList.add('admin-only');adjust.hidden=true;
+    const saveConcurrency=button('保存并发',async()=>{
+      const value=concurrencySelect.value;
+      await action('concurrency',{requested_concurrency:value==='auto'?'auto':Number(value)},'PATCH');
+      showConcurrencyEditor(false);
+    });
+    concurrencyEditor.append(concurrencySelect,saveConcurrency,button('取消调整',()=>showConcurrencyEditor(false)));
     const start=button('开始处理',()=>action('start')),pause=button('暂停',()=>action('pause')),resume=button('继续',()=>action('resume'));
     const retry=button('重试全部失败',()=>action('retry-failed',{mode:'resume_checkpoint'})),cancel=button('取消未开始文件',()=>action('cancel')),download=button('下载失败明细',async()=>{
       allFailures=[];let c='';do{const r=await request(url+'/items?status=needs_attention&limit=100&summary_only=true'+(c?'&cursor='+encodeURIComponent(c):''));allFailures.push(...(r.items||[]));c=r.next_cursor;}while(c);
@@ -161,7 +186,7 @@
       if(!window.OntologyIntake)throw Error('候选核对模块尚未就绪，请刷新页面。');
       await window.OntologyIntake.open({projectId:project,batchId:batch.id,trigger:review});
     });review.classList.add('admin-only');review.hidden=batch.settings?.extraction_mode!=='discovery';
-    actions.append(start,pause,resume,retry,cancel,download,review);
+    actions.append(start,pause,resume,adjust,retry,cancel,download,review);
     for(const control of [start,pause,resume,retry,cancel])control.classList.add('admin-only');
     filter.onchange=()=>{cursor='';reload();};
     const visible=()=>active&&expanded&&project===currentProject()&&batchesVisible();
@@ -186,7 +211,9 @@
         card.dataset.status=batch.status;
         const counts=batch.counts||batch.summary||{};
         review.hidden=batch.settings?.extraction_mode!=='discovery';review.disabled=!(counts.completed||counts.succeeded);
-        parallel.textContent='并发设置：'+(batch.requested_concurrency==='auto'?'自动推荐':batch.requested_concurrency)+' · 当前并发 '+batch.effective_concurrency;
+        parallel.textContent='并发设置：'+(batch.requested_concurrency==='auto'?'自动':batch.requested_concurrency)
+          +' · 并发上限 '+batch.effective_concurrency+' · 实际处理中 '+(counts.running||0);
+        showConcurrencyEditor(canAdjust()&&!concurrencyEditor.hidden);
         const failures=(counts.needs_attention||0)+(counts.interrupted||0);
         const pending=['draft','uploading','staged','pending','queued','retry_wait'].some(s=>counts[s]>0);
         for(const [b,enabled] of [[start,['draft','uploading','queued'].includes(batch.status)],[pause,batch.status==='running'],[resume,batch.status==='paused'],[retry,failures>0],[cancel,pending],[download,counts.needs_attention>0]]){b.dataset.inactive=String(!enabled);b.disabled=!enabled;}
@@ -277,7 +304,7 @@
     }
     function abortRead(){generation++;clearTimeout(timer);inFlight?.controller?.abort();inFlight=null;}
     function reload(){abortRead();return refresh();}
-    function suspend(){active=false;abortRead();}
+    function suspend(){active=false;abortRead();showConcurrencyEditor(false);}
     function hide(){suspend();card.hidden=true;}
     const control={card,refresh,get expanded(){return expanded;},
       show(itemId){for(const other of mounted.values())if(other!==control)other.collapse();

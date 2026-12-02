@@ -70,6 +70,45 @@ def test_source_reader_browser_contract(tmp_path):
         browser.close()
 
 
+def test_running_batch_concurrency_can_be_changed_from_the_card():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=
+            r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
+        page = browser.new_page()
+        batch = {'id': 'b', 'status': 'running', 'requested_concurrency': 'auto',
+                 'effective_concurrency': 4, 'counts': {'running': 2, 'queued': 1}}
+
+        def respond(route):
+            path = route.request.url.split('browser.test', 1)[-1]
+            if path == '/api/ingest/capabilities':
+                route.fulfill(json={'concurrency_choices': ['auto', 1, 2, 4, 8]})
+            elif path.endswith('/concurrency'):
+                assert route.request.method == 'PATCH'
+                requested = route.request.post_data_json['requested_concurrency']
+                batch.update(requested_concurrency=str(requested), effective_concurrency=requested)
+                route.fulfill(json=batch)
+            elif '/items?' in path:
+                route.fulfill(json={'batch': batch, 'items': [], 'next_cursor': None})
+            else:
+                route.fulfill(content_type='text/html', body='<select id="project"><option value="p">p</option></select><div id="ingest-batches"></div>')
+
+        page.route('http://browser.test/**', respond)
+        page.goto('http://browser.test/')
+        page.evaluate('window.status=()=>{}; window.Auth={isAdmin:()=>true}')
+        page.add_script_tag(path=str(WEB / 'display-time.js'))
+        page.add_script_tag(path=str(WEB / 'ingest-batches.js'))
+        page.evaluate("IngestBatches.monitor('p',{id:'b'})")
+        page.get_by_text('并发上限 4 · 实际处理中 2', exact=False).wait_for()
+        assert page.get_by_role('button', name='调整并发').count() == 0
+        batch['can_configure_concurrency'] = True
+        page.get_by_role('button', name='刷新进度').click()
+        page.get_by_role('button', name='调整并发').click()
+        page.get_by_role('combobox', name='批次并发').select_option('1')
+        page.get_by_role('button', name='保存并发').click()
+        page.get_by_text('并发上限 1 · 实际处理中 2', exact=False).wait_for()
+        browser.close()
+
+
 def test_batch_card_paginates_and_uses_selected_retry_mode(tmp_path):
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True, executable_path=
@@ -103,7 +142,8 @@ def test_batch_card_paginates_and_uses_selected_retry_mode(tmp_path):
         page.get_by_text('模型超时', exact=False).wait_for()
         concurrency = page.locator('.ingest-batch-card').inner_text()
         assert '并发设置：8' in concurrency
-        assert '当前并发 4' in concurrency
+        assert '并发上限 4' in concurrency
+        assert '实际处理中 1' in concurrency
         assert '当前阶段：抽取 · 45%' in concurrency
         assert page.locator('.batch-item img').count() == 0
         page.get_by_role('button', name='下一页').click()

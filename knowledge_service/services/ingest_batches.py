@@ -55,6 +55,7 @@ def public_batch(row):
     # 批次没有剩余执行项时可能仍有失败文件。单独标记 completed_with_errors，使“处理结束”和“所有文件成功”在页面上可区分。
     if row['status']=='completed' and counts.get('failed'):
         row['status']='completed_with_errors'
+    row['can_configure_concurrency'] = row['status'] in ('draft', 'running', 'paused')
     row['actual_concurrency']=row.get('effective_concurrency',1)
     row['total_items']=row.get('total',0)
     return row
@@ -133,21 +134,22 @@ class IngestBatches:
             LOG.info('文件已登记到批次 · 文件大小=%d 字节', len(data))
         return public_item(row)
     def control(self,project_id,batch_id,action):
-        batch=self.get(project_id,batch_id)
         if action=='retry-failed':
             result = self.store.retry(project_id,batch_id)
             with log_context(project_id=project_id, batch_id=batch_id):
                 LOG.info('已重新排队批次中的失败条目')
             return result
-        # 开始或继续时才计算实际并发。用户选的并发是请求值，系统上限可因部署资源而不同。
-        if action in ('start','resume'):
-            requested=batch['settings'].get('requested_concurrency','auto')
-            actual=self.limits.server_concurrency_limit if requested=='auto' else min(requested,self.limits.server_concurrency_limit)
-            self.store.set_concurrency(batch_id,actual)
-        result = self.store.transition(project_id,batch_id,action)
+        result = self.store.transition(project_id,batch_id,action,
+                                       server_concurrency_limit=self.limits.server_concurrency_limit)
         with log_context(project_id=project_id, batch_id=batch_id):
             LOG.info('已执行批次状态操作 · 操作=%s 状态=%s', action, (result or {}).get('status', '-'))
         return result
+
+    def configure_concurrency(self, project_id, batch_id, requested):
+        limit = self.limits.server_concurrency_limit
+        effective = limit if requested == 'auto' else min(requested, limit)
+        return self.store.configure_concurrency(project_id, batch_id, requested, effective)
+
     @project_operation(LOG, '重试批量摄取条目')
     def retry(self,project_id,batch_id,item_id,mode):
         self.get(project_id,batch_id)

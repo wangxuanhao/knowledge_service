@@ -2,6 +2,49 @@ from fastapi.testclient import TestClient
 from knowledge_service.api import create_app
 from source_test_images import png
 
+def test_change_batch_concurrency_preserves_leases_and_survives_resume(tmp_path, monkeypatch):
+    from knowledge_service.integrations.embeddings import HashingEncoder
+
+    monkeypatch.setenv('KNOWLEDGE_INGEST_DOCUMENT_CONCURRENCY', '2')
+    app = create_app(tmp_path / 'batch-concurrency', encoder=HashingEncoder())
+    store = app.state.service.data.ingest_batches
+    with TestClient(app) as client:
+        app.state.ingest_batch_runner.close()
+        project = client.post('/api/projects', json={'name': 'Batch concurrency'}).json()['id']
+        other = client.post('/api/projects', json={'name': 'Other'}).json()['id']
+        route = f'/api/projects/{project}/ingest-batches'
+        batch = client.post(route, json={'settings': {'extraction_mode': 'documents'}}).json()
+        batch_id = batch['id']
+        base = f'{route}/{batch_id}'
+        for index in range(3):
+            store.add_item(project, batch_id, f'{index}.md', b'rule', 'hash', str(index), 10, 100)
+        assert client.post(base + '/start').json()['effective_concurrency'] == 2
+        first = store.claim(batch_id, 'worker', 120)
+        second = store.claim(batch_id, 'worker', 120)
+
+        assert client.patch(f'/api/projects/{other}/ingest-batches/{batch_id}/concurrency',
+                            json={'requested_concurrency': 1}).status_code == 404
+        assert client.patch(base + '/concurrency', json={'requested_concurrency': 9}).status_code == 422
+        capped = client.patch(base + '/concurrency', json={'requested_concurrency': 8}).json()
+        assert capped['effective_concurrency'] == 2
+        response = client.patch(base + '/concurrency', json={'requested_concurrency': 1})
+        assert response.status_code == 200, response.text
+        changed = response.json()
+        assert changed['can_configure_concurrency'] is True
+        assert changed['effective_concurrency'] == changed['settings']['requested_concurrency'] == 1
+        assert changed['counts']['running'] == 2
+        assert store.finish(first['id'], 'worker', first['lease_token'], 'succeeded')
+        assert store.claim(batch_id, 'worker', 120) is None
+        assert store.finish(second['id'], 'worker', second['lease_token'], 'succeeded')
+        assert client.post(base + '/pause').status_code == 202
+        assert client.post(base + '/resume').json()['effective_concurrency'] == 1
+        assert store.claim(batch_id, 'worker', 120) is not None
+        cancelled = client.post(base + '/cancel')
+        assert cancelled.status_code == 202
+        assert cancelled.json()['can_configure_concurrency'] is False
+        assert client.patch(base + '/concurrency', json={'requested_concurrency': 2}).status_code == 422
+
+
 def test_batch_reads_finish_during_repository_write(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from knowledge_service.integrations.embeddings import HashingEncoder

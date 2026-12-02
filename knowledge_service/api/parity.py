@@ -172,7 +172,7 @@ def install(app,service):
               llm_models=service.llm_models)
     reclassify=Reclassify(service)
     app.state.jobs=jobs
-    from ..models import IngestBatchCreate, IngestItemRetry, UploadOptions
+    from ..models import IngestBatchConcurrency, IngestBatchCreate, IngestItemRetry, UploadOptions
     from ..services.ingest_batches import IngestBatches, capabilities, public_batch, public_item
     from ..services.ingest_batch_runner import IngestBatchRunner
     # 批次限制在装配时统一创建，上传接口使用它校验输入，执行器用同一组设置限制文档、语言模型和 OCR 的并发。
@@ -217,6 +217,10 @@ def install(app,service):
         with service.independent_read_view() as reader:
             result=batches.get(p,batch_id,data=reader.data)
         return public_batch(result)
+
+    @router.patch('/projects/{p}/ingest-batches/{batch_id}/concurrency')
+    def configure_ingest_batch_concurrency(p:str,batch_id:str,body:IngestBatchConcurrency):
+        return public_batch(batches.configure_concurrency(p,batch_id,body.requested_concurrency))
 
     # 接收 multipart 文件及其 JSON 配置，先按上传模型校验覆盖参数，再登记原件供后续处理。
     # files 和 items 都指向同一个入口。Idempotency-Key 可让网络重发复用登记结果。未提供时服务使用内容摘要作为登记键。
