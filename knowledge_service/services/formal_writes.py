@@ -1043,6 +1043,8 @@ class FormalFactWriter:
             'operation_context': self.repository.formal_write_context(
                 operation_context),
         }
+        if snapshot.get('document_completion'):
+            plan['document_completion'] = True
         plan['fingerprint'] = _fingerprint(plan)
         return plan
 

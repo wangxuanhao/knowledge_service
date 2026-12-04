@@ -24,7 +24,7 @@ def remote_ocr(monkeypatch):
     monkeypatch.setenv('KG_IMAGE_OCR_URL', 'https://ocr.example.test/v1/recognize/')
     for key in ('KG_IMAGE_OCR_API_KEY', 'KG_IMAGE_OCR_MODEL', 'KG_IMAGE_OCR_TIMEOUT_SECONDS', 'KG_IMAGE_OCR_PROTOCOL'):
         monkeypatch.delenv(key, raising=False)
-    return lambda: ImageOCRService(None, None).adapter
+    return lambda: ImageOCRService(None, None).adapter_for()
 
 
 def _connect(monkeypatch, handler):
@@ -138,7 +138,7 @@ def test_remote_ocr_rejects_invalid_image_before_request(remote_ocr, monkeypatch
 
 def test_default_ocr_adapter_is_local(monkeypatch):
     monkeypatch.delenv('KG_IMAGE_OCR_BACKEND', raising=False)
-    assert isinstance(ImageOCRService(None, None).adapter, image_ocr.RapidOCRAdapter)
+    assert isinstance(ImageOCRService(None, None).adapter_for(), image_ocr.RapidOCRAdapter)
 
 
 
@@ -287,14 +287,11 @@ def test_local_fallback_keeps_existing_confidence_rules(remote_ocr, local_recogn
     block['confidence'] = .4
     store, service = _process_remote_asset()
 
-    with pytest.raises(image_ocr.OCRError) as error:
-        service.process_asset('project', 'version', 'asset')
-
-    assert error.value.code == 'ocr_low_confidence'
-    result = store.ocr_runs('project', 'version', 'asset')[-1]
+    result = service.process_asset('project', 'version', 'asset')
     assert result['engine'] == 'rapidocr'
     assert result['blocks'] == []
-    assert result['status'] == 'failed'
+    assert result['status'] == 'skipped' and result['error_code'] is None
+    assert store.ocr_runs('project', 'version', 'asset')[-1]['status'] == 'skipped'
     assert result['processing_details']['fallback']['engine'] == 'remote'
 
 
@@ -356,7 +353,7 @@ def test_deepseek_chat_keeps_grounded_text_without_inventing_confidence(deepseek
 
     _connect(monkeypatch, handle)
     _, service = _process_remote_asset()
-    assert service.adapter.engine == 'deepseek-ocr'
+    assert service.adapter_for().engine == 'deepseek-ocr'
     run = service.process_asset('project', 'version', 'asset')
 
     assert run['engine'] == 'deepseek-ocr'
@@ -386,7 +383,7 @@ def test_deepseek_chat_keeps_grounded_text_without_inventing_confidence(deepseek
 def test_deepseek_rejects_incomplete_or_invalid_grounding(deepseek_ocr, local_recognition, monkeypatch, reply):
     _connect(monkeypatch, lambda request: httpx.Response(200, json=reply))
     _, service = _process_remote_asset()
-    assert service.adapter.engine == 'deepseek-ocr'
+    assert service.adapter_for().engine == 'deepseek-ocr'
 
     run = service.process_asset('project', 'version', 'asset')
 

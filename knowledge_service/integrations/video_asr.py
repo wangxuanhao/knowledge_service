@@ -1,8 +1,9 @@
-"""Bounded local video recognition in one short-lived, offline model process."""
+"""Bounded video transcription with local and API adapters."""
 # 视频的语音识别在短生命周期离线进程中执行，调用方按超时和输入限额处理失败。
 from contextlib import contextmanager
 from importlib.metadata import version, PackageNotFoundError
 import hashlib
+import io
 import json
 import math
 import os
@@ -15,7 +16,11 @@ import threading
 import time
 import wave
 
+import httpx
 from pydantic import BaseModel, Field, model_validator
+
+from ..core.llm_config import validate_base_url
+from ..core.net import external_client
 
 
 MAX_VIDEO_BYTES = 25_000_000
@@ -51,6 +56,12 @@ def _media_command(args, timeout=30):
         raise ASRError('asr_timeout', '视频处理超时') from exc
     except subprocess.CalledProcessError as exc:
         raise ASRError('asr_invalid_media', '视频文件无法解析') from exc
+
+
+def _extract_audio(source, audio, max_duration):
+    _media_command(['ffmpeg', '-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe',
+                    '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000',
+                    '-t', str(max_duration), '-c:a', 'pcm_s16le', '-y', str(audio)], timeout=60)
 
 
 def inspect_video(data, mime_type=None, *, max_bytes=MAX_VIDEO_BYTES, max_duration=MAX_VIDEO_DURATION_SECONDS):
@@ -184,9 +195,7 @@ class FunASRAdapter:
                 root = Path(directory)
                 source, audio, request, result = (root/name for name in ('source.media', 'audio.wav', 'request.json', 'result.json'))
                 source.write_bytes(data)
-                _media_command(['ffmpeg', '-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe',
-                                '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000',
-                                '-t', str(self.max_duration), '-c:a', 'pcm_s16le', '-y', str(audio)], timeout=60)
+                _extract_audio(source, audio, self.max_duration)
                 request.write_text(json.dumps(dict(audio=str(audio), result=str(result), model_root=str(self.model_root),
                     vad_root=str(self.vad_root), language=self.language, configuration_fingerprint=fingerprint)), encoding='utf-8')
                 env = dict(os.environ, HF_HUB_OFFLINE='1', MODELSCOPE_OFFLINE='1', TOKENIZERS_PARALLELISM='false',
@@ -233,3 +242,116 @@ class FunASRAdapter:
                     raise ASRError('asr_runtime_error', '视频识别返回无效结果') from exc
         finally:
             _ASR_SEMAPHORE.release()
+
+
+class ExternalASRAdapter:
+    """Transcribe extracted audio through an OpenAI-compatible endpoint."""
+
+    engine = 'openai-transcriptions'
+    engine_version = 'verbose-json-v1'
+
+    def __init__(self, profile):
+        self.base_url = profile.base_url
+        self.model = profile.model
+        self._api_key = profile.api_key
+        self.protocol = profile.protocol or self.engine
+        self.timeout = profile.settings.get('timeout', 120)
+        self.language = profile.settings.get('language')
+        self.max_duration = MAX_VIDEO_DURATION_SECONDS
+
+    @property
+    def configuration_fingerprint(self):
+        try:
+            url = validate_base_url(self.base_url)
+            if (self.protocol != self.engine or not self.model.strip()
+                    or not math.isfinite(float(self.timeout)) or not 0 < float(self.timeout) <= 600
+                    or any(not 33 <= ord(ch) <= 126 for ch in self._api_key)
+                    or self.language is not None and self.language not in {'zh', 'en', 'ja', 'ko', 'yue'}):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ASRError('asr_engine_unavailable', '外部 ASR 配置无效') from None
+        identity = (self.engine, self.engine_version, url, self.model, self.language, 'ffmpeg-pcm16-mono-v2')
+        return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+    def available(self):
+        try:
+            self.configuration_fingerprint
+            return bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
+        except ASRError:
+            return False
+
+    def _transcribe(self, audio, *, timeout=None):
+        self.configuration_fingerprint
+        headers = {'Authorization': f'Bearer {self._api_key}'} if self._api_key else {}
+        fields = {'model': self.model, 'response_format': 'verbose_json',
+                  'timestamp_granularities[]': 'segment'}
+        if self.language:
+            fields['language'] = self.language
+        try:
+            with external_client(float(timeout or self.timeout), follow_redirects=False) as client:
+                result = client.post(self.base_url.rstrip('/') + '/audio/transcriptions',
+                                     data=fields, headers=headers,
+                                     files={'file': ('audio.wav', audio, 'audio/wav')})
+                result.raise_for_status()
+            return result.json()
+        except httpx.TimeoutException:
+            raise ASRError('asr_timeout', '外部 ASR 请求超时，请稍后重试') from None
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            code = 'asr_provider_configuration' if status in {400, 401, 403, 404, 422} else 'asr_runtime_error'
+            raise ASRError(code, f'外部 ASR 返回 HTTP {status}') from None
+        except (httpx.HTTPError, ValueError):
+            raise ASRError('asr_runtime_error', '外部 ASR 请求失败或未返回有效 JSON') from None
+
+    @staticmethod
+    def segments(result, duration_ms):
+        try:
+            segments = result['segments']
+            if not isinstance(segments, list) or len(segments) > 10_000:
+                raise ValueError
+            if not segments and isinstance(result.get('text'), str) and result['text'].strip():
+                raise ValueError
+            previous_end = 0
+            evidence = []
+            for segment in segments:
+                start, end, text = (segment[key] for key in ('start', 'end', 'text'))
+                if (type(start) not in {int, float} or type(end) not in {int, float}
+                        or not 0 <= start < end <= (duration_ms + 100)/1000
+                        or not isinstance(text, str) or len(text) > 16_000):
+                    raise ValueError
+                start_ms, end_ms = round(start*1000), min(round(end*1000), duration_ms)
+                if start_ms < previous_end:
+                    raise ValueError
+                evidence.append(ASRSegment(start_ms=start_ms, end_ms=end_ms, text=text.strip(),
+                                           normalized_text=' '.join(text.split())).model_dump())
+                previous_end = end_ms
+            return evidence
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            raise ASRError('asr_runtime_error', '外部 ASR 未返回有效的分段时间戳') from None
+
+    def recognize(self, data):
+        fingerprint = self.configuration_fingerprint
+        details = inspect_video(data, max_duration=self.max_duration)
+        if not details['has_audio']:
+            raise ASRError('asr_no_audio', '视频没有音轨，无法转写')
+        with tempfile.TemporaryDirectory(prefix='knowledge-video-asr-api-') as directory:
+            source, audio = Path(directory)/'source.media', Path(directory)/'audio.wav'
+            source.write_bytes(data)
+            _extract_audio(source, audio, self.max_duration)
+            with audio.open('rb') as stream:
+                result = self._transcribe(stream)
+        duration = details['duration_ms']
+        segments = self.segments(result, duration)
+        if not segments:
+            raise ASRError('asr_no_speech', '视频中没有可识别语音')
+        return dict(engine_version=self.engine_version, duration_ms=duration, segments=segments,
+                    normalized_text='\n'.join(segment['normalized_text'] for segment in segments),
+                    configuration_fingerprint=fingerprint)
+
+    def probe(self):
+        with io.BytesIO() as audio:
+            with wave.open(audio, 'wb') as wav:
+                wav.setparams((1, 2, 16000, 0, 'NONE', ''))
+                wav.writeframes(bytes(32000))
+            evidence = self.segments(self._transcribe(audio.getvalue(), timeout=20), duration_ms=1000)
+        return bool(evidence)

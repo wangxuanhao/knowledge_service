@@ -5,15 +5,26 @@ import threading
 from uuid import uuid4
 
 from ..core.time import utc_now
-from ..integrations.video_asr import ASRError, ASRSegment, FunASRAdapter
+from ..integrations.video_asr import ASRError, ASRSegment, ExternalASRAdapter, FunASRAdapter
+from .source_media import use_media_adapter
 
 
 _PROCESS_LOCK = threading.RLock()
 
 
 class VideoASRService:
-    def __init__(self, store, object_store, adapter=None):
-        self.store, self.object_store, self.adapter = store, object_store, adapter or FunASRAdapter()
+    def __init__(self, store, object_store, adapter=None, *, model_profiles=None):
+        self.store, self.object_store = store, object_store
+        self.model_profiles = model_profiles
+        self.adapter = adapter
+        self._default_adapter = FunASRAdapter()
+
+    def adapter_for(self, project_id=None, profile=None):
+        if self.adapter is not None:
+            return self.adapter
+        if profile is None and self.model_profiles is not None and project_id is not None:
+            profile = self.model_profiles.resolve(project_id, 'asr')
+        return ExternalASRAdapter(profile) if profile is not None and profile.backend == 'api' else self._default_adapter
 
     def process_asset(self, project_id, version_id, asset_id, retry=False):
         with _PROCESS_LOCK:
@@ -25,12 +36,17 @@ class VideoASRService:
             return dict(status=asset['status'], segments=[])
         if asset.get('provenance', {}).get('media_type') != 'video':
             raise ASRError('asr_invalid_media', '该附件不是视频')
+        models = self.model_profiles if self.adapter is None else None
+        with use_media_adapter(project_id, 'asr', models, self.adapter_for) as adapter:
+            return self._recognize_asset(project_id, version_id, asset_id, asset, adapter, retry)
+
+    def _recognize_asset(self, project_id, version_id, asset_id, asset, adapter, retry):
         configuration_error = None
         try:
-            fingerprint = self.adapter.configuration_fingerprint
+            fingerprint = adapter.configuration_fingerprint
         except Exception as exc:
             fingerprint = 'unavailable'
-            configuration_error = exc if isinstance(exc, ASRError) else ASRError('asr_engine_unavailable', '本地视频识别配置不可用')
+            configuration_error = exc if isinstance(exc, ASRError) else ASRError('asr_engine_unavailable', '视频识别配置不可用')
         attempts = self.store.asr_runs(project_id, version_id, asset_id)
         previous = next((run for run in reversed(attempts) if run['status']=='completed' and run['configuration_fingerprint']==fingerprint),None)
         previous = previous or self.store.reusable_asr(project_id, asset['sha256'], fingerprint)
@@ -47,7 +63,7 @@ class VideoASRService:
             return receipt
         run = dict(id=str(uuid4()), project_id=project_id, document_version_id=version_id, asset_id=asset_id,
                    asset_sha256=asset['sha256'] or '', status='failed', attempt=len(attempts)+1,
-                   engine=self.adapter.engine, engine_version='unknown', configuration_fingerprint=fingerprint,
+                   engine=adapter.engine, engine_version='unknown', configuration_fingerprint=fingerprint,
                    duration_ms=None, text_sha256=None, normalized_text='', error_code=None, public_error=None,
                    started_at=utc_now(), completed_at=utc_now())
         try:
@@ -55,7 +71,7 @@ class VideoASRService:
                 raise ASRError('source_asset_missing', '本地视频附件缺失')
             if configuration_error:
                 raise configuration_error
-            output = self.adapter.recognize(self.object_store.read(asset['storage_key']))
+            output = adapter.recognize(self.object_store.read(asset['storage_key']))
             segments = [ASRSegment.model_validate(item).model_dump() for item in output['segments']]
             duration = output['duration_ms']
             if not isinstance(duration, int) or duration <= 0 or any(segment['end_ms'] > duration for segment in segments):
@@ -70,7 +86,7 @@ class VideoASRService:
             segments = [dict(segment, id=str(uuid4()), project_id=project_id, document_version_id=version_id,
                              asr_run_id=run['id'], ordinal=index) for index, segment in enumerate(segments)]
         except Exception as exc:
-            error = exc if isinstance(exc, ASRError) else ASRError('asr_runtime_error', '本地视频语音转写失败')
+            error = exc if isinstance(exc, ASRError) else ASRError('asr_runtime_error', '视频语音转写失败')
             run.update(error_code=error.code, public_error=str(error), completed_at=utc_now())
             self.store.save_asr(run, [])
             self.store.update_asset_ocr(project_id, version_id, asset_id, 'needs_attention')

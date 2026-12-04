@@ -41,7 +41,7 @@ class RecordingMilvus:
         self.deletes = []
         self.rows = {}
 
-    def check_collection(self, *, catalog):
+    def check_writable(self, *, catalog):
         assert catalog == CATALOG
         return self
 
@@ -184,7 +184,7 @@ def test_tombstone_deletes_only_the_claimed_project_and_generation():
 def test_milvus_adapter_never_acknowledges_an_indexed_record_without_valid_embedding(vectors, error):
     writes = []
     store = MilvusStore(dim=1, encoder_identity='test')
-    store.check_collection = lambda **kwargs: store
+    store.check_writable = lambda **kwargs: store
     store._client = SimpleNamespace(upsert=lambda *args, **kwargs: writes.append(args))
     encoder = None if vectors is None else SimpleNamespace(identity='test', encode=lambda texts: vectors)
     adapter = MilvusProjectionAdapter(store, encoder=encoder)
@@ -313,14 +313,14 @@ def test_build_lost_lease_never_confirms_rows_or_starts_the_next_batch(loss_phas
     store.upsert_rows = write
     encoder = SimpleNamespace(identity='test', encode=encode)
     records = [event(i, record_id=f'r{i}')['payload']['_milvus_projection']['row']
-               for i in range(65)]
+               for i in range(257)]
     with pytest.raises(ProjectionLeaseLost):
         MilvusProjectionAdapter(store, encoder=encoder).load_rows(
             'project', records, {'index_version': 1}, CATALOG,
             lease_is_current=lambda: current['valid'],
             receipt_page=receipts.append)
     assert receipts == []
-    assert [len(call[0]) for call in store.upserts] == ([] if loss_phase == 'encoding' else [64])
+    assert [len(call[0]) for call in store.upserts] == ([] if loss_phase == 'encoding' else [256])
 
 
 def test_lease_heartbeat_renews_while_external_call_is_blocked_and_marks_loss():
@@ -355,7 +355,7 @@ def test_lease_heartbeat_renews_while_external_call_is_blocked_and_marks_loss():
         assert heartbeat.check() is False
 
 
-def test_snapshot_load_bounds_encoding_writes_and_confirmed_receipt_pages_at_64_rows():
+def test_snapshot_load_keeps_encoding_at_64_and_writes_and_receipts_at_256():
     store, encoder, receipts = RecordingMilvus(), RecordingEncoder(), []
     records = [event(i, record_id=f'r{i}')['payload']['_milvus_projection']['row']
                for i in range(600)]
@@ -370,10 +370,9 @@ def test_snapshot_load_bounds_encoding_writes_and_confirmed_receipt_pages_at_64_
         'project', records, {'index_version': 1}, CATALOG,
         lease_is_current=lambda: True, receipt_page=confirm)
     assert indexed == 600
-    expected_sizes = [64] * 9 + [24]
-    assert [len(page) for page in encoder.encoded] == expected_sizes
-    assert [len(call[0]) for call in store.upserts] == expected_sizes
-    assert [len(page) for page in receipts] == expected_sizes
+    assert [len(page) for page in encoder.encoded] == [64] * 9 + [24]
+    assert [len(call[0]) for call in store.upserts] == [256, 256, 88]
+    assert [len(page) for page in receipts] == [256, 256, 88]
     assert [row for page in receipts for row in page] == records
     assert all(call[1:] == ('project', 1, CATALOG.fingerprint) for call in store.upserts)
 

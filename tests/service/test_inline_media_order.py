@@ -26,7 +26,8 @@ class OCR:
             block_end_char=len(text), payload={})], metadata=dict(source_kind='image_ocr'))]
 
 
-def ingest(markdown, dimensions=(), *, skip_small_icons=False, progress=None, saved_ocr=None):
+def ingest(markdown, dimensions=(), *, skip_small_icons=False, progress=None, saved_ocr=None,
+           extraction_mode='documents', cached_only=False):
     parsed = parse_markdown(markdown, 'source-version')
     assets = [dict(id=str(index), kind='local', status='available',
         original_path=ref.get('path', ref['url']), resolved_path='',
@@ -40,13 +41,14 @@ def ingest(markdown, dimensions=(), *, skip_small_icons=False, progress=None, sa
             asset['status'] = 'completed' if run['status'] == 'completed' else 'needs_attention'
     source = dict(id='source-version', source_text=markdown, blocks=parsed['blocks'], assets=assets)
     ocr = OCR()
-    options = UploadOptions(title='Rule', extraction_mode='documents',
+    options = UploadOptions(title='Rule', extraction_mode=extraction_mode,
                             chunk_size=100, chunk_overlap=0).model_dump()
     sources = SimpleNamespace(image_ocr=ocr,
                               ocr=lambda project, version, asset: {'run': saved_ocr.get(asset)})
     chunks, text, warnings = prepare_source_ingest(sources,
                                                    'project', source, options,
-                                                   skip_small_icons=skip_small_icons, progress=progress)
+                                                   skip_small_icons=skip_small_icons, progress=progress,
+                                                   cached_only=cached_only)
     return source, ocr, chunks, text, warnings
 
 
@@ -106,6 +108,21 @@ def test_tiny_image_still_uses_ocr_when_it_is_the_only_content():
     assert ocr.calls == ['0']
     assert 'recognized-0' in text
     assert not warnings
+
+
+def test_extraction_uses_body_and_completed_ocr_when_saved_image_ocr_is_partial():
+    saved = {
+        '0': {'status': 'partial', 'error_code': 'ocr_timeout', 'public_error': 'timed out',
+              'blocks': [{'id': 'partial', 'normalized_text': 'partial image text'}]},
+        '1': {'status': 'completed', 'blocks': [{'id': 'complete', 'normalized_text': 'reliable image text'}]},
+    }
+    _, ocr, chunks, text, warnings = ingest('before ![](partial.png) ![](complete.png) after',
+        saved_ocr=saved, extraction_mode='ontology', cached_only=True)
+
+    assert ocr.calls == [] and chunks
+    assert text.split() == ['before', 'reliable', 'image', 'text', 'after']
+    assert warnings == [{'code': 'ocr_timeout', 'severity': 'warning',
+                         'asset_id': '0', 'message': 'timed out'}]
 
 
 def test_resumed_ingest_skips_tiny_ocr_failures_and_preserves_saved_text():

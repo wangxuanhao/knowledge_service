@@ -132,8 +132,10 @@ class Explorer:
         from ..repository.page_reads import PageReads
         return PageReads(self.repo).dashboard(p,scope)
 
-    def sources(self,p,scope,*,limit=50,cursor=None,summary_only=False,state='all',document_id=None,query='',retrieval_mode='keyword',search_steps=None):
+    def sources(self,p,scope,*,limit=50,cursor=None,summary_only=False,state='all',document_id=None,query='',retrieval_mode='keyword',search_steps=None,file_type=None):
         from ..repository.page_reads import PageReads
+        if file_type is not None:
+            scope={**(scope or {}),'_source_file_type':file_type}
         if search_steps and document_id is None:
             from .source_progressive_search import SourceProgressiveSearch
             return SourceProgressiveSearch(self.service).search(p,scope,query,
@@ -303,8 +305,9 @@ class Explorer:
                            if query.casefold() in ontology_labels.get(row.get('type', ''), '').casefold()}
             if label_types and requested_mode != 'semantic':
                 retrieval_scope['_ontology_expansion'] = {'type_iris': sorted(label_types)}
+            from .project_embeddings import encoder_for
             retrieval_result = RetrievalEngine(
-                self.repo, self.service.encoder,
+                self.repo, encoder_for(self.service, p),
                 getattr(self.service, 'milvus_store', None)).search(
                 p, query, retrieval_mode=requested_mode, scope=retrieval_scope,
                 content_channels=channels, k=request.get('k', 15),

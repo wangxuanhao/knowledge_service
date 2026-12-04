@@ -20,7 +20,7 @@ test('source pagination replaces the visible rows and follows the saved cursor i
   const next=env.get('source-page-next'),previous=env.get('source-page-prev'),status=env.get('source-page-status');
   assert.ok(next);
   assert.equal(previous.disabled,true);
-  assert.match(status.textContent,/1 \/ 2/);
+  assert.equal(status.textContent,'第 1 / 2 页 · 每页 20 条');
   await next.click();
   assert.equal(env.rows().length,20);
   assert.equal(next.disabled,false);
@@ -28,7 +28,7 @@ test('source pagination replaces the visible rows and follows the saved cursor i
   fail=false;
   await next.click();
   assert.deepEqual(env.rows().map(row=>row.dataset.source),['last']);
-  assert.match(status.textContent,/2 \/ 2/);
+  assert.equal(status.textContent,'第 2 / 2 页 · 每页 20 条 · 本页 1 条');
   assert.equal(next.disabled,true);
   assert.equal(previous.disabled,false);
   await env.list.querySelector('.source-item-progress').click();
@@ -40,6 +40,58 @@ test('source pagination replaces the visible rows and follows the saved cursor i
   assert.equal(env.rows().length,20);
   assert.equal(env.rows()[0].dataset.source,'1');
   assert.equal(previous.disabled,true);
+});
+
+test('the source pager shows its capacity for a single page or an empty result',async()=>{
+  for(const [documents,label] of [
+    [[documentRow('first')],'第 1 / 1 页 · 每页 20 条 · 本页 1 条'],
+    [[], '共 0 页 · 每页 20 条'],
+  ]){
+    const env=setup({documents});
+    await settle();
+    assert.equal(env.document.querySelector('.source-pager').hidden,false);
+    assert.equal(env.get('source-page-status').textContent,label);
+    assert.equal(env.get('source-page-prev').disabled,true);
+    assert.equal(env.get('source-page-next').disabled,true);
+  }
+});
+
+test('the file type filter reloads the first page and combines with the current search and status',async()=>{
+  const env=setup({sourceRead:url=>{
+    const query=new URL(url,'http://test').searchParams;
+    return Promise.resolve(query.get('file_type')==='pdf'
+      ?{documents:[documentRow('pdf','failed')],total:1,counts:{all:1,ready:0,processing:0,failed:1}}
+      :{documents:[documentRow('first','failed')],total:21,next_cursor:query.has('cursor')?null:'next'});
+  }});
+  await settle();
+  env.get('source-search-input').value='退款';
+  await env.get('source-search-form').dispatch('submit');
+  await env.filter('failed').click();
+  await env.get('source-page-next').click();
+  assert.equal(new URL(env.sourceRequests.at(-1).url,'http://test').searchParams.get('cursor'),'next');
+
+  const types=env.get('source-file-type');
+  assert.equal(types.value,'');
+  types.value='pdf';
+  await types.dispatch('change');
+  const query=new URL(env.sourceRequests.at(-1).url,'http://test').searchParams;
+  assert.equal(query.get('file_type'),'pdf');
+  assert.equal(query.get('query'),'退款');
+  assert.equal(query.get('state'),'failed');
+  assert.equal(query.has('cursor'),false);
+  assert.deepEqual(env.rows().map(row=>row.dataset.source),['pdf']);
+  assert.match(env.get('source-page-status').textContent,/第 1 \/ 1 页/);
+
+  types.value='';
+  await types.dispatch('change');
+  assert.equal(new URL(env.sourceRequests.at(-1).url,'http://test').searchParams.has('file_type'),false);
+  assert.deepEqual(env.rows().map(row=>row.dataset.source),['first']);
+});
+
+test('the source pager omits the total when the results are incomplete',async()=>{
+  const env=setup({sourceRead:()=>Promise.resolve({documents:[documentRow('first')],total:1,complete:false})});
+  await settle();
+  assert.equal(env.get('source-page-status').textContent,'第 1 页 · 每页 20 条 · 本页 1 条');
 });
 
 test('the directory prefetches one page and shares the pending read with Next',async()=>{
@@ -85,7 +137,7 @@ test('queued reprocessing opens the current batch even when the saved document s
   doc.processing_task={batch_id:'current',batch_item_id:'queued',status:'pending'};
   const env=setup({documents:[doc]});env.context.LibraryWorkspace.openBatch=options=>opened.push(options);
   await settle();await env.list.querySelector('.source-item-progress').click();
-  assert.match(env.rows()[0].textContent,/处理任务排队中/);
+  assert.match(env.rows()[0].textContent,/重处理排队中/);
   assert.equal(opened[0].batchId,'current');assert.equal(opened[0].itemId,'queued');
 });
 
@@ -122,7 +174,7 @@ test('the library shows the configured platform on the document row and in its d
   assert.match(env.get('source-meta').querySelector('.source-platform').textContent,/适用平台\s*美团、京东/);
 });
 
-test('the library gives upload types distinct icons and labels ZIP separately from its contents',async()=>{
+test('the library gives original upload types distinct icons and labels',async()=>{
   const samples=[
     ['rules.ZIP','markdown','zip'],['rules.md','markdown','markdown'],
     ['rules.pdf','pdf','pdf'],['rules.docx','docx','word'],
@@ -149,9 +201,28 @@ test('the library gives upload types distinct icons and labels ZIP separately fr
     paths.set(type,path);
   });
   assert.equal(new Set(paths.values()).size,paths.size);
-  assert.match(rows[0].textContent,/ZIP · Markdown/);
+  assert.match(rows[0].querySelector('.source-item__sub').textContent,/\bZIP\b/);
+  assert.doesNotMatch(rows[0].querySelector('.source-item__sub').textContent,/Markdown/);
+  assert.match(rows[1].querySelector('.source-item__sub').textContent,/Markdown/);
   assert.match(rows[6].textContent,/WEBP/);
-  assert.match(rows[10].textContent,/ZIP · Markdown/);
+  assert.match(rows[10].querySelector('.source-item__sub').textContent,/\bZIP\b/);
+});
+
+test('legacy ZIP uploads identify the archive and its Markdown body',async()=>{
+  const doc=documentRow('legacy-zip');
+  Object.assign(doc.metadata,{source_file:'行业规则.md',source_format:'md',original_zip_name:'原始资料.ZIP',package_single_document:true});
+  const env=setup({documents:[doc]});
+  await settle();
+  const row=env.rows()[0];
+  assert.ok(row.querySelector('.source-item__icon--zip'));
+  assert.match(row.querySelector('.source-item__sub').textContent,/\bZIP\b/);
+  assert.doesNotMatch(row.querySelector('.source-item__sub').textContent,/Markdown/);
+  assert.equal(row.querySelector('small').textContent,'原始资料.ZIP');
+  await row.click();
+  const details=env.get('source-meta');
+  assert.equal(details.querySelector('.source-format').textContent,'ZIP');
+  assert.match(details.textContent,/原始压缩包 · 原始资料\.ZIP/);
+  assert.match(details.textContent,/正文文件 · 行业规则\.md/);
 });
 
 test('document details group missing image paths in one collapsed notice',async()=>{
@@ -182,6 +253,44 @@ test('legacy saved text is explained even when original filename metadata is pre
   assert.equal(env.body.textContent,'原文 legacy');assert.match(env.get('source-meta').textContent,/旧资料仅保留已保存正文，未关联固定来源版本/);
   assert.match(env.get('source-meta').querySelector('.source-meta__file').textContent,/legacy.txt/);
   assert.equal(env.fetches.length,0);
+});
+
+test('scope correction confirms the save and keeps directory rows while refreshing',async()=>{
+  const doc={...documentRow('one'),version:1,scope_correction_available:true};
+  let correction,finishDirectory,busy=false;
+  const list=documents=>({documents,total:documents.length});
+  const env=setup({documents:[doc],sourceRead:()=>busy?
+    new Promise(resolve=>{finishDirectory=resolve;}):Promise.resolve(list([doc]))});
+  const notices=[];
+  env.context.status=message=>notices.push(message);
+  env.context.WorkspaceContext.invalidateLookups=()=>{};
+  env.context.SourceScopeCorrection={mount:(host,editor)=>{correction=editor;}};
+  await settle();
+  await env.rows()[0].click();
+  busy=true;
+  correction.onSaved();
+  assert.deepEqual(notices,['资料范围已更正。']);
+  assert.equal(env.drawers[0].dialog.open,false);
+  assert.equal(env.rows()[0].dataset.source,'one');
+  assert.match(env.document.querySelector('.source-summary').textContent,/已更正.*刷新目录/);
+  finishDirectory(list([documentRow('replacement')]));
+  await settle();
+  assert.equal(env.rows()[0].dataset.source,'replacement');
+});
+
+test('opening a document marks its row selected while the original is loading',async()=>{
+  let finish;
+  const env=setup({rendered:()=>new Promise(resolve=>{finish=resolve;})});
+  await settle();
+  const [row]=env.rows();
+  const loading=row.click();
+  await settle();
+  assert.equal(row.getAttribute('aria-current'),'true');
+  env.drawers[0].close();
+  assert.equal(row.getAttribute('aria-current'),'false');
+  finish({ok:true,text:async()=>'<p>原文</p>'});
+  await loading;
+  assert.equal(row.getAttribute('aria-current'),'false');
 });
 
 test('closing, switching tabs and changing project abort rich reads and late responses never repaint',async()=>{

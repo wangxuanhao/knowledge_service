@@ -71,7 +71,10 @@ def obsolete_capture(*, leased=False):
 class ProjectionSchemaUpgradeTests(unittest.TestCase):
     def system(self, *, leased=False):
         connection = CursorConnection(obsolete_capture(leased=leased))
-        reader = SimpleNamespace(projections=SimpleNamespace(project_watermark=lambda project: 7))
+        reader = SimpleNamespace(
+            _db=SimpleNamespace(execute=lambda sql: self.assertTrue(
+                sql.startswith('SET LOCAL idle_in_transaction_session_timeout'))),
+            projections=SimpleNamespace(project_watermark=lambda project: 7))
         repository = SimpleNamespace(_db=connection, _transaction=lambda: nullcontext(),
             source_context_diagnostics=lambda project: {},
             independent_read_view=lambda: nullcontext(reader))

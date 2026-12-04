@@ -17,10 +17,10 @@ def env(tmp_path):
     return app, TestClient(app)
 
 
-def saved_document(app, text='固定原文，保存与检索。', generation=0):
+def saved_document(app, text='固定原文，保存与检索。', generation=0, *, project=None, chunk_size=100):
     service = app.state.service
-    project = service.repository.create_project('reprocessing')['id']
-    settings = IngestBatchSettings(extraction_mode='documents', chunk_size=100, chunk_overlap=0).model_dump()
+    project = project or service.repository.create_project('reprocessing')['id']
+    settings = IngestBatchSettings(extraction_mode='documents', chunk_size=chunk_size, chunk_overlap=0).model_dump()
     store = service.repository.ingest_batches
     batch = store.create_batch(project, settings)
     raw = text.encode()
@@ -45,7 +45,103 @@ def submit(client, project, document, mode='documents', key='rebuild-one'):
         json={'extraction_mode': mode, 'idempotency_key': key})
 
 
-def test_reprocess_creates_new_generation_for_same_document_and_preserves_history(env):
+def submit_bulk(client, project, document_ids, mode='discovery', key='rebuild-selection'):
+    return client.post(f'/api/projects/{project}/documents/reprocess',
+        json={'document_ids': document_ids, 'extraction_mode': mode, 'idempotency_key': key})
+
+
+def test_bulk_reprocess_queues_one_batch_with_each_documents_saved_options(env):
+    app, client = env
+    project, first, _, _ = saved_document(app, generation=4)
+    _, second, _, _ = saved_document(app, '其他资料', project=project, chunk_size=300)
+    _, active, _, _ = saved_document(app, '活跃资料', project=project)
+    repo = app.state.service.repository
+    legacy = repo.put_record(project, {'kind': 'document', 'text': '没有原件',
+        'metadata': {'extraction_mode': 'discovery'}})
+    assert submit(client, project, active['id']).status_code == 202
+    catalog = client.post(f'/api/projects/{project}/sources?summary_only=true',
+        json={'filters': {'field': 'metadata.extraction_mode', 'op': 'eq', 'value': 'documents'}})
+    assert catalog.status_code == 200, catalog.text
+    assert {document['id'] for document in catalog.json()['documents']} == {
+        first['id'], second['id'], active['id'],
+    }
+
+    ids = [first['id'], legacy['id'], second['id'], active['id'], 'foreign-document']
+    response = submit_bulk(client, project, ids)
+    assert response.status_code == 202, response.text
+    operation = response.json()
+    assert operation['accepted_count'] == operation['batch']['total_items'] == 2
+    assert operation['batch']['settings']['extraction_mode'] == 'discovery'
+    assert operation['batch']['requested_concurrency'] == 'auto'
+    assert {entry['document_id']: entry['code'] for entry in operation['skipped']} == {
+        legacy['id']: 'reprocess_source_missing', active['id']: 'document_reprocessing_active',
+        'foreign-document': 'reprocess_document_missing',
+    }
+    items = {item['document_id']: item for item in
+             repo.ingest_batches.list_items(project, operation['batch']['id'])['items']}
+    assert set(items) == {first['id'], second['id']}
+    assert items[first['id']]['document_generation'] == 5
+    for original, size in [(first, 100), (second, 300)]:
+        item = items[original['id']]
+        assert item['source_version_id'] == original['metadata']['source_document_version_id']
+        assert item['options']['chunk_size'] == size
+        assert item['options']['metadata']['reprocessing']['previous_document_version_id'] == original['version_id']
+    assert submit_bulk(client, project, list(reversed(ids))).json() == operation
+    conflict = submit_bulk(client, project, ids[:-1])
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()['detail']['code'] == 'reprocess_idempotency_conflict'
+    conflict = submit_bulk(client, project, ids, mode='documents')
+    assert conflict.status_code == 409, conflict.text
+
+    store = repo.ingest_batches
+    store.transition(project, operation['batch']['id'], 'cancel')
+    repeat = submit_bulk(client, project, [first['id'], second['id']], mode='documents', key='switch-back')
+    assert repeat.status_code == 202, repeat.text
+    repeated_batch = repeat.json()['batch']
+    assert repeated_batch['settings']['extraction_mode'] == 'documents'
+    assert {item['document_id']: item['options']['chunk_size'] for item in
+            store.list_items(project, repeated_batch['id'])['items']} == {first['id']: 100, second['id']: 300}
+    store.transition(project, repeated_batch['id'], 'cancel')
+    single = submit(client, project, second['id'], key='switch-back-alone')
+    assert single.status_code == 202, single.text
+    assert single.json()['batch']['settings']['chunk_size'] == 300
+
+
+def test_failed_reprocessing_remains_visible_without_replacing_saved_document(env):
+    app, client = env
+    project, document, old_batch, _ = saved_document(app)
+    repo = app.state.service.repository
+    store = repo.ingest_batches
+    operation = submit_bulk(client, project, [document['id']]).json()
+    batch_id = operation['batch']['id']
+    item = store.claim(batch_id, 'test-worker', 120)
+    store.finish(item['id'], 'test-worker', item['lease_token'], 'failed', stage='extraction',
+                 error_code='llm_not_configured', public_error='当前项目未配置语言模型')
+    sources = f'/api/projects/{project}/sources?summary_only=true&document_id={document["id"]}'
+    saved = client.post(sources, json={}).json()['documents'][0]
+    assert saved['metadata']['batch_id'] == old_batch['id']
+    assert saved['processing_task']['batch_id'] == batch_id
+    assert saved['processing_task']['status'] == 'failed'
+    assert saved['processing_task']['extraction_mode'] == 'discovery'
+    historical = client.post(sources, json={'known_at': document['recorded_at']}).json()['documents'][0]
+    assert 'processing_task' not in historical
+
+
+def test_bulk_reprocess_remembers_all_skipped_without_creating_empty_batches(env):
+    app, client = env
+    project, document, _, _ = saved_document(app)
+    assert submit(client, project, document['id']).status_code == 202
+    store = app.state.service.repository.ingest_batches
+    original_total = store.list_batches(project)['total']
+    operation = submit_bulk(client, project, [document['id']]).json()
+    assert operation['batch'] is None
+    assert operation['accepted_count'] == 0
+    assert operation['skipped'][0]['code'] == 'document_reprocessing_active'
+    assert store.list_batches(project)['total'] == original_total
+    assert submit_bulk(client, project, [document['id']]).json() == operation
+
+
+def test_reprocess_creates_new_generation_for_same_document_and_preserves_history(env, monkeypatch):
     app, client = env
     project, document, old_batch, old_item = saved_document(app, generation=4)
     repo = app.state.service.repository
@@ -76,12 +172,21 @@ def test_reprocess_creates_new_generation_for_same_document_and_preserves_histor
     assert old['status'] == 'succeeded' and old['document_generation'] == 4
     assert repo.ingest_checkpoints.get(document['id'], 0, 'old-checkpoint')
     item = repo.ingest_batches.claim(operation['batch']['id'], 'test-worker', 120)
+    original_chunks = repo.document_chunks(project, document['id'])
+
+    def reject_one_at_a_time(*_args):
+        raise AssertionError('commit should read the chunk revision numbers together')
+
+    monkeypatch.setattr(repo, 'latest_record_revision', reject_one_at_a_time)
     result = run_item(app, item, operation['batch']['settings'])
     assert result.get('replayed') is not True
     assert result['document']['id'] == document['id']
     assert result['document']['metadata']['document_generation'] == 5
     assert result['document']['version'] > document['version']
     assert len(repo.current_records(project, kinds=['document'])) == 1
+    current_chunks = repo.document_chunks(project, document['id'])
+    assert {chunk['id']: chunk['version'] for chunk in current_chunks} == {
+        chunk['id']: chunk['version'] + 1 for chunk in original_chunks}
 
 
 def test_reprocess_is_idempotent_and_rejects_conflicting_active_work(env):
@@ -260,4 +365,8 @@ def test_reprocess_api_requires_write_permission(tmp_path):
     token = client.post('/api/auth/login', json={'username': 'reprocessing-viewer', 'password': 'viewer-password'}).json()['access_token']
     response = client.post('/api/projects/missing/documents/missing/reprocess',
         json={'extraction_mode': 'documents', 'idempotency_key': 'key'}, headers={'Authorization': 'Bearer ' + token})
+    assert response.status_code == 403
+    response = client.post('/api/projects/missing/documents/reprocess',
+        json={'document_ids': ['missing'], 'extraction_mode': 'documents', 'idempotency_key': 'key'},
+        headers={'Authorization': 'Bearer ' + token})
     assert response.status_code == 403

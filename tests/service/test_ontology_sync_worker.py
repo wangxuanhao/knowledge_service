@@ -71,7 +71,7 @@ def test_index_is_ready_only_after_successful_worker_write(tmp_path):
         def ensure_collection(self, **_options):
             raise AssertionError('incremental delivery must not create a collection')
 
-        def check_collection(self, *, catalog):
+        def check_writable(self, *, catalog):
             assert catalog == default_catalog()
             return self
 

@@ -97,14 +97,37 @@ function scope(){return window.WorkspaceContext?WorkspaceContext.read(current):{
 // 按钮运行序号和点击时的项目共同决定能否更新全局提示，避免旧任务完成时盖掉新页面的消息。
 // 处理器可以发布更具体的结果。通用「完成」只替换仍是「处理中」的占位信息。
 function bind(id,fn){let sequence=0;$(id).onclick=async()=>{const ticket=++sequence,project=current,button=$(id);button.disabled=true;status('处理中…');try{await fn();if(ticket===sequence&&project===current&&$('status').textContent==='处理中…')status('完成');}catch(error){if(ticket===sequence&&project===current)status(error.message,true);}finally{if(ticket===sequence){button.disabled=false;if(id==='preview-source'||id==='preview-chunks')window.LibraryWorkspace?.queueChanged?.();}}};}
-async function projects(){
-  const result=await api('/api/projects?include_counts=false',undefined,'GET');
+let projectDirectory = null;
+function renderProjectPicker(rows){
   const select=$('project');
-  select.innerHTML='<option value="">选择项目</option>'+result.projects.map(p=>
+  select.innerHTML='<option value="">选择项目</option>'+rows.map(p=>
     `<option value="${esc(p.id)}" data-ontology-mode="${esc(p.metadata?.ontology_mode||'ontology')}">${esc(p.name)}</option>`
   ).join('');
   if(current)select.value=current;
   window.RetrievalWorkspace?.syncProject();
+}
+async function projects({refresh=false}={}){
+  await (window.Auth?.whenReady?.() ?? window.__authReady);
+  if(!projectDirectory?.ownsSession()){
+    projectDirectory={ownsSession:window.Auth?.scopeCacheOwner?.() ?? (()=>true),rows:null,request:null};
+  }
+  const directory=projectDirectory;
+  if(!refresh){
+    if(directory.request)return directory.request;
+    if(directory.rows)return directory.rows;
+  }
+  directory.rows=null;
+  const request=api('/api/projects?include_counts=false',undefined,'GET').then(result=>{
+    if(!directory.ownsSession())throw Error('登录状态已变化，请重新打开项目列表。');
+    if(directory.request!==request)return projects();
+    directory.rows=result.projects||[];
+    renderProjectPicker(directory.rows);
+    return directory.rows;
+  }).finally(()=>{
+    if(directory.request===request)directory.request=null;
+  });
+  directory.request=request;
+  return request;
 }
 // Capture the previous project before the change handlers update current.
 $('project').addEventListener('change',event=>{

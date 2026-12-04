@@ -18,75 +18,121 @@ class Element {
  querySelectorAll(selector){return this.all().filter(x=>selector==='button'?x.tagName==='button':false);}
  all(){return this.children.flatMap(x=>[x,...x.all()]);}
 }
-function setup(role='superadmin',handler=()=>({items:[],active:null,environment_available:false})){
+function setup(role='superadmin',handler=()=>({items:[]})){
  const body=new Element('body'),host=new Element('section'),nav=new Element('button');host.id='tab-llm-models';nav.dataset={tab:'llm-models'};body.append(host,nav);
- const calls=[],opened=[];
- const document={body,activeElement:nav,createElement:tag=>new Element(tag),getElementById:id=>body.all().find(x=>x.id===id),querySelector:()=>nav,addEventListener(){}};
- const window={Auth:{isSuperAdmin:()=>role==='superadmin',isAdmin:()=>['superadmin','admin','disabled'].includes(role),user:()=>role==='disabled'?null:{role}},__authReady:Promise.resolve(),KnowledgeTabs:{open:(...args)=>opened.push(args)},WorkspaceContext:{enter(){}},fetch:async(url,options={})=>{calls.push({url,...options});const value=await handler(url,options);return {ok:value.status?value.status<400:true,status:value.status||200,json:async()=>value.body||value};}};
- const context={window,document,URL,console};vm.createContext(context);
- const file=path.resolve(__dirname,'../../knowledge_service/web/llm-models.js');
- if(fs.existsSync(file))vm.runInContext(fs.readFileSync(file,'utf8'),context);
- return {window,host,body,calls,opened,button:text=>body.all().find(x=>x.tagName==='button'&&x.textContent===text),field:name=>body.all().find(x=>x.name===name),dialog:()=>body.all().find(x=>x.tagName==='dialog')};
+ const calls=[],opened=[],events={};
+ const document={body,activeElement:nav,createElement:tag=>new Element(tag),getElementById:id=>body.all().find(x=>x.id===id),querySelector:()=>nav,addEventListener:(name,listener)=>{events[name]=listener;}};
+ const window={Auth:{isSuperAdmin:()=>role==='superadmin',isAdmin:()=>['superadmin','admin','disabled'].includes(role),user:()=>role==='disabled'?null:{role}},__authReady:Promise.resolve(),KnowledgeTabs:{open:(...args)=>opened.push(args)},WorkspaceContext:{enter(){}}};
+ const api=async(url,body,method)=>{const sent=body===undefined?undefined:JSON.parse(JSON.stringify(body));calls.push({url,body:sent,method});return handler(url,{body:sent,method});};
+ const context={window,document,URL,api,console};vm.createContext(context);
+ vm.runInContext(fs.readFileSync(path.resolve(__dirname,'../../knowledge_service/web/llm-models.js'),'utf8'),context);
+ return {window,host,body,calls,opened,events,button:(text,region=body)=>region.all().find(x=>x.tagName==='button'&&x.textContent===text),field:(name,region=body)=>region.all().find(x=>x.name===name),dialog:()=>body.all().find(x=>x.tagName==='dialog')};
 }
-const profile={id:'one',name:'生产模型',base_url:'https://model.example/v1',model:'chat-large',has_api_key:true,is_active:false};
+const profile={id:'one',kind:'llm',name:'生产模型',backend:'api',base_url:'https://model.example/v1',model:'chat-large',has_api_key:true,enabled:true,builtin:false,projects:[]};
+const localEmbedding={id:'local-embedding',kind:'embedding',name:'本地向量',model:'bge-m3',backend:'local',builtin:true,enabled:true,dimension:1024,projects:[]};
+const embedding={id:'emb',kind:'embedding',name:'外部向量',model:'embedding-small',backend:'api',dimension:1024,enabled:true};
+const asr={id:'local-asr',kind:'asr',name:'本地语音转写',backend:'local'};
+const ocr={id:'local-ocr',kind:'ocr',name:'本地识别',backend:'local'};
+const projectConfig={bindings:{llm:null,ocr,embedding:localEmbedding,asr},options:{llm:[profile],ocr:[ocr],embedding:[localEmbedding,embedding],asr:[asr]},pending_embedding:null};
 
-test('only superadmin and confirmed auth-disabled sessions can open model management',async()=>{
- for(const role of ['admin','viewer']){const env=setup(role);assert.ok(env.window.LLMModels,'model management module exists');await env.window.LLMModels.open();assert.equal(env.calls.length,0);assert.equal(env.opened.length,0);}
- for(const role of ['superadmin','disabled']){const env=setup(role);await env.window.LLMModels.open();assert.equal(env.calls[0].url,'/api/llm-models');assert.equal(env.opened[0][0],'llm-models');}
+function submit(env){return env.dialog().all().find(x=>x.tagName==='form').onsubmit({preventDefault(){}});}
+
+test('only superadmin and confirmed auth-disabled sessions can open system model management',async()=>{
+ for(const role of ['admin','viewer']){
+  const env=setup(role);await env.window.LLMModels.open();assert.equal(env.calls.length,0);assert.equal(env.opened.length,0);
+ }
+ for(const role of ['superadmin','disabled']){
+  const env=setup(role);await env.window.LLMModels.open();assert.equal(env.calls[0].url,'/api/model-profiles');assert.equal(env.opened[0][0],'llm-models');
+ }
 });
-test('shows active environment fallback, saved profiles and connection result',async()=>{
- const env=setup('superadmin',(url)=>url.endsWith('/test')?{ok:false,detail:'连接失败，请检查地址'}:{items:[profile],active:{id:'environment',model:'env-model'},environment_available:true});
- await env.window.LLMModels.open();assert.match(env.host.textContent,/环境配置/);assert.match(env.host.textContent,/生产模型/);assert.match(env.host.textContent,/已设置/);
- await env.button('测试连接').onclick();assert.match(env.host.textContent,/连接失败，请检查地址/);assert.equal(env.calls[1].url,'/api/llm-models/one/test');
+
+test('model management lists project references and tests the saved profile',async()=>{
+ const used={...profile,projects:[{id:'A',name:'监管依据'}]};
+ const env=setup('superadmin',url=>url.endsWith('/test')?{ok:false,detail:'模型接口不可用'}:{items:[used,localEmbedding]});
+ await env.window.LLMModels.open();
+ assert.match(env.host.textContent,/生产模型/);
+ assert.match(env.host.textContent,/已设置/);
+ assert.match(env.host.textContent,/监管依据/);
+ assert.match(env.host.textContent,/本地向量/);
+ const row=env.host.all().find(x=>x.tagName==='article'&&x.textContent.includes('生产模型'));
+ assert.ok(env.button('删除配置',row).disabled);
+ await env.button('测试连接',row).onclick();
+ assert.match(env.host.textContent,/模型接口不可用/);
+ assert.equal(env.calls[1].url,'/api/model-profiles/one/test');
 });
-test('create validates fields, posts a masked key once and clears it on close',async()=>{
- const env=setup();await env.window.LLMModels.open();env.button('新增模型').onclick();const dialog=env.dialog(),form=dialog.all().find(x=>x.tagName==='form');
- assert.equal(env.field('api_key').type,'password');await form.onsubmit({preventDefault(){}});assert.equal(env.calls.length,1);
- for(const [name,value] of Object.entries({name:'备用',base_url:'https://other.example/v1',model:'model-b',api_key:'private-key-never-render'}))env.field(name).value=value;
- const key=env.field('api_key');await form.onsubmit({preventDefault(){}});
- assert.equal(env.calls[1].method,'POST');assert.equal(JSON.parse(env.calls[1].body).api_key,'private-key-never-render');assert.equal(key.value,'');assert.equal(env.dialog(),undefined);assert.doesNotMatch(env.body.textContent,/private-key-never-render/);
+
+test('create posts the chosen ASR protocol and clears the masked key',async()=>{
+ const env=setup();await env.window.LLMModels.open();env.button('新增模型').onclick();
+ assert.equal(env.field('api_key').type,'password');
+ await submit(env);
+ assert.equal(env.calls.length,1);
+ env.field('kind').value='asr';env.field('kind').onchange();
+ assert.equal(env.field('protocol').value,'openai-transcriptions');
+ for(const [name,value] of Object.entries({name:'外部转写',base_url:'https://other.example/v1',model:'speech-1',api_key:'private-key-never-render'}))env.field(name).value=value;
+ const key=env.field('api_key');await submit(env);
+ assert.deepEqual(env.calls[1],{url:'/api/model-profiles',method:'POST',body:{kind:'asr',name:'外部转写',base_url:'https://other.example/v1',model:'speech-1',protocol:'openai-transcriptions',api_key:'private-key-never-render'}});
+ assert.equal(key.value,'');assert.equal(env.dialog(),undefined);assert.doesNotMatch(env.body.textContent,/private-key-never-render/);
 });
-test('edit keeps blank key and activation reloads authoritative default',async()=>{
- let active=null;const env=setup('superadmin',(url)=>{if(url.endsWith('/activate'))active=profile;return {items:[{...profile,is_active:!!active}],active,environment_available:false};});
- await env.window.LLMModels.open();env.button('编辑').onclick();assert.equal(env.field('api_key').value,'');assert.match(env.dialog().textContent,/留空保留/);
- const form=env.dialog().all().find(x=>x.tagName==='form');await form.onsubmit({preventDefault(){}});assert.equal(env.calls[1].method,'PATCH');assert.equal(JSON.parse(env.calls[1].body).api_key,'');
- await env.button('设为默认').onclick();assert.ok(env.calls.some(x=>x.url==='/api/llm-models/one/activate'));assert.match(env.host.textContent,/当前默认/);assert.ok(env.button('当前默认').disabled);
-});
-test('failed saves show server detail and clear the password; cancel clears it too',async()=>{
- const env=setup('superadmin',(_url,options)=>options.method==='POST'?{status:400,body:{detail:'模型地址不可用'}}:{items:[],active:null,environment_available:false});
- await env.window.LLMModels.open();env.button('新增模型').onclick();for(const [name,value]of Object.entries({name:'新模型',base_url:'https://bad.example/v1',model:'m',api_key:'secret'}))env.field(name).value=value;
- await env.dialog().all().find(x=>x.tagName==='form').onsubmit({preventDefault(){}});assert.match(env.dialog().textContent,/模型地址不可用/);assert.equal(env.field('api_key').value,'');
+
+test('edit keeps a blank key and reports failure without rendering the submitted secret',async()=>{
+ let reject=false;
+ const env=setup('superadmin',(_url,options)=>{
+  if(options.method==='PATCH'&&reject)throw Error('模型地址不可用');
+  return {items:[profile]};
+ });
+ await env.window.LLMModels.open();
+ env.button('编辑').onclick();assert.equal(env.field('api_key').value,'');assert.match(env.dialog().textContent,/留空保留/);
+ await submit(env);assert.equal(env.calls[1].method,'PATCH');assert.equal(env.calls[1].body.api_key,undefined);
+ env.button('编辑').onclick();reject=true;env.field('api_key').value='private-key-never-render';
+ await submit(env);assert.match(env.dialog().textContent,/模型地址不可用/);assert.equal(env.field('api_key').value,'');
  const key=env.field('api_key');key.value='another-secret';env.button('取消').onclick();assert.equal(key.value,'');assert.equal(env.dialog(),undefined);
 });
-test('model management edits embedding and image OCR endpoints with masked credentials',async()=>{
- const env=setup('superadmin',url=>url.startsWith('/api/model-runtime/')?
-  {backend:'external',url:'https://configured.example/ocr',model:'existing',dimension:1024,has_api_key:true,protocol:'deepseek-chat'}:
-  {items:[],active:null,environment_available:false});
- await env.window.LLMModels.open();
- await env.button('配置图片 OCR').onclick();
- assert.equal(env.calls[1].url,'/api/model-runtime/image-ocr');
- assert.equal(env.field('url').value,'https://configured.example/ocr');
- assert.equal(env.field('protocol').value,'deepseek-chat');
- assert.equal(env.field('api_key').type,'password');
- assert.equal(env.field('api_key').value,'');
- env.field('url').value='https://updated.example/recognize';
- await env.dialog().all().find(x=>x.tagName==='form').onsubmit({preventDefault(){}});
- assert.equal(env.calls[2].method,'PATCH');
- assert.equal(JSON.parse(env.calls[2].body).url,'https://updated.example/recognize');
- assert.equal(JSON.parse(env.calls[2].body).protocol,'deepseek-chat');
- assert.match(env.host.textContent,/下次启动/);
- await env.button('配置向量化').onclick();
- assert.equal(env.calls[3].url,'/api/model-runtime/embedding');
- assert.equal(env.field('dimension').value,'1024');
+
+test('physical removal explicitly confirms the selected profile and refreshes the catalog',async()=>{
+ let deleted=false;
+ const env=setup('superadmin',(_url,{method})=>{if(method==='DELETE')deleted=true;return {items:deleted?[]:[profile]};});
+ await env.window.LLMModels.open();env.button('删除配置').onclick();
+ assert.match(env.dialog().textContent,/生产模型/);assert.match(env.dialog().textContent,/永久删除/);
+ assert.equal(env.calls.length,1);
+ await env.button('永久删除').onclick();
+ assert.deepEqual(env.calls[1],{url:'/api/model-profiles/one',method:'DELETE',body:undefined});
+ assert.doesNotMatch(env.host.textContent,/生产模型/);
 });
-test('model page is wired into versioned management navigation',()=>{
+
+test('project settings show blank LLM and leave new vector settings pending',async()=>{
+ const env=setup('admin',(_url,{method,body})=>method==='PATCH'&&body.kind==='embedding'?{...projectConfig,pending_embedding:embedding}:projectConfig);
+ await env.window.ProjectModelConfig.open('project/A','监管依据');
+ assert.equal(env.calls[0].url,'/api/projects/project%2FA/model-config');
+ const dialog=env.dialog();
+ assert.match(dialog.textContent,/监管依据/);assert.match(dialog.textContent,/未配置/);
+ assert.equal(env.field('llm',dialog).value,'');
+ assert.equal(env.field('embedding',dialog).value,'local-embedding');
+ env.field('embedding',dialog).value='emb';env.field('embedding',dialog).onchange();
+ const row=dialog.all().find(x=>x.dataset.kind==='embedding');
+ await env.button('保存',row).onclick();
+ assert.deepEqual(env.calls[1],{url:'/api/projects/project%2FA/model-config',method:'PATCH',body:{kind:'embedding',model_id:'emb'}});
+ assert.equal(env.field('embedding',dialog).value,'emb');
+ assert.match(dialog.textContent,/当前使用.*本地向量/);assert.match(dialog.textContent,/待切换.*外部向量/);
+});
+
+test('project administrator can explicitly clear the LLM binding, viewers cannot configure models',async()=>{
+ const config={...projectConfig,bindings:{...projectConfig.bindings,llm:profile}};
+ const env=setup('admin',(_url,{method})=>method==='PATCH'?projectConfig:config);
+ await env.window.ProjectModelConfig.open('A','监管依据');
+ const select=env.field('llm');select.value='';select.onchange();
+ await env.button('保存',env.dialog().all().find(x=>x.dataset.kind==='llm')).onclick();
+ assert.deepEqual(env.calls[1].body,{kind:'llm',model_id:null});
+ const viewer=setup('viewer');await viewer.window.ProjectModelConfig.open('A','监管依据');
+ assert.equal(viewer.calls.length,0);assert.equal(viewer.dialog(),undefined);
+});
+
+test('system model page and project settings are wired through versioned assets',()=>{
  const web=path.resolve(__dirname,'../../knowledge_service/web');const html=fs.readFileSync(path.join(web,'index.html'),'utf8');
  assert.match(html,/<button data-tab="llm-models"[^>]*hidden[^>]*>模型管理<\/button>/);
- assert.match(html,/id="tab-llm-models"/);for(const file of ['llm-models.js','llm-models.css']){
-  const url=html.match(new RegExp('/assets/'+file.replace('.', '\\.')+'\\?v=([\\w.-]+)'));
-  assert.ok(url, file+' must load with a cache version');
-  assert.notEqual(url[1], 'platform-models-20261111-1');
+ assert.match(html,/id="tab-llm-models"/);
+ for(const file of ['llm-models.js','llm-models.css','menu-hierarchy.js']){
+  assert.match(html,new RegExp('/assets/'+file.replace('.', '\\.')+'\\?v=project-model-profiles-20261202-1'));
  }
- assert.match(html,/app\.js\?v=[\w.-]+/);assert.match(html,/menu-hierarchy\.js\?v=platform-models-20261111-1/);
- assert.match(fs.readFileSync(path.join(web,'menu-hierarchy.js'),'utf8'),/\['projects','useradmin','llm-models'\]/);
+ assert.match(html,/\/assets\/projects-view\.js\?v=project-first-paint-20261204-1/);
+ assert.match(fs.readFileSync(path.join(web,'menu-hierarchy.js'),'utf8'),/title\.textContent='系统管理'/);
 });

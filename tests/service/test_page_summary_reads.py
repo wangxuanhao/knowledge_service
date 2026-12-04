@@ -60,6 +60,70 @@ def test_dashboard_counts_accepted_source_assertions_without_top_level_source_id
     assert result['counts']=={'document':2,'total_documents':3,'chunk':0,'entity':1,'relation':0}
 
 
+def test_dashboard_parsed_count_uses_indexable_proofs_and_excludes_interrupted_chunks(tmp_path, monkeypatch):
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+
+    repo = Repository(tmp_path / 'dashboard-chunk-proof')
+    project = repo.create_project('概览')['id']
+    unfinished = record(repo, project, 'unfinished')
+    run = repo.create_ingest_run(project, unfinished['id'], unfinished['version_id'])
+    repo.update_ingest_run(project, run['id'], run['version'], status='interrupted')
+    record(repo, project, 'unfinished-chunk', 'chunk', source_id='unfinished', metadata={'run_id': run['id']})
+    record(repo, project, 'with-chunk')
+    record(repo, project, 'visible-chunk', 'chunk', source_id='with-chunk')
+    record(repo, project, 'with-assertion')
+    record(repo, project, 'fact', 'entity')
+    assertion(repo, project, 'accepted', 'fact', 'with-assertion')
+
+    statements = []
+    execute = SqliteishConnection.execute
+
+    def observe(database, statement, *args, **kwargs):
+        if "d.read_kind='document'" in statement or "'chunk' AS kind" in statement:
+            statements.append(statement)
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', observe)
+    counts = Explorer(KnowledgeService(repo, HashingEncoder())).dashboard(project, {})['counts']
+    assert counts == {'document': 2, 'total_documents': 3, 'chunk': 1, 'entity': 1, 'relation': 0}
+    classification, proof = statements
+    for statement in (classification, proof):
+        assert 'excluded_chunks AS MATERIALIZED' in statement
+        assert 'CROSS JOIN LATERAL' in statement
+        assert statement.count('FROM ingest_runs') == 1
+    assert 'asserted_docs AS MATERIALIZED' in proof
+    assert "c.payload::jsonb->>'source_id'=d.id" in proof
+    assert proof.endswith(' OFFSET 0) END')
+
+
+def test_dashboard_chunk_proof_respects_project_run_status_and_record_version(tmp_path):
+    repo = Repository(tmp_path / 'dashboard-chunk-history')
+    project = repo.create_project('概览')['id']
+    other_project = repo.create_project('其他项目')['id']
+    other_source = record(repo, other_project, 'source')
+    other_run = repo.create_ingest_run(other_project, 'source', other_source['version_id'])
+
+    source = record(repo, project, 'source')
+    incomplete = repo.create_ingest_run(project, 'source', source['version_id'])
+    revision = record(repo, project, 'revision', 'chunk', source_id='source',
+                      metadata={'run_id': incomplete['id']})
+    record(repo, project, 'cross-project')
+    record(repo, project, 'foreign-run', 'chunk', source_id='cross-project',
+           metadata={'run_id': other_run['id']})
+    record(repo, project, 'revision', 'chunk', source_id='source', metadata={'run_id': 'missing-run'})
+
+    explorer = Explorer(KnowledgeService(repo, HashingEncoder()))
+    scope = {'kinds': ['document', 'chunk']}
+    assert explorer.dashboard(project, {**scope, 'known_at': revision['recorded_at']})['counts'] == {
+        'document': 0, 'total_documents': 1, 'chunk': 0, 'entity': 0, 'relation': 0}
+    assert explorer.dashboard(project, scope)['counts'] == {
+        'document': 2, 'total_documents': 2, 'chunk': 2, 'entity': 0, 'relation': 0}
+
+    repo.update_ingest_run(project, incomplete['id'], incomplete['version'], status='completed')
+    assert explorer.dashboard(project, {**scope, 'known_at': revision['recorded_at']})['counts'] == {
+        'document': 1, 'total_documents': 1, 'chunk': 1, 'entity': 0, 'relation': 0}
+
+
 @pytest.mark.parametrize('scope',[
     {},{'filters':{'field':'metadata.region','op':'eq','value':'east'}},
     {'valid_at':'2030-01-01','include_unknown':False},
@@ -117,6 +181,15 @@ def test_source_directory_pages_metadata_and_counts_all_states(tmp_path, monkeyp
     service=KnowledgeService(repo,HashingEncoder())
     monkeypatch.setattr(service,'scoped',lambda *a,**k:pytest.fail('directory scanned whole project'))
     explorer=Explorer(service)
+    from knowledge_service.repository.scoped_reads import ScopedReads
+    count = ScopedReads.count
+    count_calls = []
+
+    def observe_count(reads, *args, **kwargs):
+        count_calls.append(1)
+        return count(reads, *args, **kwargs)
+
+    monkeypatch.setattr(ScopedReads, 'count', observe_count)
     first=explorer.sources(p,{},limit=1,summary_only=True)
     assert len(first['documents'])==1 and first['total']==3 and first['next_cursor']
     assert first['counts']=={'all':3,'ready':1,'failed':1,'processing':1}
@@ -131,6 +204,9 @@ def test_source_directory_pages_metadata_and_counts_all_states(tmp_path, monkeyp
     failed=explorer.sources(p,{},summary_only=True,state='failed')
     assert [d['id'] for d in failed['documents']]==['b']
     assert failed['total']==1 and failed['counts']['all']==3
+    assert count_calls == []
+    point=explorer.sources(p,{},summary_only=True,document_id='b')
+    assert point['total']==1 and point['counts']['all']==3
 
 
 def test_sources_count_shared_assertion_provenance_and_skip_unrelated_legacy_rows(tmp_path):
@@ -152,7 +228,7 @@ def test_sources_count_shared_assertion_provenance_and_skip_unrelated_legacy_row
     assert [e['text'] for e in by_id['doc-a']['derived_entities']]==['body shared']
 
 
-def test_source_directory_limits_jit_override_to_derivative_read(tmp_path, monkeypatch):
+def test_source_directory_jit_override_stays_local_to_expensive_statements(tmp_path, monkeypatch):
     from knowledge_service.repository.page_reads import PageReads
     from knowledge_service.repository.pg_engine import SqliteishConnection
 
@@ -164,16 +240,21 @@ def test_source_directory_limits_jit_override_to_derivative_read(tmp_path, monke
     jit_settings = []
 
     def observe(database, statement, *args, **kwargs):
-        if 'linked AS MATERIALIZED' in statement:
-            jit_settings.append(execute(database, 'SHOW jit').fetchone()[0])
+        for fragment, operation in [('GROUP BY 1', 'states'), ('linked AS MATERIALIZED', 'derivatives'),
+                                    ('jsonb_typeof(value.raw)', 'issuers')]:
+            if fragment in statement:
+                jit_settings.append((operation, execute(database, 'SHOW jit').fetchone()[0]))
+                break
         return execute(database, statement, *args, **kwargs)
 
     monkeypatch.setattr(SqliteishConnection, 'execute', observe)
     with repo.independent_read_view() as reader:
         reader._db.execute('SET LOCAL jit = on')
-        page = PageReads(reader).sources(project, {}, summary_only=True)
+        reads = PageReads(reader)
+        page = reads.sources(project, {}, summary_only=True)
         assert page['documents'][0]['derived_count'] == 1
-        assert jit_settings == ['off']
+        reads.regulatory_issuer_options(project, None, '')
+        assert jit_settings == [('states', 'off'), ('derivatives', 'off'), ('issuers', 'off')]
         assert reader._db.execute('SHOW jit').fetchone()[0] == 'on'
 
 
@@ -189,6 +270,46 @@ def test_source_directory_point_and_cursor_respect_project_scope_and_history(tmp
     hidden=explorer.sources(p,{'filters':{'field':'metadata.region','op':'eq','value':'east'}},document_id='doc')
     assert hidden['documents']==[]
     assert explorer.sources(p,{},document_id='other')['documents']==[]
+
+
+def test_library_file_type_qualifies_counts_pages_and_legacy_filenames(tmp_path):
+    app=create_app(tmp_path/'source-file-type',encoder=HashingEncoder())
+    with TestClient(app) as client:
+        repo=app.state.service.repository;p=repo.create_project('p')['id']
+        record(repo,p,'a',metadata={'source_file':'通知.PDF','status':'failed'})
+        record(repo,p,'b',metadata={'source_format':'pdf','status':'ready'})
+        record(repo,p,'c',metadata={'source_file':'通知.ZIP','source_format':'pdf'})
+        record(repo,p,'d',metadata={'source_format':'zip-md'})
+        record(repo,p,'e',metadata={'source_file':'通知.pdf.backup','source_format':'markdown'})
+        record(repo,p,'f',metadata={'source_format':'image_pages'})
+        record(repo,p,'g',metadata={'source_file':'通知.JPEG'})
+        record(repo,p,'h')
+        record(repo,p,'i',metadata={'source_file':'包内正文.md','source_format':'md',
+            'original_zip_name':' 资料.ZIP '})
+        record(repo,p,'j',metadata={'source_file':'旧资料.md','source_format':'md',
+            'package_single_document':True})
+        record(repo,p,'chunk','chunk',source_id='a')
+        url=f'/api/projects/{p}/sources'
+        def sources(**params):
+            return client.post(url,params={'summary_only':'true',**params},json={})
+
+        first=sources(file_type='pdf',query='body',limit=1).json()
+        assert first['counts']=={'all':2,'ready':1,'failed':1,'processing':0}
+        assert first['total']==2
+        assert [(d['id'],d['derived_count']) for d in first['documents']]==[('a',1)]
+        cursor=first['next_cursor']
+        second=sources(file_type='pdf',query='body',limit=1,cursor=cursor).json()
+        assert [d['id'] for d in second['documents']]==['b']
+        assert sources(file_type='zip',query='body',limit=1,cursor=cursor).status_code==422
+        for file_type,ids in [('zip',['c','d','i','j']),('markdown',['e']),('image',['f','g'])]:
+            assert [d['id'] for d in sources(file_type=file_type).json()['documents']]==ids
+        archives=sources(file_type='zip',limit=3).json()
+        assert archives['counts']['all']==archives['total']==4
+        assert archives['documents'][2]['metadata']['original_zip_name']==' 资料.ZIP '
+        last=sources(file_type='zip',limit=3,cursor=archives['next_cursor']).json()['documents']
+        assert last[0]['id']=='j' and last[0]['metadata']['package_single_document'] is True
+        assert [d['id'] for d in sources(file_type='pdf',state='failed').json()['documents']]==['a']
+        assert sources().json()['total']==10
 
 
 def test_library_search_matches_name_filename_and_body_across_pages(tmp_path, monkeypatch):
@@ -228,6 +349,107 @@ def test_library_search_is_literal_and_cursor_is_bound_to_query(tmp_path):
     assert explorer.sources(p,{},query='%_')['total']==1
     assert explorer.sources(p,{},query="' OR TRUE --")['total']==0
     assert explorer.sources(p,{},query='   ')['total']==2
+
+
+def test_library_indexed_keywords_preserve_field_boundaries_versions_and_counts(tmp_path, monkeypatch):
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+
+    repo = Repository(tmp_path / 'library-indexed-keywords')
+    project = repo.create_project('资料关键词')['id']
+    old = record(repo, project, 'body', text='宠物商品')
+    record(repo, project, 'title', text='商品说明', metadata={'title': '宠物', 'status': 'processing'})
+    record(repo, project, 'filename', metadata={'source_file': '宠物.csv'})
+    record(repo, project, 'alias', metadata={'aliases': ['宠物'], 'status': 'failed'})
+    record(repo, project, '宠物-ID')
+    record(repo, project, 'split', metadata={'title': '宠', 'source_file': '物', 'aliases': ['宠', '物']})
+    record(repo, project, 'nonadjacent', text='甲乙、乙丙')
+    record(repo, project, 'exact', text='甲乙丙')
+    explorer = Explorer(KnowledgeService(repo, HashingEncoder()))
+    statements = []
+    pages = []
+    execute = SqliteishConnection.execute
+
+    def observe(database, statement, *args, **kwargs):
+        if 'SELECT CASE' in statement and 'GROUP BY 1' in statement:
+            statements.append(statement)
+        elif 'ORDER BY r.id,r.version' in statement and 'LIMIT' in statement:
+            pages.append(statement)
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', observe)
+    first = explorer.sources(project, {}, query='宠物', limit=2, summary_only=True)
+    assert first['counts'] == {'all': 5, 'ready': 3, 'processing': 1, 'failed': 1}
+    assert {doc['id'] for doc in first['documents']} == {'alias', 'body'}
+    assert first['next_cursor']
+    assert 'source_directory_name_bigrams' in statements[-1]
+    assert pages and all('source_directory_name_bigrams' not in statement for statement in pages)
+
+    narrowed = explorer.sources(project, {}, query='商品', summary_only=True,
+                               search_steps=[{'query': '宠物', 'retrieval_mode': 'keyword'}])
+    assert {doc['id'] for doc in narrowed['documents']} == {'body', 'title'}
+    assert narrowed['total'] == 2
+    assert [doc['id'] for doc in explorer.sources(project, {}, query='甲乙丙')['documents']] == ['exact']
+    assert explorer.sources(project, {}, query='宠')['total'] == 6
+
+    repo.put_record(project, {'id': 'body', 'kind': 'document', 'text': '其他商品'}, expected_version=1)
+    assert explorer.sources(project, {}, query='宠物')['total'] == 4
+    historical = explorer.sources(project, {'known_at': old['recorded_at']}, query='宠物')
+    assert [doc['version_id'] for doc in historical['documents']] == [old['version_id']]
+
+
+def test_projected_source_fields_preserve_history_and_partial_backfill(tmp_path):
+    from knowledge_service.repository.page_reads import PageReads
+    from knowledge_service.repository.source_directory_fields import backfill_source_fields
+
+    repo = Repository(tmp_path / 'source-fields')
+    project = repo.create_project('资料字段')['id']
+    old = record(repo, project, 'a', metadata={'status': 'failed', 'title': '旧版',
+        'material_category': 'regulatory', 'regulatory_issuer': '机关甲', 'regulatory_type': None})
+    repo.put_record(project, {'id': 'a', 'kind': 'document', 'text': 'current body',
+        'metadata': {'status': 'processing', 'material_category': 'regulatory',
+                     'regulatory_issuer': '机关乙', 'source_file': 'a.docx'}}, expected_version=1)
+    record(repo, project, 'b', metadata={'status': None, 'material_category': 'regulatory',
+        'regulatory_issuer': '机关乙', 'regulatory_type': None, 'source_format': 'doc'})
+    record(repo, project, 'c', metadata={'status': 'failed', 'material_category': 'platform_rule',
+        'regulatory_issuer': '机关丙', 'source_file': 'p.pdf'})
+    record(repo, project, 'entity', 'entity')
+
+    def fields():
+        return repo._db.execute('SELECT version_id FROM source_directory_fields WHERE project_id=?',
+                                (project,)).fetchall()
+
+    assert len(fields()) == 4
+    reads = PageReads(repo)
+    null_type = {'field': 'metadata.regulatory_type', 'op': 'eq', 'value': None}
+    word = {'_source_file_type': 'word'}
+    current_issuer = {'source_material': {'category': 'regulatory', 'issuers': ['机关乙']}}
+    historical_issuer = {'known_at': old['recorded_at'], 'source_material': {
+        'category': 'regulatory', 'issuers': ['机关甲']}}
+
+    def observations():
+        first = reads.sources(project, word, limit=1, summary_only=True)
+        second = reads.sources(project, word, limit=1, cursor=first['next_cursor'], summary_only=True)
+        return ([row['id'] for row in first['documents'] + second['documents']], first['counts'],
+                [row['id'] for row in reads.sources(project, {'filters': null_type})['documents']],
+                reads.regulatory_issuer_options(project, None, '机关'),
+                reads.regulatory_issuer_options(project, old['recorded_at'], ''),
+                [row['id'] for row in reads.sources(project, current_issuer)['documents']],
+                [row['version_id'] for row in reads.sources(project, historical_issuer)['documents']])
+
+    projected = observations()
+    assert projected == (['a', 'b'], {'all': 2, 'ready': 1, 'processing': 1, 'failed': 0},
+                         ['b'], {'values': ['机关乙'], 'has_more': False},
+                         {'values': ['机关甲'], 'has_more': False}, ['a', 'b'], [old['version_id']])
+    # Simulate an incomplete rollout, then resume in single-row transactions.
+    repo._db.execute('DELETE FROM source_directory_fields WHERE project_id=?', (project,))
+    assert observations() == projected
+    assert backfill_source_fields(repo._db, project, batch_size=1) == 3
+    assert observations() == projected
+    assert backfill_source_fields(repo._db, project, batch_size=1, include_history=True) == 1
+    assert backfill_source_fields(repo._db, project, batch_size=1, include_history=True) == 0
+    assert observations() == projected
+    repo.delete_project(project)
+    assert fields() == []
 
 
 def test_library_search_preserves_project_metadata_and_historical_scope(tmp_path):

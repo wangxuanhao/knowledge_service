@@ -1,13 +1,18 @@
 """Scope-preserving page directories, discovery inputs and batched lineage."""
 # 工作台列表、发现输入和版本沿袭都在既定项目与范围下读取，避免按行反复补齐依赖。
 import json
+import logging
 from uuid import uuid4
 
+from ..core.logging import log_operation
 from ..core.time import normalize_time
 from .assertions_store import AssertionStore
 from .pg_engine import translate
-from .scoped_reads import ScopedReads, _snapshot_read, business_scope_snapshot
+from .scoped_reads import EXCLUDED_INGEST_CHUNKS, ScopedReads, _snapshot_read, business_scope_snapshot
+from .source_directory_fields import source_directory_from, source_metadata
 
+
+LOG = logging.getLogger(__name__)
 
 class PageReads:
     def __init__(self, repository):
@@ -29,21 +34,34 @@ class PageReads:
                   'types': {}, 'predicates': {}, 'unknown_validity': 0}
         if not kinds:
             return result
-        branches, params, prefix = [], [], ''
+        branches, ctes, params = [], [], []
+        if 'chunk' in kinds:
+            ctes.append(EXCLUDED_INGEST_CHUNKS)
+            params.append(project)
         entity_source = None
         if set(kinds) & {'relation', 'attribute'}:
             entity_source = 'dashboard_entities'
-            entities, params = reads._base(project, scope)
-            prefix = "WITH dashboard_entities AS MATERIALIZED (SELECT r.id FROM record_versions r WHERE r.read_kind='entity' AND " + entities + ') '
+            entities, values = reads._base(project, {**scope, '_read_kinds': ['entity']})
+            ctes.append("dashboard_entities AS MATERIALIZED (SELECT r.id FROM record_versions r "
+                        "WHERE r.read_kind='entity' AND " + entities + ')')
+            params.extend(values)
         for kind in kinds:
-            qualified, values = reads._qualified(project, scope, kinds=[kind], entity_source=entity_source)
+            chunk_run_predicate = None
+            if kind == 'chunk':
+                chunk_run_predicate = """NOT EXISTS (SELECT 1 FROM excluded_chunks excluded
+                    WHERE excluded.id=r.id AND excluded.version=r.version)"""
+            qualified, values = reads._qualified(
+                project, scope, kinds=[kind], entity_source=entity_source,
+                chunk_run_predicate=chunk_run_predicate)
             typed = kind in ('entity', 'relation')
             group = "COALESCE(r.read_type,'')" if typed else 'NULL::text'
             branches.append(f"""SELECT '{kind}' AS kind,{group} AS type,
                 count(*) AS total,count(*) FILTER (WHERE NOT r.valid_from_known) AS unknown
                 FROM record_versions r WHERE {qualified}""" + (' GROUP BY 2' if typed else ''))
             params.extend(values)
-        rows = self.repo._db.execute(prefix + ' UNION ALL '.join(branches), params).fetchall()
+        prefix = 'WITH ' + ', '.join(ctes) + ' ' if ctes else ''
+        with self.repo.read_snapshot(disable_jit=True), log_operation(LOG, '项目概览分类统计'):
+            rows = self.repo._db.execute(prefix + ' UNION ALL '.join(branches), params).fetchall()
         for row in rows:
             kind, total = row['kind'], row['total']
             key = 'total_documents' if kind == 'document' else kind
@@ -53,23 +71,33 @@ class PageReads:
                 result['types' if kind == 'entity' else 'predicates'][row['type']] = total
             result['unknown_validity'] += row['unknown']
         if result['counts']['total_documents']:
-            result['counts']['document'] = self._parsed_document_count(project, scope, kinds)
+            with log_operation(LOG, '项目概览已解析资料统计'):
+                result['counts']['document'] = self._parsed_document_count(project, scope, kinds)
         return result
 
     def _parsed_document_count(self, project, scope, kinds):
         """Match visible documents to chunks or accepted assertion provenance."""
         reads = ScopedReads(self.repo)
-        documents, params = reads._base(project, scope, 'd')
-        proofs = []
-        if 'chunk' in kinds:
-            chunks, values = reads._base(project, scope, 'c')
-            proofs.append("""EXISTS (SELECT 1 FROM record_versions c
-                WHERE c.read_kind='chunk' AND c.payload::jsonb->>'source_id'=d.id AND """ + chunks + ')')
-            params.extend(values)
+        documents, params = reads._base(project, {**scope, '_read_kinds': ['document']}, 'd')
+        ctes, cte_params = [], []
+        chunk_proof = fact_proof = ''
         facts = [kind for kind in ('entity', 'relation', 'attribute') if kind in kinds]
+        if 'chunk' in kinds:
+            ctes.append(EXCLUDED_INGEST_CHUNKS)
+            cte_params.append(project)
+            # Both key columns are non-null. Uncorrelated membership lets
+            # PostgreSQL hash the exclusions once across document probes.
+            chunks, values = reads._base(project, {**scope, '_read_kinds': ['chunk']}, 'c',
+                chunk_run_predicate='(c.id,c.version) NOT IN (SELECT id,version FROM excluded_chunks)')
+            # Keep the combined proof on the per-document source index.
+            fence = ' OFFSET 0' if facts else ''
+            chunk_proof = f"""EXISTS (SELECT 1 FROM record_versions c
+                WHERE c.read_kind='chunk' AND c.payload::jsonb->>'source_id'=d.id AND {chunks}{fence})"""
+            params.extend(values)
         if facts:
             qualified, values = reads._qualified(project, scope, kinds=facts)
             known = normalize_time(scope.get('known_at'))
+            assertion_params = []
             if known is None:
                 join, state, canonical = '', 'a.status', 'a.canonical_record_id'
             else:
@@ -78,16 +106,27 @@ class PageReads:
                     WHERE e.project_id=a.project_id AND e.assertion_id=a.id AND e.created_at<=?
                     ORDER BY e.decision_version DESC LIMIT 1) event'''
                 state, canonical = 'event.to_status', 'event.canonical_record_id'
-                params.append(known)
-            proofs.append(f"""EXISTS (SELECT 1 FROM assertions a {join}
-                WHERE a.project_id=? AND a.document_id=d.id AND {state}='accepted'
+                assertion_params.append(known)
+            assertions = f"""FROM assertions a {join}
+                WHERE a.project_id=? AND {state}='accepted'
                   AND EXISTS (SELECT 1 FROM record_versions r
-                    WHERE r.id={canonical} AND {qualified}))""")
-            params.extend([project, *values])
-        if not proofs:
+                    WHERE r.id={canonical} AND {qualified})"""
+            assertion_params.extend([project, *values])
+            if chunk_proof:
+                ctes.append(f'asserted_docs AS MATERIALIZED (SELECT DISTINCT a.document_id {assertions})')
+                cte_params.extend(assertion_params)
+                fact_proof = f'CASE WHEN d.id IN (SELECT document_id FROM asserted_docs) THEN TRUE ELSE {chunk_proof} END'
+            else:
+                fact_proof = f'EXISTS (SELECT 1 {assertions} AND a.document_id=d.id)'
+                params.extend(assertion_params)
+        proof = fact_proof or chunk_proof
+        if not proof:
             return 0
-        return self.repo._db.execute("SELECT count(*) FROM record_versions d WHERE d.read_kind='document' AND "
-            + documents + ' AND (' + ' OR '.join(proofs) + ')', params).fetchone()[0]
+        prefix = 'WITH ' + ', '.join(ctes) + ' ' if ctes else ''
+        with self.repo.read_snapshot(disable_jit=bool(prefix)):
+            return self.repo._db.execute(f"{prefix}SELECT count(*) FROM record_versions d "
+                f"WHERE d.read_kind='document' AND {documents} AND {proof}",
+                [*cte_params, *params]).fetchone()[0]
 
     @_snapshot_read
     def reclassify_inputs(self, project, scope, current_ontology_id, *, sample_limit=20):
@@ -156,6 +195,24 @@ class PageReads:
                 cursor.execute(translate(query), params)
                 for row in cursor:
                     yield json.loads(row['metadata']) if row['metadata'] else {}, row['records']
+
+    @_snapshot_read
+    def regulatory_issuer_options(self, project, known_at, query):
+        self.repo.get_project(project)
+        field = source_metadata('r', 'regulatory_issuer', 'directory')
+        issuer = "value.raw#>>'{}'"
+        category = {'field': 'metadata.material_category', 'op': 'eq', 'value': 'regulatory'}
+        sql, params = ScopedReads(self.repo)._qualified(
+            project, {'known_at': known_at, 'filters': category}, kinds=['document'], source_fields='directory')
+        # With compact fields, query compilation can cost more than the scan.
+        with self.repo.read_snapshot(disable_jit=True):
+            rows = self.repo._db.execute(f"""SELECT {issuer} AS issuer
+                FROM {source_directory_from()}
+                CROSS JOIN LATERAL (SELECT {field} AS raw OFFSET 0) value
+                WHERE {sql} AND jsonb_typeof(value.raw)='string' AND btrim({issuer})<>''
+                  AND strpos(lower({issuer}),lower(?))>0
+                GROUP BY {issuer} ORDER BY {issuer} LIMIT 51""", [*params, query]).fetchall()
+        return {'values': [row['issuer'] for row in rows[:50]], 'has_more': len(rows) > 50}
 
     @_snapshot_read
     def discovery_inputs(self, project):
@@ -343,10 +400,12 @@ class PageReads:
         if scope.get('kinds') is not None and 'document' not in scope['kinds']:
             return {'documents':[],'total':0,'next_cursor':None,
                     'counts':{'all':0,'ready':0,'processing':0,'failed':0}}
-        base,params=reads._qualified(project,scope,kinds=['document'],query=query)
-        states=self.repo._db.execute('''SELECT CASE r.payload::jsonb#>>'{metadata,status}'
-                WHEN 'failed' THEN 'failed' WHEN 'processing' THEN 'processing' ELSE 'ready' END AS state,
-                count(*) AS count FROM record_versions r WHERE '''+base+' GROUP BY 1',params).fetchall()
+        base,params=reads._qualified(project,scope,kinds=['document'],query=query,source_fields='directory')
+        status = source_metadata('r', 'status', 'directory')
+        with self.repo.read_snapshot(disable_jit=True):
+            states=self.repo._db.execute(f'''SELECT CASE ({status})#>>'{{}}'
+                    WHEN 'failed' THEN 'failed' WHEN 'processing' THEN 'processing' ELSE 'ready' END AS state,
+                    count(*) AS count FROM {source_directory_from()} WHERE {base} GROUP BY 1''',params).fetchall()
         counts={'all':0,'ready':0,'processing':0,'failed':0}
         for row in states:
             counts[row['state']]=row['count'];counts['all']+=row['count']
@@ -356,13 +415,18 @@ class PageReads:
                 raise ValueError('单份资料定位不能携带分页游标')
             previous=selected.get('filters');point={'field':'id','op':'eq','value':document_id}
             selected['filters']={'and':[previous,point]} if previous else point
+        # Directory state counts already cover the selected state in this snapshot.
+        # Only an exact document lookup additionally narrows the result by ID.
+        include_total=document_id is not None
         # Let the shared compiler validate and bind cursor identity/visibility.
         # This reads at most one bounded page; summary payload projection below
         # avoids transferring source bodies and extraction metadata.
         if not summary_only:
-            page=reads.page(project,selected,kinds=['document'],after=cursor,limit=limit,query=query)
+            page=reads.page(project,selected,kinds=['document'],after=cursor,limit=limit,
+                            query=query,include_total=include_total,source_directory=True)
         else:
-            page=self._source_metadata_page(reads,project,selected,cursor,limit,query=query)
+            page=self._source_metadata_page(reads,project,selected,cursor,limit,query=query,
+                                            include_total=include_total)
         docs=page['records']
         if query and not summary_only:
             from ..domain.search_match import explain_match
@@ -370,10 +434,12 @@ class PageReads:
                 doc['match']=explain_match(doc,query,text=doc.get('text') or '',channels=['keyword'])
         self._source_derivatives(project,scope or {},docs)
         self._source_processing_tasks(project,scope,docs)
-        return {'documents':docs,'total':page['total'],'next_cursor':page['next_cursor'],'counts':counts}
+        total=page['total'] if include_total else counts[state]
+        return {'documents':docs,'total':total,'next_cursor':page['next_cursor'],'counts':counts}
 
     @_snapshot_read
-    def source_summaries(self, project, scope, document_ids):
+    def source_summaries(self, project, scope, document_ids, *, headers_only=False,
+                         qualified_versions=None):
         """Hydrate at most 100 qualified parent summaries without source bodies."""
         ids=list(dict.fromkeys(document_ids))
         if len(ids)>100:
@@ -381,15 +447,29 @@ class PageReads:
         if not ids:
             return []
         self.repo.get_project(project)
-        sql,params=ScopedReads(self.repo)._qualified(project,scope,kinds=['document'])
+        table=source_directory_from()
+        if qualified_versions is not None and self.repo._is_read_view and not headers_only:
+            # These versions were qualified on this read view before pagination.
+            table='record_versions r'
+            sql="r.project_id=? AND r.read_kind='document' AND r.version_id=ANY(?::text[])"
+            params=[project,qualified_versions]
+        else:
+            sql,params=ScopedReads(self.repo)._qualified(project,scope,kinds=['document'],source_fields='directory')
+        if headers_only:
+            status = source_metadata('r', 'status', 'directory')
+            rows = self.repo._db.execute(f'''SELECT r.id,r.version_id,CASE ({status})#>>'{{}}'
+                WHEN 'failed' THEN 'failed' WHEN 'processing' THEN 'processing' ELSE 'ready' END AS state
+                FROM {table} WHERE {sql} AND r.id=ANY(?::text[])''', [*params,ids]).fetchall()
+            return [dict(row) for row in rows]
         fields=('title','source_file','source_format','source_size_bytes','document_parser',
+                'original_zip_name','package_single_document',
                 'page_count','source_document_version_id','status','applicability',
                 'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode',
                 'material_category','regulatory_type','regulatory_issuer','regulatory_number','regulatory_edition','regulatory_source_url')
         metadata=','.join("'"+key+"',r.body#>'{metadata,"+key+"}'" for key in fields)
         rows=self.repo._db.execute('''WITH documents AS MATERIALIZED (
             SELECT r.project_id,r.id,r.version,r.version_id,r.recorded_at,r.superseded_at,
-                r.payload::jsonb AS body FROM record_versions r WHERE '''+sql+'''
+                r.payload::jsonb AS body FROM '''+table+''' WHERE '''+sql+'''
                 AND r.id=ANY(?::text[])
         ) SELECT r.project_id,r.id,r.version,r.version_id,r.recorded_at,r.superseded_at,
             jsonb_build_object('id',r.id,'kind','document','valid_from',r.body->'valid_from',
@@ -399,31 +479,46 @@ class PageReads:
         self._source_processing_tasks(project,scope,docs)
         return docs
 
+    @_snapshot_read
+    def chunk_texts(self, project, version_ids):
+        """Read text for the already qualified source matches in this snapshot."""
+        ids = list(dict.fromkeys(version_ids))
+        if len(ids) > 100:
+            raise ValueError('资料命中正文批次最多 100 条')
+        if not ids:
+            return {}
+        rows = self.repo._db.execute('''SELECT version_id,COALESCE(payload::jsonb->>'text','') AS chunk_text
+            FROM record_versions WHERE project_id=? AND read_kind='chunk' AND version_id=ANY(?::text[])''',
+            (project,ids)).fetchall()
+        return {row['version_id']: row['chunk_text'] for row in rows}
+
     def _source_processing_tasks(self, project, scope, docs):
-        # Reprocessing may be queued before a new document version is written.
-        # Keep live work separate from the versioned document and its status.
+        # An in-flight or failed generation can coexist with the saved document.
         if not docs or (scope or {}).get('known_at'):
             return
         rows=self.repo._db.execute('''SELECT DISTINCT ON (document_id)
-                document_id,batch_id,id AS batch_item_id,status,stage
-            FROM ingest_batch_items
-            WHERE project_id=? AND document_id=ANY(?::text[])
-              AND status IN ('pending','running','retry_wait','interrupted')
-            ORDER BY document_id,document_generation DESC,created_at DESC,id DESC''',
+                i.document_id,i.batch_id,i.id AS batch_item_id,i.status,i.stage,i.public_error,
+                COALESCE(i.options_json::jsonb->>'extraction_mode',b.settings_json::jsonb->>'extraction_mode') AS extraction_mode
+            FROM ingest_batch_items i JOIN ingest_batches b ON b.project_id=i.project_id AND b.id=i.batch_id
+            WHERE i.project_id=? AND i.document_id=ANY(?::text[])
+            ORDER BY i.document_id,i.document_generation DESC,i.created_at DESC,i.id DESC''',
             (project,[doc['id'] for doc in docs])).fetchall()
         tasks={row['document_id']:dict(row) for row in rows}
         for doc in docs:
-            if doc['id'] in tasks:
-                doc['processing_task']=tasks[doc['id']]
+            task=tasks.get(doc['id'])
+            if task and task['status'] in ('pending','running','retry_wait','interrupted','failed'):
+                doc['processing_task']=task
 
-    def _source_metadata_page(self, reads, project, scope, cursor, limit, *, query=''):
+    def _source_metadata_page(self, reads, project, scope, cursor, limit, *, query, include_total):
         # Reuse the keyset validation without reading the authoritative bodies.
-        page=reads.page(project,scope,kinds=['document'],after=cursor,limit=limit,compact_graph=True,query=query)
+        page=reads.page(project,scope,kinds=['document'],after=cursor,limit=limit,compact_graph=True,
+                        query=query,include_total=include_total,source_directory=True)
         ids=[row['version_id'] for row in page['records']]
         if not ids:
             page['records']=[]
             return page
         fields=('title','source_file','source_format','source_size_bytes','document_parser',
+                'original_zip_name','package_single_document',
                 'page_count','source_document_version_id','status','applicability',
                 'batch_id','batch_item_id','active_stage','durable_task_id','extraction_mode',
                 'material_category','regulatory_type','regulatory_issuer','regulatory_number','regulatory_edition','regulatory_source_url')
@@ -464,10 +559,10 @@ class PageReads:
             kinds=[kind for kind in kinds if kind in scope['kinds']]
         if not docs or not kinds:
             return
-        # Progressive conditions qualify the parent documents already selected.
+        # Directory conditions qualify the parent documents already selected.
         # Derived records retain their own public scope qualification.
         derivative_scope={key:value for key,value in scope.items()
-            if key not in {'_source_keyword_queries','_source_document_ids'}}
+            if key not in {'_source_keyword_queries','_source_document_ids','_source_file_type'}}
         sql,params=ScopedReads(self.repo)._qualified(project,derivative_scope,kinds=kinds,keyset=True)
         ids=[doc['id'] for doc in docs]
         known=normalize_time(scope.get('known_at'))

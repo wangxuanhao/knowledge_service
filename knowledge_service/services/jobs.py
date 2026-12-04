@@ -86,6 +86,14 @@ class Jobs:
             self.start()
         return result
 
+    def enqueue_index_reconciliation(self, project_id, payload):
+        job = dict(id=str(uuid4()), kind='index_reconciliation', project_id=project_id,
+                   payload=payload, status='queued', progress=0, logs=['检索索引校验已排队'],
+                   created_at=utc_now(), attempts=0)
+        result = self.repo.projections.enqueue_reconciliation(job)
+        self.start()
+        return result
+
     def _consume(self):
         while not self.stopped.is_set():
             if getattr(self.repo, 'closed', False):
@@ -109,6 +117,10 @@ class Jobs:
 
     def _execute_durable(self, task):
         started = time.monotonic()
+        is_index = task['kind'] == 'semantic_index'
+        last_progress_at = started
+        last_progress = None
+        progress_lock = threading.Lock()
         LOG.info('开始执行后台任务 · 尝试次数=%s', task.get('attempts', '-'))
         heartbeat_stop = threading.Event()
         lost = threading.Event()
@@ -121,25 +133,36 @@ class Jobs:
             task.update(saved)
 
         def progress(stage, percent=None):
-            if lost.is_set() or self.stopped.is_set():
-                raise RuntimeError('任务已取消或执行器已关闭')
-            task['logs'].append(f'[{utc_now()}] {redact(stage)}')
-            persist({'stage': redact(stage), 'stage_started_at': utc_now(),
+            nonlocal last_progress_at, last_progress
+            stage = redact(stage)
+            percent = percent if percent is not None else task['progress']
+            with progress_lock:
+                if lost.is_set() or self.stopped.is_set():
+                    raise RuntimeError('任务已取消或执行器已关闭')
+                if is_index and (stage, percent) != last_progress:
+                    last_progress = (stage, percent)
+                    last_progress_at = time.monotonic()
+            task['logs'].append(f'[{utc_now()}] {stage}')
+            persist({'stage': stage, 'stage_started_at': utc_now(),
                      'logs': task['logs'][-2000:],
-                     'progress': percent if percent is not None else task['progress'],
+                     'progress': percent,
                      'elapsed_seconds': round(time.monotonic() - started, 1)})
             self._publish(task['id'], 'progress', {
-                'stage': redact(stage), 'percent': task['progress']})
+                'stage': stage, 'percent': task['progress']})
             LOG.debug('任务进度 · 阶段=%s 进度=%s%% 已运行=%.1f ms', redact(stage),
                       task['progress'], (time.monotonic() - started) * 1000)
 
         def heartbeat():
             while not heartbeat_stop.wait(min(self.heartbeat_seconds, 30)):
-                if time.monotonic() - started > 3600:
+                with progress_lock:
+                    timed_out = time.monotonic() - (last_progress_at if is_index else started) > 3600
+                    if timed_out:
+                        lost.set()
+                if timed_out:
+                    error = '索引任务超过 3600 秒无进展，需重试' if is_index else '任务执行超过 3600 秒，需重试'
                     self.repo.update_task('job', task,
-                        {'status': 'failed', 'error': '任务执行超过 3600 秒，需重试',
+                        {'status': 'failed', 'error': error,
                          'error_type': 'TaskTimeout'})
-                    lost.set()
                     LOG.warning('任务执行超时 · 耗时=%.1f ms', (time.monotonic() - started) * 1000)
                     return
                 lease = (datetime.now(timezone.utc) + timedelta(seconds=180)).isoformat(
@@ -164,13 +187,16 @@ class Jobs:
                     from ..core.llm_config import bound_llm
                     from contextlib import nullcontext
                     binding = nullcontext()
+                    usage = nullcontext()
                     options = task['payload'].get('options', task['payload'])
                     if (self.llm_models is not None and task['kind'] in ('ingest', 'ingest_upload')
                             and options.get('extraction_mode', 'ontology') != 'documents'):
-                        config = self.llm_models.pin('job:' + task['id'])
+                        from .llm_runtime import pin_project_llm, using_llm
+                        config = pin_project_llm(self.llm_models, 'job:' + task['id'], task.get('project_id'))
                         persist({'llm': config.public_identity()})
                         binding = bound_llm(config)
-                    with binding:
+                        usage = using_llm(self, config)
+                    with usage, binding:
                         value = fn(task['payload'], task.get('project_id'), progress, task['id'])
                     completion.put((True, value))
                 except BaseException as exc:

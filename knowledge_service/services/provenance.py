@@ -520,7 +520,8 @@ class _SourceCapture:
         elif record['kind'] in {'entity', 'relation', 'attribute'}:
             source_ref=ref
             from ..domain.entity_identity import source_qualified
-            proof=evidence.get('matched_source_context') if source_qualified(record) else None
+            proof = (evidence.get('matched_source_context')
+                     if source_qualified(record) or evidence.get('matched_source_contexts') else None)
             if proof and proof.get('record_version_id'):
                 mapped=self.repo.get_record_version(self.project,proof['record_version_id'])
                 target=proof.get('support_fact_id') or record['id']

@@ -6,6 +6,33 @@ import pytest
 from test_workspace_redesign_ui import redesign_page
 
 
+@pytest.mark.parametrize('width', [1440, 390])
+def test_selected_library_row_outlines_card_with_its_actions(redesign_page, width):
+    page, errors = redesign_page
+    doc = {'id': 'processing', 'metadata': {'title': '待处理资料', 'status': 'processing'},
+           'processing_task': {'batch_id': 'batch', 'batch_item_id': 'item', 'status': 'running'}}
+    page.route('**/api/projects/p/sources**', lambda route: route.fulfill(json={
+        'documents': [doc], 'total': 1, 'counts': {'all': 1, 'ready': 0, 'failed': 0, 'processing': 1}}))
+    page.click('[data-tab="sources"]')
+    page.set_viewport_size({'width': width, 'height': 950})
+    row = page.locator('#source-list .source-directory-row')
+    button = row.locator('.source-item')
+    row.locator('.source-directory-actions').wait_for()
+    outline = '''element => {
+        const style = getComputedStyle(element);
+        return [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor];
+    }'''
+    original = row.evaluate(outline)
+    button.click()
+    page.mouse.move(0, 0)
+    page.wait_for_selector('.source-item[aria-current=true]', state='attached')
+    selected = row.evaluate(outline)
+    assert selected != original
+    assert len(set(selected)) == 1
+    assert button.evaluate('element => getComputedStyle(element).boxShadow') == 'none'
+    assert not errors
+
+
 @pytest.mark.parametrize('width,height', [(1440, 950), (390, 844)])
 def test_library_search_enter_clear_and_mobile_layout(redesign_page, width, height):
     page, errors = redesign_page

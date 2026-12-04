@@ -50,6 +50,36 @@ def test_current_generation_is_protected_even_if_cleanup_was_misqueued(tmp_path)
     assert not deleted
 
 
+def test_cleanup_removes_only_retired_generation_vector_receipts(tmp_path):
+    repo = Repository(tmp_path / 'generation-vector-receipt-cleanup')
+    project = repo.create_project('retiring generation')['id']
+    other = repo.create_project('unrelated project')['id']
+    record = repo.put_record(project, {'id': 'r', 'kind': 'chunk', 'text': 'original'})
+    unrelated = repo.put_record(other, {'id': 'r', 'kind': 'chunk', 'text': 'unrelated original'})
+    activate_legacy(repo, project, {}, watermark=1)
+    cleanup = cleanup_store(repo)
+    with repo._transaction():
+        repo._db.execute("""UPDATE projection_cursors SET rebuild_state =
+            rebuild_state || '{"index_version":3,"serving_index":{"index_version":2}}'::jsonb
+            WHERE project_id=? AND target='milvus'""", (project,))
+        scopes = [(project, generation, record['version_id']) for generation in (1, 2, 3)]
+        scopes.append((other, 1, unrelated['version_id']))
+        repo._db.executemany("""INSERT INTO milvus_vector_receipts
+            (project_id,index_version,vector_id,record_id,version_id,fingerprint)
+            VALUES (?,?,'v','r',?,?)""",
+            [(project_id, generation, version, '0' * 64) for project_id, generation, version in scopes])
+        for generation in (1, 2, 3):
+            cleanup.enqueue(project, generation)
+
+    deleted = []
+    assert cleanup.drain('worker', lambda p, generations: deleted.append((p, generations)))['cleaned'] == 1
+    assert deleted == [(project, [1])]
+    retained = repo._db.execute('SELECT project_id,index_version FROM milvus_vector_receipts').fetchall()
+    assert {(row['project_id'], row['index_version']) for row in retained} == {(project, 2), (project, 3), (other, 1)}
+    assert repo.get_record(project, 'r')['text'] == 'original'
+    assert repo.get_record(other, 'r')['text'] == 'unrelated original'
+
+
 def test_cleanup_old_token_cannot_ack_after_another_worker_reclaims(tmp_path):
     repo = Repository(tmp_path / 'cleanup-token')
     project = repo.create_project('cleanup token')['id']

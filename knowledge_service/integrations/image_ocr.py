@@ -127,8 +127,9 @@ class RapidOCRAdapter:
     preprocess_version = 'exif-white-rgb-overlap-tiles-v3'
 
     def __init__(self, model_root=None, config_path=None, max_pixels=40_000_000, max_side=2400,
-                 tile_overlap=None, max_tiles=128, timeout_seconds=180, *, as_fallback=False):
-        self._as_fallback = as_fallback
+                 tile_overlap=None, max_tiles=128, timeout_seconds=180, *, as_fallback=False,
+                 check_environment_backend=True):
+        self._check_environment_backend = check_environment_backend and not as_fallback
         self.model_root = Path(model_root or os.getenv('KG_IMAGE_OCR_MODEL_ROOT', 'data/model/ocr/pp-ocr-v6-small')).resolve()
         self.config_path = config_path or os.getenv('KG_IMAGE_OCR_CONFIG')
         self.max_pixels, self.max_side = max_pixels, max_side
@@ -155,7 +156,7 @@ class RapidOCRAdapter:
             raise OCRError('ocr_engine_unavailable','OCR runtime is not installed') from exc
         if os.getenv('KG_IMAGE_OCR_DEVICE','cpu')!='cpu':
             raise OCRError('ocr_engine_unavailable','This OCR configuration supports CPU only')
-        if not self._as_fallback and os.getenv('KG_IMAGE_OCR_BACKEND','rapidocr')!='rapidocr':
+        if self._check_environment_backend and os.getenv('KG_IMAGE_OCR_BACKEND','rapidocr')!='rapidocr':
             raise OCRError('ocr_engine_unavailable','Unsupported image OCR backend')
         if not isinstance(self.max_side,int) or not isinstance(self.max_pixels,int) or self.max_side<1 or self.max_pixels<1:
             raise OCRError('ocr_engine_unavailable','Invalid OCR image limits')
@@ -205,7 +206,7 @@ class RapidOCRAdapter:
                 _file_identity(self.config_path) if self.config_path else None,
                 self.preprocess_fingerprint, self.max_side, self.max_pixels, self.languages,
                 os.getenv('KG_IMAGE_OCR_DEVICE', 'cpu'),
-                os.getenv('KG_IMAGE_OCR_BACKEND', 'rapidocr'), self._as_fallback)
+                os.getenv('KG_IMAGE_OCR_BACKEND', 'rapidocr') if self._check_environment_backend else 'rapidocr')
 
     def available(self):
         global _AVAILABILITY_CACHE
@@ -441,13 +442,13 @@ class RemoteOCRAdapter(ExternalOCRAdapter):
     requires_api_key = False
     grounded_unscored = False
 
-    def __init__(self):
+    def __init__(self, *, url=None, model=None, api_key=None, protocol=None, timeout=None):
         super().__init__()
-        self._url = os.getenv('KG_IMAGE_OCR_URL', '').strip()
-        self._api_key = os.getenv('KG_IMAGE_OCR_API_KEY', '').strip()
-        self._model = os.getenv('KG_IMAGE_OCR_MODEL', '').strip() or self.default_model
-        self._configured_protocol = _ocr_protocol()
-        self._timeout = os.getenv('KG_IMAGE_OCR_TIMEOUT_SECONDS', '').strip() or '120'
+        self._url = (os.getenv('KG_IMAGE_OCR_URL', '') if url is None else url).strip()
+        self._api_key = (os.getenv('KG_IMAGE_OCR_API_KEY', '') if api_key is None else api_key).strip()
+        self._model = (os.getenv('KG_IMAGE_OCR_MODEL', '') if model is None else model).strip() or self.default_model
+        self._configured_protocol = _ocr_protocol() if protocol is None else protocol
+        self._timeout = timeout if timeout is not None else os.getenv('KG_IMAGE_OCR_TIMEOUT_SECONDS', '').strip() or '120'
         self._max_pixels = os.getenv('KNOWLEDGE_OCR_MAX_PIXELS', '40000000')
         self.languages = os.getenv('KG_IMAGE_OCR_LANGUAGES', 'ch,en')
 
@@ -540,11 +541,20 @@ class RemoteOCRAdapter(ExternalOCRAdapter):
         return blocks
 
 
-def image_ocr_adapter():
-    if os.getenv('KG_IMAGE_OCR_BACKEND') == 'remote':
-        if _ocr_protocol() == 'deepseek-chat':
-            from .deepseek_ocr import DeepSeekOCRAdapter
+def image_ocr_adapter(profile=None):
+    kwargs = {}
+    if profile is not None:
+        if profile.backend == 'local':
+            return RapidOCRAdapter(check_environment_backend=False)
+        protocol = profile.protocol or 'blocks'
+        kwargs = dict(url=profile.base_url, model=profile.model, api_key=profile.api_key,
+                      protocol=protocol, timeout=profile.settings.get('timeout'))
+    elif os.getenv('KG_IMAGE_OCR_BACKEND') == 'remote':
+        protocol = _ocr_protocol()
+    else:
+        return RapidOCRAdapter()
+    if protocol == 'deepseek-chat':
+        from .deepseek_ocr import DeepSeekOCRAdapter
 
-            return DeepSeekOCRAdapter()
-        return RemoteOCRAdapter()
-    return RapidOCRAdapter()
+        return DeepSeekOCRAdapter(**kwargs)
+    return RemoteOCRAdapter(**kwargs)

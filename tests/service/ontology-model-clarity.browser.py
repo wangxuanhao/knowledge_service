@@ -395,7 +395,63 @@ def check_directory(page, width):
     assert not disclosure.locator('..').evaluate('node => node.open')
     assert page.evaluate('OntologyModel.S.selected') == 'urn:dir:1'
     assert not inspector.is_visible()
-    return {'width': width, 'checks': 'stable catalog, isolated expand, drag guard, keyboard branch focus, explicit selection'}
+
+    page.evaluate('''() => {
+      const summary=structuredClone(fixtureSummary);
+      summary.classes.push({id:'urn:legacy',label_zh:'旧类型',active:false});
+      OntologyModel.S.summary=summary;OntologyModel.select(null);
+    }''')
+    kind = page.get_by_role('combobox', name='术语种类')
+    kind.select_option('relation')
+    assert catalog.get_by_role('button', name=re.compile('任职于')).is_visible()
+    page.get_by_role('button', name='继承层级', exact=True).click()
+    assert kind.is_visible() and kind.input_value() == 'relation'
+    active = page.get_by_role('checkbox', name='只看有效术语')
+    assert active.is_visible()
+    tree = page.get_by_role('tree', name='实体类继承导航')
+    results = page.locator('#om-hierarchy-results')
+    assert not tree.is_visible()
+    assert results.get_by_role('button', name=re.compile('任职于')).is_visible()
+    assert not results.get_by_role('button', name=re.compile('姓名')).is_visible()
+    kind.select_option('attribute')
+    assert not tree.is_visible()
+    attribute = results.get_by_role('button', name=re.compile('姓名'))
+    attribute.click()
+    assert '姓名' in inspector.locator('#om-detail-host').inner_text()
+    assert attribute.is_visible()
+    inspector.get_by_role('button', name='关闭定义详情', exact=True).click()
+    kind.select_option('class')
+    assert not results.is_visible()
+    legacy = tree.get_by_role('button', name=re.compile('旧类型.*已停用'))
+    assert legacy.is_visible()
+    active.check()
+    assert not legacy.is_visible()
+    branch = tree.locator('[data-tree-toggle="urn:thing"]')
+    branch.click()
+    search = page.get_by_role('searchbox', name='搜索本体术语')
+    search.fill('urn:staff')
+    assert tree.get_by_role('treeitem').count() == 3
+    for name in ['业务对象', '人员', '员工']:
+        assert tree.get_by_role('button', name=name, exact=True).is_visible()
+    assert page.evaluate("OntologyCanvas.__cy().nodes().length") == 5
+    tree.get_by_role('button', name='员工', exact=True).click()
+    assert '员工' in inspector.locator('#om-detail-host').inner_text()
+    assert page.evaluate("OntologyCanvas.__cy().$id('urn:staff').hasClass('is-focus')")
+    inspector.get_by_role('button', name='关闭定义详情', exact=True).click()
+    search.fill('搜索不到的类')
+    assert tree.get_by_text('未找到匹配的实体类型').is_visible()
+    search.fill('')
+    assert branch.get_attribute('aria-expanded') == 'false'
+    kind.select_option('')
+    assert tree.is_visible() and results.is_visible()
+    search.fill('任职于')
+    assert results.get_by_role('button', name=re.compile('任职于')).is_visible()
+    assert not results.get_by_role('button', name=re.compile('姓名')).is_visible()
+    page.get_by_role('button', name='术语卡片', exact=True).click()
+    assert kind.is_visible() and kind.input_value() == ''
+    assert search.is_visible() and search.input_value() == '任职于' and active.is_checked()
+    assert page.locator('.om-cards-host').get_by_role('button', name='任职于', exact=True).is_visible()
+    return {'width': width, 'checks': 'directory gestures, shared filters, related terms, ancestor paths and canvas focus'}
 
 
 def check(width=1600, inheritance_only=False, relations_only=False, link_only=False,

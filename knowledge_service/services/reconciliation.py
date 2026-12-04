@@ -1,5 +1,6 @@
 """可选的增量实体融合，不丢弃来源出现记录。"""
 from .governance import writable
+from .project_embeddings import entity_resolver_for
 from ..domain.applicability import scope_identity
 from ..domain.entity_identity import (IdentityPolicy, compatible_identity, exact_name, key_conflict,
     merge_identity_keys, projection_readiness, source_boundary, strong_match)
@@ -68,7 +69,7 @@ def reconcile(service,p,derived,request,receipt):
                         'mention':row['text'],'candidate':candidate['text']}})
         if target is None and eligible and not ambiguous and not conflicting:
             probe={**row,'_auto_merge':bool(request.get('auto_merge'))}
-            outcome=service.entity_resolver().resolve(
+            outcome=entity_resolver_for(service, p).resolve(
                 p,probe,review_threshold=request.get('review_threshold',.72),
                 merge_threshold=request.get('merge_threshold',.88))
             if outcome.status=='aligned' and outcome.canonical_id in pool:

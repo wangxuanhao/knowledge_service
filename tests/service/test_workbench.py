@@ -252,7 +252,7 @@ def test_knowledge_history_excludes_document_receipts_and_sources_show_build_sta
     assert '.governance-technical-id{display:none}' in styles
     assert '.governance-merge-preview' in styles and '.governance-selection' in styles
     assert "知识构建失败" in sources
-    assert "处理完成 / 待核验" in sources
+    assert "已入库 / 待核验" in sources
 
 
 def test_knowledge_ledger_is_the_instance_layer_home():

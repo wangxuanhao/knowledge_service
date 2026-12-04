@@ -18,6 +18,9 @@
     return [points.slice(0,start).join('').length,points.slice(0,end).join('').length];
   }
   function ocrProgress(run={}){
+    if(run.status==='skipped'||(run.status==='failed'&&run.error_code==='ocr_low_confidence')){
+      return {total:0,completed:0,failed:[],incomplete:false,warning:'',error:'',label:'未提取文字',skipped:true};
+    }
     const details=run.processing_details||{},tiles=Array.isArray(details.tiles)?details.tiles:[];
     const total=Math.max(0,Number(details.tiles_total)||tiles.length),completed=Math.max(0,Number(details.tiles_completed??tiles.filter(tile=>tile.status==='completed').length)||0);
     const failed=tiles.filter(tile=>run.status!=='ignored'&&['failed','error','pending'].includes(tile.status)).map((tile,index)=>{
@@ -31,7 +34,7 @@
     const incomplete=run.status!=='ignored'&&(run.status==='partial'||(total>0&&completed<total)||failed.length>0);
     const quality=details.quality||{},filtered=run.status==='completed'&&quality.discarded_blocks>0;
     const warning=filtered?`已采用 ${quality.accepted_blocks} 块可靠文字，${quality.discarded_blocks} 块模糊文字未采用，请核对原图。`:'';
-    const error=run.error_code==='ocr_low_confidence'&&run.public_error==='Image text does not meet OCR quality threshold'?'图片未获得足够可靠文字，请核对原图；无文字图片可人工忽略。':run.public_error||'';
+    const error=run.public_error||'';
     return {total,completed,failed,incomplete,warning,error,label:run.status==='processing'?'识别中':run.status==='pending'?'待识别':incomplete?'部分完成':filtered?'识别完成（部分模糊文字未采用）':run.status==='completed'?'识别成功':null};
   }
   function pdfPage(doc,location){
@@ -61,8 +64,7 @@
   const header=make('header',undefined,'document-preview-header'),title=make('h2','固定版本原文');title.id='source-reader-title';
   const close=make('button','关闭 ×','secondary');close.type='button';close.onclick=()=>dialog.close();
   const headerActions=make('div',undefined,'document-preview-actions'),headerDownload=make('span');
-  const comparison=make('button','法规对照','secondary');comparison.type='button';comparison.hidden=true;
-  headerActions.append(comparison,headerDownload,close);header.append(title,headerActions);
+  headerActions.append(headerDownload,close);header.append(title,headerActions);
   const note=make('p','','source-reader-note'),tabs=make('nav','','source-reader-tabs'),body=make('article','','source-reader-body');tabs.setAttribute('aria-label','来源视图');body.tabIndex=0;
   dialog.append(header,note,tabs,body);document.body.append(dialog);
   let controller=null,serial=0,viewSerial=0,returnFocus=null,selectedTab='reading',content=null,restoreFocus=true;
@@ -72,7 +74,7 @@
   document.getElementById('project')?.addEventListener('change',invalidate);
   document.addEventListener('workspace:scope-changed',invalidate);
   const tabButtons={};
-  for(const [id,label] of [['reading','阅读视图'],['parsed','解析视图'],['raw','原始视图']]){
+  for(const [id,label] of [['reading','阅读视图'],['parsed','解析视图'],['raw','原始视图'],['comparison','法规对照']]){
     const b=make('button',label,'secondary');b.type='button';tabs.append(b);tabButtons[id]=b;
   }
   async function get(url,signal,raw=false){
@@ -176,7 +178,7 @@
       const article=chunk.metadata?.article_number;
       part.append(make('summary',article||'模型片段 · '+chunk.id+' · 固定版本 '+chunk.version_id));
       const kind=chunk.metadata?.source_kind;
-      part.append(make('p',kind==='mixed'?'正文与附件识别文字统一切片；来源位置分别保留。':kind==='video_asr'?'视频语音转写；点击下方语音时段定位原视频。':kind==='image_ocr'?'图片 OCR 文字；抽取时会附加识别误差提醒。':'Markdown / 文档正文片段'),make('pre',chunk.text));
+      part.append(make('p',kind==='mixed'?'正文与附件识别文字统一切片；来源位置分别保留。':kind==='video_asr'?'视频语音转写；点击下方语音时段定位原视频。':kind==='image_ocr'?'图片 OCR 文字':'Markdown / 文档正文片段'),make('pre',chunk.text));
       const blockIds=[...new Set((chunk.spans||[]).map(s=>s.block_id||s.ocr_block_id||s.asr_segment_id).filter(Boolean))];
       if(blockIds.length)part.append(make('small','来源块（'+blockIds.length+'）：'+blockIds.join('、')));
       body.append(part);
@@ -185,7 +187,9 @@
       section.append(make('h3',(labels[block.type||block.kind]||block.type||block.kind)+' · 行 '+block.source_start_line+'–'+block.source_end_line),make('pre',block.normalized_text));
       if(block.payload?.rows)section.append(make('pre',JSON.stringify(block.payload.rows,null,2)));body.append(section);}
     for(const asset of doc.assets||[]){
-      const section=make('section','','source-parsed-block');section.append(make('h3',asset.original_path||'图片'),make('p','附件状态：'+(labels[asset.status]||asset.status||'未处理')));
+      const section=make('section','','source-parsed-block');
+      const assetStatus=make('p','附件状态：'+(labels[asset.status]||asset.status||'未处理'));
+      section.append(make('h3',asset.original_path||'图片'),assetStatus);
       if(asset.provenance?.media_type==='video'){
         if(asset.kind==='external'){section.append(make('p','外部视频，未固化。请提供本地视频附件。'));body.append(section);continue;}
         const {run,segments}=await readVideoAsr(projectId,versionId,asset.id,signal,location?.asr_run_id);
@@ -215,6 +219,11 @@
       let run=(result.runs||[]).find(r=>r.id===pinnedRunId)||result.run||result;
       if(asset.status==='ignored')run={...run,status:'ignored',error_code:null,public_error:null};
       const progress=ocrProgress(run),boxes=run.blocks||result.blocks||[];
+      if(progress.skipped){
+        assetStatus.textContent='附件状态：可查看原图';
+        section.append(make('p','OCR 状态：'+progress.label),overlay(asset,[],projectId,versionId));
+        body.append(section);continue;
+      }
       section.append(make('p','OCR 状态：'+(progress.label||labels[run.status]||run.status||'未处理')),make('p',(run.engine||'图片 OCR')+' '+(run.engine_version||'')+' · 平均置信度 '+(run.average_confidence??'未知')));
       section.append(make('p','单次 OCR 重试只更新识别结果；更新检索切片或图谱需在资料详情重新处理。','source-reader-note'));
       if(progress.warning)section.append(make('p',progress.warning,'source-ocr-warning'));
@@ -249,7 +258,7 @@
     controller?.abort();clearContent();controller=new AbortController();const {signal}=controller,token=++serial;
     if(!dialog.open)returnFocus=document.activeElement;restoreFocus=true;body.textContent='正在加载固定版本原文…';note.textContent='';
     title.textContent='固定版本原文';
-    comparison.hidden=true;comparison.onclick=null;
+    tabButtons.comparison.hidden=true;
     for(const button of Object.values(tabButtons)){
       button.disabled=true;
       button.setAttribute('aria-pressed','false');
@@ -268,10 +277,7 @@
       const pinnedVersion=chunkVersionId||location?.chunk_version_id||location?.spans?.[0]?.chunk_version_id;
       const query=pinnedVersion?'?'+new URLSearchParams({chunk_version_id:pinnedVersion}):'';
       let doc=await get(sourceUrl(projectId,versionId)+query,signal);if(token!==serial)return;
-      if(doc.document_id&&window.RegulatoryComparison){
-        comparison.hidden=false;
-        comparison.onclick=()=>window.RegulatoryComparison.openFromReader(projectId,doc.document_id,versionId);
-      }
+      const comparisonDocumentId=doc.document_id;
       title.textContent=window.SourceContent.isPdfSource(doc)?window.SourceContent.sourceInfo(doc).filename:doc.original_name||doc.title||'固定版本原文';const versionNote='固定版本 '+(doc.version||versionId)+' · '+(doc.sha256||doc.source_object?.sha256||'');note.textContent=versionNote;
       let locationMissing=false;
       const lookupAssertion=!location&&assertionId;
@@ -309,8 +315,6 @@
         if(token!==serial||!dialog.open)return;
         selectedTab=tab;clearContent();const display=++viewSerial;
         const accepts=()=>token===serial&&display===viewSerial&&selectedTab===tab&&dialog.open;
-        const view=window.SourceContent.createSession({host:body,projectId,versionId,signal:documentSignal,isCurrent:accepts});content=view;
-        const signal=view.signal;
         body.textContent='正在加载…';
         const articles=sourceArticles();
         note.textContent=(articles?articles+' · ':'')+versionNote+(matchKind==='semantic'?' · 语义相关片段定位，非逐字命中':'');
@@ -320,6 +324,14 @@
         if(chunkOnly)note.textContent+=' · 未核验精确引文位置';
         for(const [k,b] of Object.entries(tabButtons))b.setAttribute('aria-pressed',String(k===tab));
         try{
+          if(tab==='comparison'){
+            body.scrollTop=0;
+            await window.RegulatoryComparison.renderDocument(body,{doc:{id:comparisonDocumentId},
+              project:projectId,readOnly:true,sourceVersion:versionId,accepts});
+            return;
+          }
+          const view=window.SourceContent.createSession({host:body,projectId,versionId,signal:documentSignal,isCurrent:accepts});content=view;
+          const signal=view.signal;
           if(tab==='raw'){
             const source=window.SourceContent.sourceInfo(doc),binary=source.binary;
             if(raw===null){raw=binary?doc.source_text||'该格式请下载原文件查看。':await get(sourceUrl(projectId,versionId,'source'),signal,true);}
@@ -411,9 +423,11 @@
           if(tab!=='parsed')view.hydrateImages();
           if(tab==='reading'&&location?.asset_id&&!Number.isFinite(location.start_ms)&&!window.SourceContent.isPdfSource(doc))view.focusRegion(location.asset_id,location.boxes||location.ocr_blocks||[]);
           if(tab==='reading'&&location?.asset_id&&Number.isFinite(location.start_ms))view.seekVideo(location.asset_id,location.start_ms);
-        }catch(e){if(e.name!=='AbortError'&&accepts()){view.dispose();showReadError(e,'当前视图所需的冻结来源未找到，可切换其他视图');}}
+        }catch(e){if(e.name!=='AbortError'&&accepts()){content?.dispose();showReadError(e,'当前视图所需的冻结来源未找到，可切换其他视图');}}
       }
+      tabButtons.comparison.hidden=!(comparisonDocumentId&&window.RegulatoryComparison);
       for(const [id,b] of Object.entries(tabButtons)){
+        if(b.hidden)continue;
         b.onclick=()=>show(id);
         b.disabled=false;
       }

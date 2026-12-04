@@ -1,8 +1,190 @@
 import time
+from hashlib import sha256
+
+import pytest
 from knowledge_service.api import create_app
 from knowledge_service.services.document_ingest_runner import DocumentIngestRunner
 from knowledge_service.services.ingest_batch_runner import IngestBatchRunner
 from knowledge_service.models import IngestBatchSettings
+
+
+class WorkerExited(BaseException):
+    pass
+
+
+@pytest.fixture
+def leased_upload(tmp_path):
+    from knowledge_service.integrations.embeddings import HashingEncoder
+    from knowledge_service.integrations.source_object_store import SourceObjectStore
+    from knowledge_service.repository import Repository
+    from knowledge_service.services.service import KnowledgeService
+    from knowledge_service.services.source_documents import SourceDocumentService
+
+    repo = Repository(tmp_path / 'source-publication.sqlite')
+    sources = SourceDocumentService(repo, SourceObjectStore(tmp_path / 'objects'))
+    store = repo.ingest_batches
+    runner = DocumentIngestRunner(KnowledgeService(repo, HashingEncoder()), store, repo.ingest_checkpoints, sources)
+    project_id = repo.create_project('source publication')['id']
+    settings = IngestBatchSettings(extraction_mode='documents', chunk_size=100, chunk_overlap=0).model_dump()
+    batch = store.create_batch(project_id, settings)
+    body = b'The original document remains available.'
+    obj = sources.store.register_object(sources.object_store.put(body, 'text/markdown'))
+    store.add_item(project_id, batch['id'], 'source.md', None, sha256(body).hexdigest(), 'one',
+                   100, 1000, upload_object_id=obj['id'])
+    store.transition(project_id, batch['id'], 'start')
+    item = store.claim(batch['id'], 'original-worker', 120)
+    try:
+        yield repo, sources, runner, item, settings, body
+    finally:
+        repo.close()
+
+
+def _source_versions(repo, item):
+    with repo.independent_read_view() as reader:
+        return [row['id'] for row in reader._db.execute('''SELECT id FROM source_document_versions
+            WHERE project_id=? AND document_id=? ORDER BY version''', (item['project_id'], item['document_id']))]
+
+
+def test_original_publication_rolls_back_when_its_item_binding_is_interrupted(leased_upload, monkeypatch):
+    repo, sources, runner, item, settings, body = leased_upload
+    store = repo.ingest_batches
+    original_update = store.update_progress
+
+    def interrupt_binding(item_id, owner, token, **fields):
+        original_update(item_id, owner, token, **fields)
+        if fields.get('source_version_id'):
+            raise WorkerExited
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, 'update_progress', interrupt_binding)
+        with pytest.raises(WorkerExited):
+            runner.run(item, settings, 'original-worker')
+
+    assert _source_versions(repo, item) == []
+    assert store.list_items(item['project_id'], item['batch_id'])['items'][0]['source_version_id'] is None
+
+    store.interrupt_owner('original-worker')
+    resumed = store.claim(item['batch_id'], 'resumed-worker', 120)
+    result = runner.run(resumed, settings, 'resumed-worker')
+    source_id = result['document']['metadata']['source_document_version_id']
+    assert _source_versions(repo, item) == [source_id]
+    assert store.list_items(item['project_id'], item['batch_id'])['items'][0]['source_version_id'] == source_id
+    assert sources.source(item['project_id'], source_id)['data'] == body
+
+
+def test_batch_parsing_reuses_the_registered_upload_object(leased_upload, monkeypatch):
+    repo, sources, runner, item, settings, body = leased_upload
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail('The batch upload already durably stored these original bytes')
+
+    monkeypatch.setattr(sources.object_store, 'put', unexpected_write)
+    result = runner.run(item, settings, 'original-worker')
+    source_id = result['document']['metadata']['source_document_version_id']
+    assert _source_versions(repo, item) == [source_id]
+    assert sources.source(item['project_id'], source_id)['data'] == body
+
+
+def test_unchanged_batch_text_uses_one_processing_revision(leased_upload, monkeypatch):
+    from knowledge_service.services import source_ingest
+
+    repo, sources, runner, item, settings, body = leased_upload
+    original_prepare = source_ingest.prepare_source_ingest
+
+    def check_readable_while_processing(*args, **kwargs):
+        document = repo.get_record(item['project_id'], item['document_id'])
+        assert document['metadata']['status'] == 'processing'
+        assert sources.source(item['project_id'], document['metadata']['source_document_version_id'])['data'] == body
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(source_ingest, 'prepare_source_ingest', check_readable_while_processing)
+    result = runner.run(item, settings, 'original-worker')
+    history = repo.history(item['project_id'], item['document_id'])
+    assert [revision['metadata']['status'] for revision in history] == ['processing', 'ready']
+    processing, ready = history
+    assert processing['text'] == ready['text'] == body.decode()
+    assert ready['recorded_at'] == result['records'][0]['recorded_at']
+    assert repo.get_record_version(item['project_id'], result['records'][0]['metadata']['source_version_id']) == processing
+
+
+def test_batch_recovers_formal_publication_after_worker_exits_before_task_completion(leased_upload, monkeypatch):
+    repo, sources, runner, item, settings, _ = leased_upload
+    store = repo.ingest_batches
+
+    def exit_after_publication(project_id):
+        raise WorkerExited
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(runner.service, '_drain_projections', exit_after_publication)
+        with pytest.raises(WorkerExited):
+            runner.run(item, settings, 'original-worker')
+
+    project_id, document_id = item['project_id'], item['document_id']
+    document = repo.get_record(project_id, document_id)
+    assert document['metadata']['status'] == 'ready'
+    chunk = repo.get_record(project_id, f'{document_id}:chunk:0')
+    history = repo.history(project_id, document_id)
+    assert store.list_items(project_id, item['batch_id'])['items'][0]['status'] == 'running'
+
+    with repo.unit_of_work():
+        repo._db.execute("UPDATE ingest_batch_items SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",
+                         (item['id'],))
+    assert store.recover_expired() == 1
+    resumed = store.claim(item['batch_id'], 'resumed-worker', 120)
+
+    def unavailable_original(*args, **kwargs):
+        raise FileNotFoundError('original storage is currently unavailable')
+
+    monkeypatch.setattr(sources, 'get', unavailable_original)
+    with pytest.raises(ValueError, match='stale ingest lease'):
+        runner.run(item, settings, 'original-worker')
+    replay = runner.run(resumed, settings, 'resumed-worker')
+    assert replay['replayed']
+    assert replay['document']['version_id'] == document['version_id']
+    assert [record['version_id'] for record in replay['records']] == [chunk['version_id']]
+    assert replay['run_id'] == document['metadata']['run_id']
+    assert store.finish(resumed['id'], 'resumed-worker', resumed['lease_token'], 'succeeded', result=replay)
+    assert repo.history(project_id, document_id) == history
+    assert len(repo.history(project_id, chunk['id'])) == 1
+    assert _source_versions(repo, item) == [document['metadata']['source_document_version_id']]
+
+
+def test_publication_receipt_rolls_back_with_its_formal_outputs(leased_upload, monkeypatch):
+    repo, _, runner, item, settings, _ = leased_upload
+    store_output = repo.store_ingest_stage_output
+
+    def exit_inside_commit(*args, **kwargs):
+        store_output(*args, **kwargs)
+        raise WorkerExited
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(repo, 'store_ingest_stage_output', exit_inside_commit)
+        with pytest.raises(WorkerExited):
+            runner.run(item, settings, 'original-worker')
+
+    project_id, document_id = item['project_id'], item['document_id']
+    history = repo.history(project_id, document_id)
+    assert [revision['metadata']['status'] for revision in history] == ['processing']
+    assert repo.history(project_id, f'{document_id}:chunk:0') == []
+    with repo.independent_read_view() as reader:
+        output = reader._db.execute('SELECT 1 FROM ingest_stage_outputs WHERE project_id=?', (project_id,)).fetchone()
+    assert output is None
+
+
+def test_batch_replays_legacy_ready_receipt_for_the_same_generation(leased_upload):
+    repo, _, runner, item, settings, _ = leased_upload
+    source = runner._parse_source(item)
+    project_id, document_id = item['project_id'], item['document_id']
+    ready = repo.put_record(project_id, {'id': document_id, 'kind': 'document', 'text': source['source_text'],
+        'metadata': {'status': 'ready', 'source_document_version_id': source['id']}})
+    repo.ingest_batches.interrupt_owner('original-worker')
+    resumed = repo.ingest_batches.claim(item['batch_id'], 'resumed-worker', 120)
+
+    replay = runner.run(resumed, settings, 'resumed-worker')
+
+    assert replay == {'document': ready, 'records': [], 'replayed': True}
+    assert repo.history(project_id, document_id) == [ready]
+    assert _source_versions(repo, item) == [source['id']]
 
 
 def test_real_documents_batch_provenance_and_lifecycle(tmp_path,monkeypatch):

@@ -4,13 +4,14 @@ from types import SimpleNamespace
 
 from ..repository.page_reads import PageReads
 from ..repository.scoped_reads import _snapshot_read
+from .project_embeddings import encoder_for
 from .source_semantic_search import SourceSemanticSearch
 
 
 class SourceProgressiveSearch:
     def __init__(self, service):
         self.repo = service.repository
-        self.encoder = service.encoder
+        self.service = service
         self.milvus = getattr(service, 'milvus_store', None)
 
     @_snapshot_read
@@ -33,7 +34,7 @@ class SourceProgressiveSearch:
         scoped=dict(scope or {})
         # The service and all nested reads share this decorator's repository.
         semantic=SourceSemanticSearch(SimpleNamespace(repository=self.repo,
-            encoder=self.encoder,milvus_store=self.milvus))
+            encoder=encoder_for(self.service,project),milvus_store=self.milvus))
         identities=[]
         complete=True
         incomplete_reason=None

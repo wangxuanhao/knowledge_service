@@ -7,8 +7,8 @@
   const empty=document.createElement('div');empty.className='source-empty';empty.setAttribute('aria-live','polite');empty.hidden=true;
   empty.innerHTML='<div class="source-empty-icon" aria-hidden="true">📄</div><h3></h3><p></p>';layout.append(empty);
   refresh.textContent='刷新';refresh.classList.add('secondary');
-  let serial=0,detailSerial=0,citationSerial=0,selected=null,activeTab='text',loadedProject=null,loadedScope=null,loadedState=null,currentFilter='all';
-  let materialCategory='platform_rule',regulatoryType='',regulatoryIssuer='';
+  let serial=0,detailSerial=0,citationSerial=0,selected=null,activeTab='text',loadedProject=null,loadedScope=null,currentFilter='all';
+  let materialCategory='platform_rule',processingMode='',fileType='';
   const materialBar=document.createElement('div');materialBar.className='regulatory-materials';
   materialBar.setAttribute('aria-label','资料类别');
   const categoryButtons=new Map();
@@ -18,39 +18,22 @@
     button.onclick=()=>{if(materialCategory!==value){setMaterial(value);resetSearch();load();}};
     categoryButtons.set(value,button);materialBar.append(button);
   }
-  const typeLabel=document.createElement('label');typeLabel.textContent='监管文件类型';
-  const typeSelect=document.createElement('select');typeSelect.setAttribute('aria-label','监管文件类型');
-  for(const [value,label] of [['','全部'],['law','法律法规'],['policy','政策与规范性文件'],['standard','标准'],['other','其他']]){
-    const option=document.createElement('option');option.value=value;option.textContent=label;typeSelect.append(option);
-  }
-  typeSelect.onchange=()=>{regulatoryType=typeSelect.value;load();};
-  const issuerLabel=document.createElement('label');issuerLabel.textContent='发布机关';
-  const issuerInput=document.createElement('input');issuerInput.type='search';issuerInput.maxLength=200;
-  issuerInput.placeholder='按发布机关筛选';
-  issuerInput.onchange=()=>{
-    const value=issuerInput.value.trim();
-    if(value!==regulatoryIssuer){regulatoryIssuer=value;load();}
-  };
-  issuerInput.onkeydown=event=>{
-    if(event.key==='Enter'){event.preventDefault();issuerInput.onchange();}
-  };
-  issuerLabel.append(issuerInput);typeLabel.append(typeSelect);materialBar.append(typeLabel,issuerLabel);
   page.querySelector('.source-actions-row').after(materialBar);
   function setMaterial(value){
-    materialCategory=value;regulatoryType='';regulatoryIssuer='';typeSelect.value='';issuerInput.value='';
-    typeLabel.hidden=issuerLabel.hidden=value!=='regulatory';
+    materialCategory=value;
+    window.WorkspaceContext?.setSourceCategory?.(value);
     for(const [key,button] of categoryButtons)button.setAttribute('aria-pressed',String(key===value));
     $('upload-source').textContent=value==='regulatory'?'上传监管依据':'上传平台规则';
   }
   // 将资料类别、监管文件类型和发布机关合并到公共时间与适用范围。监管依据需要显式类别，旧资料缺少类别时归在平台规则视图。
   // 同一个目录接口因此可服务两种资料页，筛选不会丢掉用户已设置的其他条件。
-  function withMaterial(base){
+  const regulatoryConditions=()=>window.ScopeFields?.materialConditions(window.WorkspaceContext?.material?.(current,'sources'))||[];
+  function withMaterial(base,conditions){
     const field='metadata.material_category';
     const selected={field,op:'eq',value:materialCategory};
     const category=materialCategory==='regulatory'?selected:{or:[selected,{field,op:'exists',value:false}]};
-    const filters=[base.filters,category,
-      regulatoryType&&{field:'metadata.regulatory_type',op:'eq',value:regulatoryType},
-      regulatoryIssuer&&{field:'metadata.regulatory_issuer',op:'contains',value:regulatoryIssuer}].filter(Boolean);
+    const filters=[base.filters,category,...conditions,
+      processingMode&&{field:'metadata.extraction_mode',op:'eq',value:processingMode}].filter(Boolean);
     return {...base,filters:filters.length===1?filters[0]:{and:filters}};
   }
   setMaterial(materialCategory);
@@ -58,10 +41,10 @@
   const pageSize=20;
   const directoryPages=new Map(),pageCacheMs=60000;
   let prefetchTimer=null;
-  let pageIndex=0,pageCursors=[null];
-  let inFlight=null,nextCursor=null,total=0,directoryCounts=null,appliedQuery='',loadedQuery=null,loadedAt=0,composing=false;
+  let pageIndex=0,pageCursors=[null],pageComplete=true;
+  let inFlight=null,nextCursor=null,total=0,directoryCounts=null,appliedQuery='',loadedAt=0,composing=false;
   let retrievalMode='keyword',loadedMode=null,pendingModeChange=false,loadedRelevance=null;
-  let searchSteps=[],loadedSteps=null,addingStep=false,searchSucceeded=false,searchLoading=false,boundedBySemantic=false;
+  let searchSteps=[],addingStep=false,searchSucceeded=false,searchLoading=false,boundedBySemantic=false;
   const stepsStamp=()=>JSON.stringify(searchSteps);
   const rankedMode=value=>['semantic','hybrid'].includes(value);
   const modeLabel=value=>({keyword:'关键词',semantic:'向量检索',hybrid:'混合检索'})[value];
@@ -165,11 +148,15 @@
   previousPage.onclick=()=>{if(!previousPage.disabled)return load({targetPage:pageIndex-1});};
   nextPage.onclick=()=>{if(!nextPage.disabled)return load({targetPage:pageIndex+1});};
   function renderPager(){
-    pager.hidden=pageIndex===0&&!nextCursor;
+    pager.hidden=!searchSucceeded;
     previousPage.disabled=searchLoading||pageIndex===0;
     nextPage.disabled=searchLoading||!nextCursor;
-    const pageCount=Math.max(pageIndex+(nextCursor?2:1),Math.ceil(total/pageSize));
-    pageStatus.textContent=pager.hidden?'':`第 ${pageIndex+1} / ${pageCount} 页`;
+    if(pager.hidden){pageStatus.textContent='';return;}
+    const pageCount=Math.ceil(total/pageSize);
+    const position=!pageComplete?`第 ${pageIndex+1} 页`:pageCount?`第 ${pageIndex+1} / ${pageCount} 页`:'共 0 页';
+    const rowCount=directoryRows.size;
+    const partial=rowCount>0&&rowCount<pageSize?` · 本页 ${rowCount} 条`:'';
+    pageStatus.textContent=`${position} · 每页 ${pageSize} 条${partial}`;
   }
   function resetPager(){
     clearTimeout(prefetchTimer);directoryPages.clear();
@@ -193,7 +180,7 @@
   }
   const visible=()=>!page.classList.contains('hidden');
   const canWrite=()=>Boolean(window.Auth?.isAdmin?.());
-  const scopeStamp=()=>{try{return JSON.stringify(scope());}catch{return null;}};
+  const scopeStamp=()=>{try{return JSON.stringify([scope(),regulatoryConditions()]);}catch{return null;}};
   const drawer=window.WorkspaceDrawers.create({
     id:'source-detail-drawer',title,content:article,onClose:clearDetail,
   });
@@ -207,16 +194,16 @@
   function closeDetail(){drawer.close({restoreFocus:false});clearDetail();}
   function message(heading,detail){
     empty.querySelector('h3').textContent=heading;empty.querySelector('p').textContent=detail;
-    emptyClear.hidden=!appliedQuery;empty.hidden=false;layout.classList.add('is-empty');list.replaceChildren();
+    emptyClear.hidden=!appliedQuery;empty.hidden=false;layout.classList.add('is-empty');list.replaceChildren();bulkChecks.clear();syncBulkSelection();
   }
-  const FORMAT_LABELS={pdf:'PDF',docx:'Word',doc:'Word',md:'Markdown',markdown:'Markdown',txt:'纯文本',text:'纯文本',html:'HTML',htm:'HTML'};
+  const FORMAT_LABELS={pdf:'PDF',docx:'Word',doc:'Word',md:'Markdown',markdown:'Markdown',txt:'纯文本',text:'纯文本',html:'HTML',htm:'HTML',image_pages:'多页图片'};
   function formatLabel(format){
     const key=String(format||'').toLowerCase();
     return Object.hasOwn(FORMAT_LABELS,key)?FORMAT_LABELS[key]:key.toUpperCase()||'资料正文';
   }
   const FILE_TYPES={
     pdf:'pdf',docx:'word',doc:'word',md:'markdown',markdown:'markdown',txt:'text',text:'text',
-    html:'html',htm:'html',png:'image',jpg:'image',jpeg:'image',webp:'image',mp4:'video',webm:'video',
+    html:'html',htm:'html',png:'image',jpg:'image',jpeg:'image',webp:'image',image_pages:'image',mp4:'video',webm:'video',
   };
   const FILE_ICONS={
     zip:'M4 8h16v12H4zM4 8l2-4h12l2 4M12 4v4M11 8v3h2v3h-2v3h2',
@@ -231,13 +218,15 @@
   };
   function documentFile(metadata){
     const format=String(metadata?.source_format||'').trim().toLowerCase();
-    const extension=String(metadata?.source_file||'').toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
-    const parsedFormat=format.startsWith('zip-')?format.slice(4):format;
-    if(extension==='zip'||format==='zip'||format.startsWith('zip-')){
-      return {type:'zip',label:parsedFormat&&parsedFormat!=='zip'?'ZIP · '+formatLabel(parsedFormat):'ZIP'};
+    const filename=String(metadata?.source_file||'');
+    const extension=filename.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
+    const originalArchive=String(metadata?.original_zip_name||'').trim();
+    const archiveName=/\.zip$/i.test(originalArchive)?originalArchive:extension==='zip'?filename:'';
+    if(archiveName||metadata?.package_single_document===true||format==='zip'||format.startsWith('zip-')){
+      return {type:'zip',label:'ZIP',filename:archiveName,bodyName:extension==='zip'?'':filename};
     }
     const key=[extension,format].find(value=>Object.hasOwn(FILE_TYPES,value));
-    return {type:key?FILE_TYPES[key]:'doc',label:formatLabel(format||extension)};
+    return {type:key?FILE_TYPES[key]:'doc',label:formatLabel(format||extension),filename};
   }
   const sizeLabel=size=>typeof size!=='number'||!Number.isFinite(size)||size<0?'':size<1024?size+' B':size>=1048576?(size/1048576).toFixed(1)+' MB':(size/1024).toFixed(1)+' KB';
   const documentTitle=doc=>doc.metadata?.title||doc.metadata?.source_file||'资料 #'+String(doc.id).slice(0,8);
@@ -271,18 +260,21 @@
   }
   function renderMeta(doc,state){
     const metadata=doc.metadata||{},parser=metadata.document_parser||'';
+    const file=documentFile(metadata);
     const parserLabel=parser==='builtin-text'?'纯文本读取':['docling','semantica-docling'].includes(parser)?'文档转换解析':parser;
     const stats=[sizeLabel(metadata.source_size_bytes),parserLabel,metadata.page_count?metadata.page_count+' 页':''].filter(Boolean);
-    const missing=!metadata.source_file&&!metadata.source_format&&!stats.length;
+    const missing=file.type!=='zip'&&!metadata.source_file&&!metadata.source_format&&!stats.length;
     const effective=doc.valid_from||metadata.valid_from;
     const effectiveLabel=window.DisplayTime.format(effective,'');
     meta.innerHTML=`<section class="source-summary-box"><div class="source-meta__head">
-      <span class="source-format source-format--big">${esc(formatLabel(metadata.source_format))}</span>
+      <span class="source-format source-format--big">${esc(file.label)}</span>
       <span class="source-state ${state.className}">${esc(state.label)}</span>
       ${effectiveLabel?`<span class="source-meta__stats">业务生效 ${esc(effectiveLabel)}</span>`:''}
     </div>
     <details class="source-technical"><summary>资料信息</summary><div class="source-technical__body">
-      ${metadata.source_file?`<p class="source-meta__file">${esc(metadata.source_file)}</p>`:''}
+      ${file.type==='zip'?`<p class="source-meta__file">原始压缩包 · ${esc(file.filename||'文件名未记录')}</p>`:
+        file.filename?`<p class="source-meta__file">${esc(file.filename)}</p>`:''}
+      ${file.bodyName?`<p class="source-meta__file">正文文件 · ${esc(file.bodyName)}</p>`:''}
       ${stats.length?`<p class="source-meta__stats">${esc(stats.join(' · '))}</p>`:''}
       ${missing?'<p class="source-meta__missing">未记录原始文件信息，可阅读已保存的正文。</p>':''}
       <p class="source-platform"><strong>适用平台</strong> <span>${esc(platformLabel(doc)||'未配置')}</span></p>
@@ -302,7 +294,7 @@
     }
   }
   function updateCounts(){
-    page.querySelector('.source-filter-bar')?.setAttribute('aria-label',boundedSearch()?'本次召回资料处理状态（最多100片段）':'资料处理状态');
+    page.querySelector('.source-filter-bar')?.setAttribute('aria-label',boundedSearch()?'本次召回资料入库状态（最多100片段）':'资料入库状态');
     const counts=directoryCounts||{ready:0,processing:0,failed:0,all:allDocuments.size};
     if(!directoryCounts)for(const doc of allDocuments.values())counts[buildState(doc).className]++;
     for(const name of Object.keys(counts))$(name+'-count').textContent=counts[name];
@@ -315,15 +307,32 @@
   }
   function createFilterUI(){
     const filterBar=document.createElement('div');filterBar.className='source-filter-bar';
-    filterBar.setAttribute('aria-label','资料处理状态');
+    filterBar.setAttribute('aria-label','资料入库状态');
     filterBar.innerHTML=`
       <button type="button" class="source-filter-btn active" data-filter="all">全部 <span class="filter-count" id="all-count">0</span></button>
-      <button type="button" class="source-filter-btn" data-filter="ready"><span class="filter-dot ready"></span>处理完成 / 待核验 <span class="filter-count" id="ready-count">0</span></button>
-      <button type="button" class="source-filter-btn" data-filter="processing"><span class="filter-dot processing"></span>处理中 <span class="filter-count" id="processing-count">0</span></button>
-      <button type="button" class="source-filter-btn" data-filter="failed"><span class="filter-dot failed"></span>失败 <span class="filter-count" id="failed-count">0</span></button>`;
+      <button type="button" class="source-filter-btn" data-filter="ready"><span class="filter-dot ready"></span>已入库 / 待核验 <span class="filter-count" id="ready-count">0</span></button>
+      <button type="button" class="source-filter-btn" data-filter="processing"><span class="filter-dot processing"></span>入库中 <span class="filter-count" id="processing-count">0</span></button>
+      <button type="button" class="source-filter-btn" data-filter="failed"><span class="filter-dot failed"></span>入库失败 <span class="filter-count" id="failed-count">0</span></button>`;
     const resultToolbar=document.createElement('div');resultToolbar.className='source-results-toolbar';
+    const resultControls=detailNode('div',undefined,'source-result-controls');
+    const filters=detailNode('div',undefined,'source-directory-filters');
     const resultInfo=document.createElement('div');resultInfo.className='source-result-info';
-    layout.before(resultToolbar);resultToolbar.append(filterBar,resultInfo);resultInfo.append(summary,pager);
+    const modeFilter=detailNode('label','处理方式');
+    processingFilter.id='source-processing-mode';
+    processingFilter.append(modeOption('','全部方式'),...Object.entries(processingModes).map(([value,label])=>modeOption(value,label)));
+    processingFilter.onchange=()=>{processingMode=processingFilter.value;return load();};
+    modeFilter.append(processingFilter);
+    const typeFilter=detailNode('label','文件类型');
+    fileTypeFilter.id='source-file-type';
+    fileTypeFilter.append(...Object.entries(fileTypes).map(([value,label])=>modeOption(value,label)));
+    fileTypeFilter.value=fileType;
+    fileTypeFilter.onchange=()=>{fileType=fileTypeFilter.value;return load();};
+    typeFilter.append(fileTypeFilter);
+    filters.append(modeFilter,typeFilter);
+    resultInfo.append(summary,pager);resultControls.append(filters,resultInfo);
+    layout.before(resultToolbar);resultToolbar.append(filterBar,resultControls);
+    page.querySelector('.source-actions-row').append(bulkToggle);
+    layout.before(bulkToolbar);
     filterBar.querySelectorAll('.source-filter-btn').forEach(button=>{
       button.setAttribute('aria-pressed',String(button.dataset.filter===currentFilter));
       button.addEventListener('click',()=>{
@@ -337,8 +346,120 @@
       const active=button.dataset.filter===currentFilter;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));
     });
   }
+  function modeOption(value,label){
+    const option=detailNode('option',label);option.value=value;return option;
+  }
+  const activeProcessingTask=doc=>['queued','pending','running','retry_wait','interrupted'].includes(doc.processing_task?.status);
+  function bulkBlockReason(doc,state){
+    if(activeProcessingTask(doc)||state.className==='processing'&&!doc.processing_task)return '已有未结束的任务';
+    return doc.metadata?.source_document_version_id?'':'缺少固定原件';
+  }
+  function renderBulkCheck(doc,reason){
+    const title=documentTitle(doc);
+    const label=detailNode('label',undefined,'source-batch-check');
+    const check=detailNode('input');check.type='checkbox';
+    check.setAttribute('aria-label','选择 '+title+(reason?' · '+reason:''));
+    check.disabled=Boolean(reason);
+    if(reason){
+      bulkSelected.delete(doc.id);
+    }else{
+      check.checked=bulkSelected.has(doc.id);
+      bulkChecks.set(doc.id,{check,title});
+      check.onchange=()=>{
+        if(check.checked)bulkSelected.set(doc.id,title);else bulkSelected.delete(doc.id);
+        syncBulkSelection();
+      };
+    }
+    label.append(check);
+    return label;
+  }
+  function syncBulkSelection(){
+    const onPage=[...bulkChecks.keys()].filter(id=>bulkSelected.has(id)).length;
+    bulkToggle.textContent=bulkSelecting?'退出批量重处理':'批量重处理';
+    bulkToggle.setAttribute('aria-expanded',String(bulkSelecting));
+    bulkToggle.disabled=searchLoading||loadedHistorical||Boolean(bulkRequest)||(!bulkSelecting&&!directoryRows.size);
+    bulkToggle.title=loadedHistorical?'请切换到当前资料版本后重新处理':'';
+    bulkToolbar.hidden=!bulkSelecting;
+    bulkAll.disabled=searchLoading||!bulkChecks.size;
+    bulkAll.checked=bulkChecks.size>0&&onPage===bulkChecks.size;
+    bulkAll.indeterminate=onPage>0&&onPage<bulkChecks.size;
+    bulkAvailable.textContent=bulkChecks.size?'本页 '+bulkChecks.size+' 份可选':'本页暂无可选资料';
+    bulkCount.textContent='已选 '+bulkSelected.size+' 份';
+    bulkClear.hidden=!bulkSelected.size;
+    bulkReview.disabled=searchLoading||!bulkSelected.size||Boolean(bulkRequest);
+  }
+  function resetBulkSelection(){
+    bulkSelecting=false;bulkScope=null;bulkSelected.clear();bulkRequest=null;bulkRetry=null;
+    bulkDrawer?.close({restoreFocus:false});
+  }
+  function openBulkReview(){
+    if(!canWrite()||!bulkSelected.size||bulkRequest||bulkScope!==directoryScope)return;
+    const content=detailNode('div',undefined,'source-batch-confirm-content');
+    const description=detailNode('p','已选 '+bulkSelected.size+' 份资料。重处理会沿用固定原件及原解析设置。');
+    const label=detailNode('label','处理方式'),mode=detailNode('select');
+    mode.append(...Object.entries(processingModes).map(([value,text])=>modeOption(value,text)));
+    mode.value='discovery';label.append(mode);
+    const note=detailNode('p',processingModeNotes[mode.value],'subtle');
+    note.id='source-batch-mode-note';mode.setAttribute('aria-describedby',note.id);
+    mode.onchange=()=>{note.textContent=processingModeNotes[mode.value];};
+    const feedback=detailNode('p',undefined,'source-batch-feedback');feedback.setAttribute('role','status');
+    const controls=detailNode('div',undefined,'source-batch-confirm-actions');
+    const cancel=detailNode('button','取消','secondary'),submit=detailNode('button','创建处理批次');
+    cancel.type=submit.type='button';submit.id='source-batch-submit';
+    controls.append(cancel,submit);content.append(description,label,note,feedback,controls);
+    if(!bulkDrawer)bulkDrawer=window.WorkspaceDrawers.create({id:'source-batch-confirm',title:'批量重处理'});
+    bulkDrawer.body.replaceChildren(content);bulkDrawer.open({trigger:bulkReview});
+    mode.focus();
+    cancel.onclick=()=>bulkDrawer.close();
+    submit.onclick=async()=>{
+      if(!canWrite()||bulkRequest||!bulkDrawer.dialog.open||bulkScope!==directoryScope||!bulkSelected.size)return;
+      const project=current,context=directoryScope,names=new Map(bulkSelected),category=materialCategory;
+      const ids=[...names.keys()].sort(),extractionMode=mode.value;
+      const fingerprint=JSON.stringify([project,extractionMode,ids]);
+      if(bulkRetry?.fingerprint!==fingerprint)bulkRetry={
+        fingerprint,key:window.crypto?.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2),
+      };
+      const operation={};bulkRequest=operation;
+      mode.disabled=submit.disabled=true;feedback.textContent='正在创建处理批次…';syncBulkSelection();
+      try{
+        const result=await api('/api/projects/'+encodeURIComponent(project)+'/documents/reprocess',{
+          document_ids:ids,extraction_mode:extractionMode,idempotency_key:bulkRetry.key,
+        });
+        if(bulkRequest!==operation||project!==current||directoryScope!==context||bulkScope!==context)return;
+        const showBatch=()=>window.LibraryWorkspace?.openBatch?.({
+          projectId:project,batchId:result.batch.id,trigger:bulkToggle,materialCategory:category,
+        });
+        const skipped=result.skipped||[];
+        for(const id of ids)bulkSelected.delete(id);
+        bulkSelecting=false;bulkScope=null;
+        bulkRetry=null;
+        load();
+        if(!bulkDrawer.dialog.open)return;
+        if(!skipped.length&&result.batch){
+          bulkDrawer.close({restoreFocus:false});showBatch();return;
+        }
+        const results=detailNode('ul',undefined,'source-batch-skipped');
+        for(const row of skipped)results.append(detailNode('li',(names.get(row.document_id)||row.document_id)+' · '+row.message));
+        feedback.textContent='已提交 '+result.accepted_count+' 份，未提交 '+skipped.length+' 份。';
+        controls.before(results);
+        cancel.textContent='返回资料库';submit.hidden=!result.batch;
+        if(result.batch){
+          submit.textContent='查看处理批次';submit.disabled=false;
+          submit.onclick=()=>{bulkDrawer.close({restoreFocus:false});showBatch();};
+        }
+      }catch(error){
+        if(bulkRequest===operation&&bulkDrawer.dialog.open&&directoryScope===context&&bulkScope===context){
+          feedback.textContent='创建失败：'+error.message;mode.disabled=submit.disabled=false;
+        }
+      }finally{
+        if(bulkRequest===operation)bulkRequest=null;
+        syncBulkSelection();
+      }
+    };
+  }
+
   function renderDocumentList(documents){
-    allDocuments.clear();directoryRows.clear();
+    allDocuments.clear();directoryRows.clear();bulkChecks.clear();
     for(const doc of documents)allDocuments.set(doc.id,doc);
     const rows=document.createDocumentFragment();
     for(const [id,doc] of allDocuments){
@@ -348,7 +469,7 @@
       directoryRows.set(id,button);
       rows.append(element);
     }
-    list.replaceChildren(rows);updateCounts();
+    list.replaceChildren(rows);updateCounts();syncBulkSelection();
     if(!allDocuments.size){
       if(appliedQuery){
         if(boundedSearch())message('本次召回范围内无资料',`本次最多100片段召回范围内，当前条件和处理状态下没有可展示的资料。可调整条件、切换状态或清空搜索。`);
@@ -373,18 +494,26 @@
     });
     const file=documentFile(doc.metadata);
     const platform=platformLabel(doc);
-    const stage=sourceProcessingStage(doc,state);
-    const bits=[stage,platform?'适用平台 '+platform:'',file.label,doc.metadata?.source_size_bytes!=null?sizeLabel(doc.metadata.source_size_bytes):'',
-      doc.metadata?.page_count?doc.metadata.page_count+' 页':'',doc.text_length==null?'正文按需读取':doc.text_length+' 字',
-      doc.derived_count!=null?'派生摘要 '+doc.derived_count+' 条':''].filter(Boolean);
+    const title=documentTitle(doc),filename=file.filename&&file.filename!==title?file.filename:'';
+    const task=doc.processing_task,taskDisplay=sourceTaskDisplay(doc,state);
+    const mode=processingModes[doc.metadata?.extraction_mode];
+    const savedMode=taskDisplay&&state.className==='ready'?['已入库',mode].filter(Boolean).join(' · '):mode;
+    const bits=[file.label,doc.metadata?.source_size_bytes!=null?sizeLabel(doc.metadata.source_size_bytes):'',
+      platform?'适用平台 '+platform:'',savedMode].filter(Boolean);
+    const selectionMode=bulkSelecting&&canWrite(),blockReason=selectionMode?bulkBlockReason(doc,state):'';
+    const taskDetails=[taskDisplay&&processingModes[task.extraction_mode],sourceProcessingStage(doc,state),
+      taskDisplay&&task.status==='failed'&&task.public_error,blockReason].filter(Boolean);
+    const shownState=taskDisplay||state;
     button.innerHTML=`<span class="source-item__icon source-item__icon--${file.type}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="${FILE_ICONS[file.type]}"/></svg></span>
-        <span class="source-item__main"><span class="source-item__name"><b>${esc(documentTitle(doc))}</b><small>${esc(doc.metadata?.source_file||'已保存正文 · 原始文件名未记录')}</small></span>
-        <span class="source-item__sub">${bits.length?esc(bits.join(' · ')):''}</span></span>
-        <span class="source-item__side"><span class="source-state ${state.className}">${state.label}</span><span class="source-item__open" aria-hidden="true">查看 ›</span></span>`;
+        <span class="source-item__main"><span class="source-item__name"><b>${esc(title)}</b>${filename?`<small>${esc(filename)}</small>`:''}</span>
+        <span class="source-item__sub">${esc(bits.join(' · '))}</span>
+        ${taskDetails.length?`<span class="source-item__task">${esc(taskDetails.join(' · '))}</span>`:''}</span>
+        <span class="source-item__side"><span class="source-state ${shownState.className}">${esc(shownState.label)}</span></span>`;
     if(appliedQuery&&doc.match&&window.SourceMatchView){
       const snippet=document.createElement('span');snippet.className='source-item__match';window.SourceMatchView.render(snippet,doc.match);button.append(snippet);
       if(doc.match.mode==='keyword')for(const selector of ['.source-item__name b','.source-item__name small']){
-        const field=button.querySelector(selector),text=field.textContent;field.replaceChildren();window.SourceMatchView.appendText(field,text,doc.match.query,true);
+        const field=button.querySelector(selector);if(!field)continue;
+        const text=field.textContent;field.replaceChildren();window.SourceMatchView.appendText(field,text,doc.match.query,true);
       }
     }
     const project=loadedProject,stamp=loadedScope;
@@ -392,31 +521,37 @@
     const progress=doc.processing_task||state.className!=='ready'?
       progressButton(doc,project,isVisibleRow,doc.processing_task||doc.metadata):null;
     let clauses;
-    if(state.className==='ready'&&doc.metadata?.material_category==='regulatory'&&window.RegulatoryComparison?.openRegulation){
-      clauses=detailNode('button','条款与关联','secondary source-clause-link');
+    const isRegulation=doc.metadata?.material_category==='regulatory';
+    if(state.className==='ready'&&(isRegulation||window.Auth?.isAdmin?.())&&window.RegulatoryComparison?.openRegulation){
+      const label=isRegulation?'条款与关联':'关联法规';
+      clauses=detailNode('button',label,'secondary source-clause-link');
       clauses.type='button';clauses.setAttribute('aria-haspopup','dialog');
-      clauses.setAttribute('aria-label','条款与关联 · '+documentTitle(doc));
+      clauses.setAttribute('aria-label',label+' · '+documentTitle(doc));
       clauses.onclick=()=>{if(isVisibleRow())return window.RegulatoryComparison.openRegulation(project,doc,clauses);};
     }
     const locate=appliedQuery?matchLocationButton(doc,project,isVisibleRow):null;
-    let element=button;
-    // Keep the document and progress actions separately focusable.
+    const element=detailNode('div',undefined,'source-directory-row');
+    if(selectionMode){element.classList.add('source-directory-selectable');element.append(renderBulkCheck(doc,blockReason));}
+    element.append(button);
     if(progress||clauses||locate){
-      element=detailNode('div',undefined,'source-directory-row');
-      element.append(button);
       const actions=detailNode('div',undefined,'source-directory-actions');
+      if(progress){progress.classList.add('source-item-progress');actions.append(progress);}
       if(locate)actions.append(locate);
       if(clauses)actions.append(clauses);
-      if(progress){progress.classList.add('source-item-progress');actions.append(progress);}
       element.append(actions);
     }
     return {element,button};
   }
+  function sourceTaskDisplay(doc,state){
+    const task=doc.processing_task;
+    if(!task)return null;
+    const prefix=state.className==='ready'?'重处理':'处理';
+    const states={pending:prefix+'排队中',queued:prefix+'排队中',running:prefix+'中',
+      retry_wait:'等待自动重试',interrupted:prefix+'已中断',failed:prefix+'失败'};
+    return states[task.status]?{label:states[task.status],className:['failed','interrupted'].includes(task.status)?'failed':'processing'}:null;
+  }
   function sourceProcessingStage(doc,state){
     const task=doc.processing_task;
-    if(task?.status==='pending')return '处理任务排队中';
-    if(task?.status==='retry_wait')return '等待自动重试';
-    if(task?.status==='interrupted')return '处理任务已中断';
     const stage=task?.stage||(state.className==='processing'?doc.metadata?.active_stage:null);
     return detailStages[stage]||'';
   }
@@ -449,6 +584,8 @@
     clearReading();detailContent?.dispose();detailContent=null;readingMode='rich';
     const project=current,stamp=scopeStamp(),request=++detailSerial,ticket=window.WorkspaceContext?.ticket(project,'sources');
     selected=doc.id;activeTab='text';drawer.open({trigger});
+    const selectedRow=directoryRows.get(doc.id);
+    list.querySelectorAll('.source-item').forEach(button=>button.setAttribute('aria-current',String(button===selectedRow)));
     title.textContent=documentTitle(doc);body.classList.remove('source-structured');body.textContent='正在读取原文…';meta.replaceChildren();
     const accepts=()=>request===detailSerial&&drawer.dialog.open&&selected===doc.id&&sameContext(project,stamp,ticket);
     try{
@@ -465,6 +602,18 @@
     }catch(error){if(accepts())body.textContent='原文读取失败：'+error.message;return;}
     title.textContent=documentTitle(doc);
     renderMeta(doc,buildState(doc));
+    if(canWrite()&&!loadedHistorical&&doc.scope_correction_available===true&&doc.version){
+      window.SourceScopeCorrection?.mount(meta,{
+        document:doc,request:api,
+        accepts:()=>drawer.dialog.open&&selected===doc.id&&sameContext(project,stamp,ticket),
+        endpoint:'/api/projects/'+encodeURIComponent(project)+'/documents/'+encodeURIComponent(doc.id)+'/scope-correction',
+        onSaved:()=>{
+          status('资料范围已更正。');
+          window.WorkspaceContext?.invalidateLookups();
+          void load({keepDirectory:true});
+        },
+      });
+    }
     if(doc.match&&window.SourceMatchView){
       const explanation=detailNode('section',undefined,'source-match-explanation');
       explanation.append(detailNode('h4','为什么找到这份资料'));window.SourceMatchView.render(explanation,doc.match,{detail:true});meta.prepend(explanation);
@@ -473,7 +622,6 @@
     }
     renderDetailTabs(doc,project,stamp,ticket);
     await showText(doc,project,accepts);if(!accepts())return;body.scrollTop=0;
-    list.querySelectorAll('.source-item').forEach(button=>button.setAttribute('aria-current',String(button===trigger)));
   }
   function sameContext(project,stamp,ticket){
     return project===current&&stamp===scopeStamp()&&(!ticket||window.WorkspaceContext.accepts(ticket,current,'sources'));
@@ -481,7 +629,7 @@
   // 重新处理沿用可定位的原件并产生新处理任务。仅在有写入权限、无活跃处理任务且抽屉仍在当前范围时提交。
   // 沿用同一模式的幂等键，重试可核对已有任务回执。回包中的批次和批次项 ID 用来跳转进度详情。
   function renderReprocessing(host,actions,doc,project,stamp,ticket){
-    if(!canWrite()||doc.processing_task)return;
+    if(!canWrite()||activeProcessingTask(doc))return;
     const panel=detailNode('section',undefined,'source-reprocess admin-only');
     panel.id='source-reprocess-form';panel.hidden=true;
     const toggle=detailNode('button','重新处理','secondary admin-only');toggle.type='button';
@@ -493,13 +641,10 @@
     }
     panel.append(detailNode('p','沿用固定原件并保留处理历史。补全 OCR 或转写后，可重新处理以更新切片和索引。'));
     const label=detailNode('label','处理方式'),select=detailNode('select');select.setAttribute('aria-label','重新处理方式');
-    for(const [value,text] of [['documents','仅文档检索'],['discovery','开放发现'],['ontology','使用项目本体']]){
-      const option=detailNode('option',text);option.value=value;select.append(option);
-    }
+    select.append(...Object.entries(processingModes).map(([value,text])=>modeOption(value,text)));
     select.value='documents';label.append(select);panel.append(label);
-    const modes={documents:'重建正文切片与检索索引。',discovery:'生成待核对的知识与术语候选。',ontology:'按项目已发布的本体抽取和校验事实。'};
-    const modeNote=detailNode('p',modes[select.value]);modeNote.id='source-reprocess-mode-note';
-    select.setAttribute('aria-describedby',modeNote.id);select.onchange=()=>{modeNote.textContent=modes[select.value];};panel.append(modeNote);
+    const modeNote=detailNode('p',processingModeNotes[select.value]);modeNote.id='source-reprocess-mode-note';
+    select.setAttribute('aria-describedby',modeNote.id);select.onchange=()=>{modeNote.textContent=processingModeNotes[select.value];};panel.append(modeNote);
     const status=detailNode('p','','source-reprocess-status');status.setAttribute('role','status');
     const start=detailNode('button','创建处理任务','secondary');start.type='button';panel.append(start,status);
     let pending=false,submitted=false,keyMode=null,key=null;
@@ -851,46 +996,62 @@
       body.append(item);
     }
   }
-  // 一次目录请求固定项目、已应用范围、类别、查询词、检索步骤、模式与相关性参数。游标只在这些条件一致时用于继续翻页。
+  // 游标只在目录请求的项目、范围、筛选和检索条件一致时用于继续翻页。
   // 切换查询从第一页重新读取，清空旧游标和详情选择。翻页失败会保留当前页。回包必须与最新序号和请求条件一致。
   // 只有无关键词、页完整且有下一页时才预取，避免在检索切换时为即将丢弃的搜索批次再请求一页。
-  function load({targetPage,reuse=false}={}){
+  function load({targetPage,reuse=false,keepDirectory=false,processingRefresh=false}={}){
     const project=current,ticket=window.WorkspaceContext?.ticket(project,'sources');
     if(!project){searchSucceeded=false;searchLoading=false;renderSearchSteps();refresh.disabled=false;summary.textContent='尚未选择项目';message('选择项目后自动展示原文','请在左侧选择已有项目。');return false;}
-    let filter,stamp,relevance,relevanceStamp;
-    try{filter=scope();stamp=JSON.stringify(filter);relevance=window.SearchRelevance?.read('source')||{};relevanceStamp=JSON.stringify(relevance);}catch(error){searchSucceeded=false;searchLoading=false;renderSearchSteps();refresh.disabled=false;message('筛选条件不正确',error.message);return false;}
+    let filter,conditions,stamp,relevance,relevanceStamp;
+    try{filter=scope();conditions=regulatoryConditions();stamp=JSON.stringify([filter,conditions]);relevance=window.SearchRelevance?.read('source')||{};relevanceStamp=JSON.stringify(relevance);}catch(error){searchSucceeded=false;searchLoading=false;renderSearchSteps();refresh.disabled=false;message('筛选条件不正确',error.message);return false;}
     const paging=targetPage!==undefined;
     const cursor=paging?(targetPage>pageIndex?nextCursor:pageCursors[targetPage]):null;
     const state=currentFilter,term=appliedQuery,mode=retrievalMode,chain=stepsStamp();
-    const material=materialCategory,regulatoryFilter=JSON.stringify([regulatoryType,regulatoryIssuer]);
-    const pageKey=after=>JSON.stringify([project,stamp,state,term,mode,chain,after,relevanceStamp,material,regulatoryFilter]);
+    const material=materialCategory,extraction=processingMode,type=fileType;
+    const criteria=JSON.stringify([project,stamp,state,term,mode,chain,relevanceStamp,material,extraction,type]);
+    if(bulkSelecting&&bulkScope!==criteria)resetBulkSelection();
+    const pageKey=after=>JSON.stringify([criteria,after]);
     const key=pageKey(cursor);
-    if(inFlight?.key===key&&inFlight.serial===serial)return inFlight.promise;
-    if(reuse&&Date.now()-loadedAt<pageCacheMs&&loadedProject===project&&loadedScope===stamp&&loadedState===state&&loadedQuery===term&&loadedMode===mode&&loadedSteps===chain&&loadedRelevance===relevanceStamp&&loadedMaterial===material&&loadedRegulatoryType===regulatoryFilter)return Promise.resolve(true);
-    const request=++serial,accepts=()=>request===serial&&sameContext(project,stamp,ticket)&&currentFilter===state&&appliedQuery===term&&retrievalMode===mode&&stepsStamp()===chain&&materialCategory===material&&JSON.stringify([regulatoryType,regulatoryIssuer])===regulatoryFilter&&JSON.stringify(window.SearchRelevance?.read('source')||{})===relevanceStamp;
+    if(!keepDirectory&&inFlight?.key===key&&inFlight.serial===serial)return inFlight.promise;
+    if(reuse&&Date.now()-loadedAt<pageCacheMs&&directoryScope===criteria&&loadedProject===project)return Promise.resolve(true);
+    const request=++serial,accepts=()=>request===serial&&sameContext(project,stamp,ticket)&&currentFilter===state&&appliedQuery===term&&retrievalMode===mode&&stepsStamp()===chain&&materialCategory===material&&processingMode===extraction&&fileType===type&&JSON.stringify(window.SearchRelevance?.read('source')||{})===relevanceStamp;
     clearTimeout(prefetchTimer);
     searchLoading=true;
     if(!paging){searchSucceeded=false;boundedBySemantic=false;}
     renderSearchSteps();
-    if(!paging){closeDetail();loadedProject=null;loadedScope=null;loadedState=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;resetPager();setCountsLoading(true);
-      summary.textContent=semanticSearch()?'正在进行'+modeLabel(mode)+'召回…':'正在读取当前项目的原文…';
-      // 检索进行中不显示空状态卡片，只保留列表占位，避免先呈现一张“没有结果”样式的卡片。
-      empty.hidden=true;layout.classList.remove('is-empty');
-      list.innerHTML='<div class="source-placeholder">'+(semanticSearch()?modeLabel(mode)+'召回中，首次查询需要编码，请稍候…':'正在加载文档目录…')+'</div>';}
-    refresh.disabled=true;renderPager();
+    if(!paging){
+      closeDetail();resetPager();setCountsLoading(true);
+      if(keepDirectory){
+        summary.textContent='资料范围已更正，正在刷新目录…';
+      }else{
+        loadedProject=null;loadedScope=null;allDocuments.clear();directoryRows.clear();bulkChecks.clear();directoryCounts=null;
+        summary.textContent=semanticSearch()?'正在进行'+modeLabel(mode)+'召回…':'正在读取当前项目的原文…';
+        // 检索进行中保留列表占位，等当前请求返回后再展示结果。
+        empty.hidden=true;layout.classList.remove('is-empty');
+        list.innerHTML='<div class="source-placeholder">'+(semanticSearch()?modeLabel(mode)+'召回中，首次查询需要编码，请稍候…':'正在加载文档目录…')+'</div>';
+      }
+    }
+    refresh.disabled=true;renderPager();syncBulkSelection();
     const promise=(async()=>{try{
-      const query='?limit='+pageSize+'&summary_only=true&state='+encodeURIComponent(state)+(term?'&query='+encodeURIComponent(term):'')+(rankedMode(mode)?'&retrieval_mode='+encodeURIComponent(mode):'');
-      const scoped=withMaterial(filter);
+      const query='?limit='+pageSize+'&summary_only=true&state='+encodeURIComponent(state)+(term?'&query='+encodeURIComponent(term):'')+(rankedMode(mode)?'&retrieval_mode='+encodeURIComponent(mode):'')+(type?'&file_type='+encodeURIComponent(type):'');
+      const scoped=withMaterial(filter,conditions);
       const requestBody=searchSteps.length?{...scoped,...relevance,search_steps:JSON.parse(chain)}:{...scoped,...relevance};
       const fetchPage=after=>readDirectoryPage(pageKey(after),()=>api('/api/projects/'+encodeURIComponent(project)+'/sources'+query+(after?'&cursor='+encodeURIComponent(after):''),requestBody));
       const result=await fetchPage(cursor);
       if(!accepts())return false;
-      loadedProject=project;loadedScope=stamp;loadedState=state;loadedQuery=term;loadedMode=mode;loadedSteps=chain;loadedRelevance=relevanceStamp;searchSucceeded=true;boundedBySemantic=result.bounded_by_semantic===true;
-      loadedAt=Date.now();
-      loadedMaterial=material;loadedRegulatoryType=regulatoryFilter;
-      if(paging){closeDetail();pageIndex=targetPage;pageCursors[pageIndex]=cursor;}
-      nextCursor=result.next_cursor||null;directoryCounts=result.counts||null;
+      loadedProject=project;loadedScope=stamp;loadedMode=mode;loadedRelevance=relevanceStamp;searchSucceeded=true;boundedBySemantic=result.bounded_by_semantic===true;
+      loadedAt=Date.now();directoryScope=criteria;loadedHistorical=Boolean(filter.known_at);
+      if(paging){if(!processingRefresh)closeDetail();pageIndex=targetPage;pageCursors[pageIndex]=cursor;}
+      const focused=processingRefresh?document.activeElement:null;
+      const focusedRow=focused?.closest('.source-directory-row');
+      const focusedId=focusedRow?.querySelector('.source-item')?.dataset.source;
+      const focusedProgress=focused?.classList.contains('source-item-progress');
+      nextCursor=result.next_cursor||null;directoryCounts=result.counts||null;pageComplete=result.complete!==false;
       renderDocumentList(result.documents||[]);total=result.total??allDocuments.size;
+      if(focusedId){
+        const button=directoryRows.get(focusedId);
+        (focusedProgress&&button?.closest('.source-directory-row')?.querySelector('.source-item-progress')||button||refresh).focus();
+      }
       summary.textContent=searchSteps.length&&boundedSearch()
         ?`召回范围内继续检索 · ${searchSteps.length+1} 步条件 · 已命中 ${directoryCounts?.all??total} 份${result.complete===false?' · 召回不完整，请刷新重试':''}`
         :semanticSearch()
@@ -905,17 +1066,61 @@
       return true;
     }catch(error){
       if(accepts()){
-        if(paging)summary.textContent='加载第 '+(targetPage+1)+' 页失败：'+error.message+'；可重试。';
+        if(keepDirectory)summary.textContent='资料范围已更正。目录刷新失败，请点击「刷新」重试。';
+        else if(paging)summary.textContent='加载第 '+(targetPage+1)+' 页失败：'+error.message+'；可重试。';
         else{summary.textContent=semanticSearch()?modeLabel(mode)+'召回失败':'原文加载失败';message(semanticSearch()?'暂时无法进行'+modeLabel(mode)+'召回':'暂时无法读取原文',error.message+'；请点击右上角“刷新”重试。');}
       }return false;
-    }finally{if(request===serial){searchLoading=false;setCountsLoading(false);renderSearchSteps();refresh.disabled=false;renderPager();if(inFlight?.serial===request)inFlight=null;}}
+    }finally{if(request===serial){searchLoading=false;setCountsLoading(false);renderSearchSteps();refresh.disabled=false;renderPager();syncBulkSelection();if(inFlight?.serial===request)inFlight=null;}}
     })();
     inFlight={key,serial:request,promise};return promise;
   }
-  createFilterUI();
-  let loadedMaterial=null,loadedRegulatoryType=null;
+  const processingModes={documents:'仅文档检索',discovery:'开放发现',ontology:'使用项目本体'};
+  const processingModeNotes={
+    documents:'重建正文切片与检索索引。',
+    discovery:'使用项目的大语言模型生成待核对的知识与术语候选。',
+    ontology:'使用项目的大语言模型，按已发布的本体抽取和校验事实。',
+  };
+  const processingFilter=detailNode('select');
+  const fileTypes={'':'全部类型',pdf:'PDF',word:'Word',markdown:'Markdown',text:'纯文本',html:'HTML',image:'图片',video:'视频',zip:'ZIP'};
+  const fileTypeFilter=detailNode('select');
+  const bulkSelected=new Map(),bulkChecks=new Map();
+  let bulkSelecting=false,bulkScope=null,directoryScope=null,loadedHistorical=false,bulkDrawer=null,bulkRequest=null,bulkRetry=null;
+  const bulkToggle=detailNode('button','批量重处理','secondary admin-only');bulkToggle.id='source-batch-select';
+  bulkToggle.type='button';bulkToggle.setAttribute('aria-controls','source-batch-toolbar');
+  const bulkToolbar=detailNode('div',undefined,'source-batch-toolbar');bulkToolbar.id='source-batch-toolbar';
+  const bulkLabel=detailNode('label'),bulkAll=detailNode('input');
+  bulkAll.type='checkbox';bulkAll.id='source-batch-all';
+  const bulkAvailable=detailNode('span',undefined,'source-batch-availability');
+  bulkLabel.append(bulkAll,detailNode('span','全选本页'));
+  const bulkActions=detailNode('div',undefined,'source-batch-selection-actions');
+  const bulkCount=detailNode('span');bulkCount.id='source-batch-count';bulkCount.setAttribute('aria-live','polite');
+  const bulkClear=detailNode('button','清除选择','secondary');bulkClear.type='button';
+  const bulkReview=detailNode('button','配置重处理');bulkReview.type='button';bulkReview.id='source-batch-review';
+  const bulkPage=detailNode('div',undefined,'source-batch-page');bulkPage.append(bulkLabel,bulkAvailable);
+  bulkActions.append(bulkCount,bulkClear,bulkReview);bulkToolbar.append(bulkPage,bulkActions);
+  bulkClear.onclick=()=>{bulkSelected.clear();for(const {check} of bulkChecks.values())check.checked=false;(bulkAll.disabled?bulkToggle:bulkAll).focus();syncBulkSelection();};
+  bulkToggle.onclick=()=>{
+    if(!canWrite()||searchLoading||loadedHistorical||bulkRequest)return;
+    if(bulkSelecting)resetBulkSelection();
+    else{bulkSelecting=true;bulkScope=directoryScope;}
+    renderDocumentList([...allDocuments.values()]);
+    if(bulkSelecting&&!bulkAll.disabled)bulkAll.focus();
+  };
+  bulkAll.onchange=()=>{
+    for(const [id,{check,title}] of bulkChecks){
+      check.checked=bulkAll.checked;
+      if(check.checked)bulkSelected.set(id,title);else bulkSelected.delete(id);
+    }
+    syncBulkSelection();
+  };
+  bulkReview.onclick=openBulkReview;
+  createFilterUI();syncBulkSelection();
   window.SourcesView={
     materialCategory:()=>materialCategory,
+    refreshProcessing(project){
+      if(project!==current||project!==loadedProject||!visible()||!searchSucceeded||inFlight||loadedHistorical)return;
+      directoryPages.clear();return load({targetPage:pageIndex,processingRefresh:true});
+    },
     async open(){window.KnowledgeTabs?.open('sources');return load({reuse:true});},
     openRegulatoryCatalog(){
       closeDetail();
@@ -929,7 +1134,7 @@
   window.selectSource=async sourceId=>{
     if(!sourceId)throw Error('该证据没有可定位的来源');
     const citation=++citationSerial;
-    resetSearch();
+    resetSearch();processingMode=processingFilter.value='';fileType=fileTypeFilter.value='';
     if(currentFilter!=='all'){currentFilter='all';syncFilterButtons();}
     closeDetail();const project=current,stamp=scopeStamp(),loaded=await load({reuse:true}),request=serial,detailRequest=detailSerial;
     const accepts=()=>citation===citationSerial&&detailRequest===detailSerial&&request===serial&&project===current&&stamp===scopeStamp();
@@ -941,7 +1146,7 @@
       doc=result.documents?.find(item=>item.id===sourceId);
       if(doc){
         const category=doc.metadata?.material_category==='regulatory'?'regulatory':'platform_rule';
-        if(category!==materialCategory||regulatoryType||regulatoryIssuer){setMaterial(category);await load();if(citation!==citationSerial||project!==current)return;}
+        if(category!==materialCategory){setMaterial(category);await load();if(citation!==citationSerial||project!==current)return;}
       }
     }
     if(!doc)throw Error('当前范围没有这条原文');
@@ -952,7 +1157,7 @@
   const upload=$('upload-source');upload.classList.add('admin-only');
   upload.onclick=()=>{if(!canWrite())return;if(window.LibraryWorkspace)window.LibraryWorkspace.open('upload',{trigger:upload,materialCategory});else window.KnowledgeTabs.open('ingest');};
   document.querySelector('[data-tab="sources"]')?.addEventListener('click',()=>load({reuse:true}));
-  document.addEventListener('workspace:scope-changed',event=>{if(event.detail.page==='sources'){serial++;closeDetail();if(visible())load();}});
-  $('project').addEventListener('change',()=>{serial++;resetSearch();closeDetail();loadedProject=null;loadedScope=null;loadedState=null;loadedQuery=null;loadedMode=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;resetPager();updateCounts();message('正在切换项目','进入资料库后会自动加载。');if(visible())load();});
+  document.addEventListener('workspace:scope-changed',event=>{if(event.detail.page==='sources'){serial++;closeDetail();resetBulkSelection();syncBulkSelection();if(visible())load();}});
+  $('project').addEventListener('change',()=>{serial++;resetSearch();resetBulkSelection();processingMode=processingFilter.value='';fileType=fileTypeFilter.value='';closeDetail();loadedProject=null;loadedScope=null;loadedMode=null;allDocuments.clear();directoryRows.clear();directoryCounts=null;resetPager();updateCounts();message('正在切换项目','进入资料库后会自动加载。');if(visible())load();});
   if(visible())load();
 })();

@@ -1,12 +1,15 @@
 """Durable, scope-specific graph communities with browseable snapshots."""
 # 社区构建和浏览都绑定同一项目与范围，浏览接口返回已生成的持久化快照。
 from collections import Counter
+from contextlib import ExitStack
+from functools import cache
 import json
 import logging
 import re
 from threading import Event, Thread
 from uuid import uuid4
 
+from .llm_runtime import project_llm, using_llm
 from ..core.logging import project_operation
 from ..core.time import utc_now
 from ..domain.applicability import normalize_dimension
@@ -100,15 +103,17 @@ class Communities:
         self.search_service = search_service
         self.store = CommunityStore(repository)
 
-    def _vectors(self):
+    def _vectors(self, project):
+        from .project_embeddings import encoder_for
         service = self.search_service
-        if not service or not getattr(service.encoder, 'semantic', False):
+        encoder = encoder_for(service, project) if service else None
+        if not getattr(encoder, 'semantic', False):
             return None, None
         store = service.milvus_store
-        return service.encoder, (getattr(store, 'community_vectors', None) if getattr(store, 'available', False) else None)
+        return encoder, (getattr(store, 'community_vectors', None) if getattr(store, 'available', False) else None)
 
-    def _vector_status(self, row, reports_ready):
-        encoder, vectors = self._vectors()
+    def _vector_status(self, project, row, reports_ready):
+        encoder, vectors = self._vectors(project)
         value = json.loads(row['vector_snapshot']) if row and row['vector_snapshot'] else {}
         available = encoder is not None and vectors is not None
         enabled = bool(row and row['vector_enabled'])
@@ -136,7 +141,7 @@ class Communities:
             'stale': False, 'change_pending': False, 'browseable': False,
             'counts': counts, 'job': _public_job(job),
             'question_planning': True,
-            'levels': [], 'vector_index': self._vector_status(row, 0),
+            'levels': [], 'vector_index': self._vector_status(project, row, 0),
         }
         if row is None:
             return result
@@ -149,7 +154,7 @@ class Communities:
             counts.update(json.loads(row['counts']))
             counts.update({f'reports_{state}': total for state, total in store.counts(project, key).items()})
             result['levels'] = store.levels(project, key)
-            result['vector_index'] = self._vector_status(row, counts['reports_ready'])
+            result['vector_index'] = self._vector_status(project, row, counts['reports_ready'])
         state = job['status'] if job else None
         if state in ACTIVE_JOB_STATES:
             result['state'] = 'building' if state == 'running' else 'queued'
@@ -248,7 +253,7 @@ class Communities:
     @project_operation(LOG, '构建知识社区')
     def build(self, project, scope, *, retry_failed, vectorize=False):
         key = scope_key(scope)
-        if vectorize and self._vectors()[1] is None:
+        if vectorize and self._vectors(project)[1] is None:
             raise CommunitySnapshotStale('社区报告向量化需要配置语义编码模型并连接 Milvus。')
         with self.repo.unit_of_work():
             self.store.enable(project, key, scope)
@@ -333,7 +338,12 @@ class Communities:
             if not row or row['job_id'] != task_id or not row['vector_enabled']:
                 return
             prepared = vector_reports(store.ready_reports(project, key))
-        encoder, vectors = self._vectors()
+        from .project_embeddings import use_encoder
+        encoder, vectors = self._vectors(project)
+        with use_encoder(encoder):
+            self._store_report_vectors(project, key, live, task_id, progress, prepared, encoder, vectors)
+
+    def _store_report_vectors(self, project, key, live, task_id, progress, prepared, encoder, vectors):
         model = getattr(encoder, 'identity', None)
         fence = (live, model)
         with self.repo.unit_of_work():
@@ -386,7 +396,8 @@ class Communities:
         config = config_error = None
         if rows:
             try:
-                config = self.llm_models.pin('job:' + task_id)
+                from .llm_runtime import pin_project_llm
+                config = pin_project_llm(self.llm_models, 'job:' + task_id, project)
             except Exception as exc:
                 config_error = redact(exc)
         outcomes = Counter()
@@ -396,7 +407,8 @@ class Communities:
             try:
                 if config_error:
                     raise RuntimeError(config_error)
-                report = community_reports.build_report(title, content, config)
+                with using_llm(self, config):
+                    report = community_reports.build_report(title, content, config)
             except Exception as exc:
                 report = {'status': 'failed', 'error': redact(exc)[:600]}
             with self.repo.unit_of_work():
@@ -409,7 +421,7 @@ class Communities:
 
     def _semantic_matches(self, project, key, revision_id, snapshot, manifest, question, *, candidates=None,
                           limit=_QUESTION_COMMUNITY_LIMIT):
-        encoder, vectors = self._vectors()
+        encoder, vectors = self._vectors(project)
         if vectors is None or snapshot.get('model') != encoder.identity:
             raise CommunitySnapshotStale('社区向量索引与当前编码模型不一致，请更新报告向量。')
         if snapshot.get('manifest_digest') != digest(manifest):
@@ -429,7 +441,7 @@ class Communities:
         return {hit['id']: hit['score'] for hit in hits
                 if expected.get(hit['id']) == hit['fingerprint'] and hit['score'] >= .35}
 
-    def _advanced_ask(self, project, scope, question, *, mode, level, generate, expected_revision, emit):
+    def _advanced_ask(self, project, scope, question, *, mode, level, generate, expected_revision, emit, model):
         key = scope_key(scope)
         with self.repo.independent_read_view() as reader:
             store = CommunityStore(reader)
@@ -481,7 +493,7 @@ class Communities:
             if emit is not None and result['evidence']:
                 emit('evidence', {'evidence': result['evidence'], 'retrieval': mode})
             try:
-                config = self.llm_models.resolve()
+                config = model()
                 answer, citations, metrics = community_reports.generate_global_answer(
                     question, details, qualified, config, rule_judgment=rule, emit=emit)
                 result.update(answer=answer, citations=citations, generated=True,
@@ -605,7 +617,7 @@ class Communities:
                     platform_evidence_ids=[row['id'] for row in platform_evidence(evidence.values(), terms)])
 
     def _planned_ask(self, project, scope, community_ids, question, original_question, *, mode,
-                     generate, expected_revision, planning, conversation_context, emit):
+                     generate, expected_revision, planning, conversation_context, emit, model):
         status = self.status(project, scope)
         _require_revision(status, expected_revision)
         if not status['browseable']:
@@ -623,7 +635,7 @@ class Communities:
         fallback = False
         if generate:
             try:
-                config = self.llm_models.resolve()
+                config = model()
                 if planning:
                     if emit is not None:
                         emit('progress', {'stage': 'planning'})
@@ -664,18 +676,32 @@ class Communities:
     @project_operation(LOG, '执行社区问答')
     def ask(self, project, scope, community_ids, question, *, generate, expected_revision=None,
             mode='keyword', level=None, match_only=False, emit=None, conversation_context=(), plan=False):
+        with ExitStack() as stack:
+            @cache
+            def model():
+                config = project_llm(self.llm_models, project)
+                stack.enter_context(using_llm(self, config))
+                return config
+
+            return self._ask(project, scope, community_ids, question, generate=generate,
+                             expected_revision=expected_revision, mode=mode, level=level,
+                             match_only=match_only, emit=emit, conversation_context=conversation_context,
+                             plan=plan, model=model)
+
+    def _ask(self, project, scope, community_ids, question, *, generate, expected_revision,
+             mode, level, match_only, emit, conversation_context, plan, model):
         original_question = question
         planning = plan and generate and mode != 'global'
         if conversation_context:
             question = resolve_question(question, conversation_context,
-                                        model=self.llm_models.resolve if generate and not planning else None)
+                                        model=model if generate and not planning else None)
         if mode == 'hybrid' or planning:
             return self._planned_ask(project, scope, community_ids, question, original_question, mode=mode,
                                      generate=generate, expected_revision=expected_revision, planning=planning,
-                                     conversation_context=conversation_context, emit=emit)
+                                     conversation_context=conversation_context, emit=emit, model=model)
         if mode != 'keyword':
             return self._advanced_ask(project, scope, question, mode=mode, level=level,
-                                      generate=generate, expected_revision=expected_revision, emit=emit)
+                                      generate=generate, expected_revision=expected_revision, emit=emit, model=model)
         key = scope_key(scope)
         terms = _question_terms(question)
         selected = list(dict.fromkeys(community_ids))
@@ -737,7 +763,7 @@ class Communities:
             coverage['reports_included'] = len(included_reports)
             coverage['complete'] &= len(included_reports) == len(communities)
             try:
-                config = self.llm_models.resolve()
+                config = model()
                 answer, citations = community_reports.generate_answer(
                     question, included_reports, evidence, config, emit=emit)
                 result.update(answer=answer, citations=citations, generated=True, llm=config.public_identity())

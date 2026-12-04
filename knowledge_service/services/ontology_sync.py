@@ -11,6 +11,7 @@ from uuid import uuid4
 from ..core.time import utc_now
 from ..core.logging import failure_location, log_context
 from ..utils.diagnostics import redact
+from .project_embeddings import encoder_for
 
 LOG = logging.getLogger(__name__)
 
@@ -123,7 +124,7 @@ class OntologySync:
                 result = self.repo.update_task('ontology_sync_job', task,
                     {'status': 'completed', 'completed_at': utc_now(), 'error': None,
                      'indexed_ontology_id': ontology['id'],
-                     'embedding_model': self.service.encoder.identity,
+                     'embedding_model': encoder_for(self.service, task['project_id']).identity,
                      'record_count': len(rows), 'record_signature': signature})
                 if result is not None:
                     try:
@@ -139,7 +140,7 @@ class OntologySync:
                         'status': 'completed',
                         'ontology_id': ontology['id'],
                         'record_signature': signature,
-                        'embedding_model': self.service.encoder.identity,
+                        'embedding_model': encoder_for(self.service, task['project_id']).identity,
                         'updated_at': utc_now()})
             if result is not None:
                 LOG.info('本体索引同步完成 · 记录数=%d 耗时=%.1f ms',
@@ -174,7 +175,7 @@ class OntologySync:
                      and self.service.milvus_store.available
                      and index and index.get('ontology_id') == ontology['id']
                      and index.get('status') != 'rebuilding'
-                     and index.get('embedding_model') == self.service.encoder.identity
+                     and index.get('embedding_model') == encoder_for(self.service, project_id).identity
                      and index.get('record_signature') == self._signature(rows))
         return {'authoritative_ontology_id': ontology['id'],
                 'indexed_ontology_id': index.get('ontology_id') if index else None,

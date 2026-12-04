@@ -118,7 +118,7 @@ class MemoryMilvus:
     def ensure_collection(self, *, project_id, index_version, catalog):
         self.creations.append((project_id, index_version, catalog))
 
-    def check_collection(self, *, catalog):
+    def check_writable(self, *, catalog):
         assert catalog == default_catalog()
         if not self.creations:
             raise RuntimeError('No explicitly prepared shared collection')

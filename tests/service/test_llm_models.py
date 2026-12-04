@@ -155,25 +155,33 @@ def test_management_routes_superadmin_only(tmp_path, monkeypatch):
                 'username': name, 'password': password}).json()['access_token']
             return {'Authorization': 'Bearer ' + token}
         superadmin = login('admin', 'admin123')
-        assert client.get('/api/llm-models', headers=superadmin).status_code == 200
-        created = client.post('/api/llm-models', headers=superadmin, json={
-            'name': 'model', 'base_url': 'http://localhost:9000/v1',
+        assert client.get('/api/model-profiles', headers=superadmin).status_code == 200
+        created = client.post('/api/model-profiles', headers=superadmin, json={
+            'kind': 'llm', 'name': 'model', 'base_url': 'http://localhost:9000/v1',
             'model': 'test', 'api_key': 'api-secret'})
         assert created.status_code == 201
         ident = created.json()['id']
-        invalid = client.patch('/api/llm-models/' + ident, headers=superadmin,
+        invalid = client.patch('/api/model-profiles/' + ident, headers=superadmin,
                                json={'api_key': 'private-key-marker' * 1000})
         assert invalid.status_code == 422
         assert 'private-key-marker' not in invalid.text
+        assert 'api-secret' not in created.text
+        project_id = client.post('/api/projects', headers=superadmin, json={
+            'name': 'model project', 'use_default_ontology': False}).json()['id']
+        project_url = f'/api/projects/{project_id}/model-config'
         for role in ('admin', 'viewer'):
             client.post('/api/users', headers=superadmin, json={
                 'username': role + '-test', 'password': 'pass123', 'role': role})
             headers = login(role + '-test', 'pass123')
+            code = 200 if role == 'admin' else 403
+            assert client.get(project_url, headers=headers).status_code == code
+            assert client.patch(project_url, headers=headers,
+                                json={'kind': 'llm', 'model_id': ident}).status_code == code
             for method, path, body in [
                 ('GET', '', None), ('POST', '', {}),
-                ('PATCH', '/' + ident, {}), ('POST', '/' + ident + '/activate', None),
+                ('PATCH', '/' + ident, {}), ('DELETE', '/' + ident, None),
                 ('POST', '/' + ident + '/test', None)]:
-                assert client.request(method, '/api/llm-models' + path,
+                assert client.request(method, '/api/model-profiles' + path,
                                       headers=headers, json=body).status_code == 403
 
 
@@ -234,7 +242,7 @@ def test_explicit_auth_disabled_keeps_model_management_available(tmp_path):
     from knowledge_service.integrations.embeddings import HashingEncoder
     app = create_app(tmp_path / 'auth-disabled', encoder=HashingEncoder(), auth_disabled=True)
     with TestClient(app) as client:
-        assert client.get('/api/llm-models').status_code == 200
+        assert client.get('/api/model-profiles').status_code == 200
 
 
 def test_empty_encryption_key_uses_persistent_file(models, monkeypatch, tmp_path):

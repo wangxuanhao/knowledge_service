@@ -117,6 +117,7 @@ class PreparationStore:
         with self._read_transaction():
             row = self.db.execute(
                 '''SELECT id, fingerprint, status, stage, started_at, heartbeat_at, error,
+                          options->'_media_profile_ids' AS media_profile_ids,
                           CASE WHEN result <> '{}'::jsonb THEN jsonb_build_object(
                               'source_version_id', result->'source_version_id',
                               'warnings', COALESCE(result->'warnings', '[]'::jsonb),
@@ -126,7 +127,8 @@ class PreparationStore:
                    FROM preparation_tasks WHERE ''' + condition, params).fetchone()
         if row is None:
             return None
-        return {**dict(row), 'result': decoded(row['result'])}
+        return {**dict(row), 'result': decoded(row['result']),
+                'media_profile_ids': decoded(row['media_profile_ids'])}
 
     def task_status(self, identifier):
         return self._task_status('id=?', (identifier,))
@@ -174,19 +176,22 @@ class PreparationStore:
                     title=payload.get('metadata',{}).get('title') or config.get('title') or row['original_name']))
             return list(result.values())
 
-    def attach(self,project,item,retry=False):
+    def attach(self,project,item,retry=False,*,media_profile_ids=None):
+        task_options = dict(item['options'])
+        if media_profile_ids:
+            task_options['_media_profile_ids'] = media_profile_ids
         row=self.db.execute('SELECT id FROM preparation_tasks WHERE project_id=? AND fingerprint=?',(project,item['parser_fingerprint'])).fetchone()
         if row:
             task=self.task(row['id'])
             if task['status'] in ('failed','cancelled') or (retry and task['status']=='completed'):
-                self.db.execute("UPDATE preparation_tasks SET status='queued',stage='queued',error=NULL,result=NULL,lease_token=NULL,lease_until=NULL,started_at=NULL,heartbeat_at=NULL,file_id=?,original_name=?,options=?::jsonb WHERE id=?",(item['id'],item['original_name'],encoded(item['options']),task['id']))
+                self.db.execute("UPDATE preparation_tasks SET status='queued',stage='queued',error=NULL,result=NULL,lease_token=NULL,lease_until=NULL,started_at=NULL,heartbeat_at=NULL,file_id=?,original_name=?,options=?::jsonb WHERE id=?",(item['id'],item['original_name'],encoded(task_options),task['id']))
                 task=self.task(task['id'])
             elif task['status']=='cancelling':
                 raise ValueError('已有解析任务正在安全取消，请稍后重试')
         else:
             identifier=uuid4().hex
             self.db.execute('INSERT INTO preparation_tasks(id,project_id,fingerprint,file_id,original_name,options) VALUES (?,?,?,?,?,?::jsonb)',
-                (identifier,project,item['parser_fingerprint'],item['id'],item['original_name'],encoded(item['options'])))
+                (identifier,project,item['parser_fingerprint'],item['id'],item['original_name'],encoded(task_options)))
             task=self.task(identifier)
         item['task_id']=task['id']
         item['status']='reused' if task['status']=='completed' else task['status']
@@ -225,6 +230,14 @@ class PreparationStore:
         with self.repo._transaction():
             return self.db.execute('UPDATE preparation_tasks SET status=?,stage=?,result=?::jsonb,error=?,lease_until=NULL WHERE id=? AND lease_token=? AND status=\'running\' AND lease_until>now()',
                 (status,stage,encoded(result) if result is not None else None,error,task['id'],task['lease_token'])).rowcount>0
+
+    def finish_vector_warmup(self, task, outcome):
+        with self.repo._transaction():
+            self.db.execute("""UPDATE preparation_tasks
+                SET result=jsonb_set(result,'{vectorization}',?::jsonb)
+                WHERE id=? AND lease_token=? AND status='completed'
+                  AND result#>>'{vectorization,status}'='pending'""",
+                (encoded(outcome), task['id'], task['lease_token']))
 
     def heartbeat(self,task,stage=None):
         with self.repo._transaction():

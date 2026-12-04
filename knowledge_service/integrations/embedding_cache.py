@@ -11,14 +11,16 @@ from uuid import uuid4
 import numpy as np
 
 LOG = logging.getLogger(__name__)
+_cleanup_lock = threading.Lock()
+_cleanup_due = {}
+_CLEANUP_INTERVAL = 300
 
 
 class CachedDocumentEncoder:
     def __init__(self, encoder, root, *, max_bytes=512 * 1024 * 1024, ttl=7 * 86400):
-        self.encoder, self.root = encoder, Path(root)
+        self.encoder, self.root = encoder, Path(root).absolute()
         self.max_bytes, self.ttl = max_bytes, ttl
         self.lock = threading.RLock()
-        self.next_cleanup = 0
 
     def __getattr__(self, name):
         return getattr(self.encoder, name)
@@ -60,19 +62,57 @@ class CachedDocumentEncoder:
             except OSError:
                 pass
 
-    def _cleanup(self):
-        if time.monotonic() < self.next_cleanup:
-            return
-        self.next_cleanup = time.monotonic() + 300
+    def _schedule_cleanup(self):
+        with _cleanup_lock:
+            if time.monotonic() < _cleanup_due.get(self.root, 0):
+                return
+            # Model-specific encoders may share this directory.
+            _cleanup_due[self.root] = float('inf')
         try:
-            files = sorted(((p.stat().st_mtime, p.stat().st_size, p) for p in self.root.glob('*.npy')))
-            total, now = sum(size for _, size, _ in files), time.time()
-            for modified, size, path in files:
-                if now - modified > self.ttl or total > self.max_bytes:
-                    path.unlink(missing_ok=True)
-                    total -= size
+            threading.Thread(target=self._run_cleanup, name='document-vector-cache-cleanup', daemon=True).start()
+        except RuntimeError:
+            self._defer_cleanup()
+
+    def _defer_cleanup(self):
+        with _cleanup_lock:
+            _cleanup_due[self.root] = time.monotonic() + _CLEANUP_INTERVAL
+
+    def _run_cleanup(self):
+        try:
+            self._cleanup()
+        finally:
+            self._defer_cleanup()
+
+    def _cleanup(self):
+        files = []
+        try:
+            with os.scandir(self.root) as entries:
+                for entry in entries:
+                    if entry.name.endswith('.npy') and entry.is_file(follow_symlinks=False):
+                        try:
+                            current = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        files.append((current.st_mtime_ns, current.st_size, entry.path))
         except OSError:
-            pass
+            return
+
+        total = sum(size for _, size, _ in files)
+        expire_before = time.time_ns() - self.ttl * 1_000_000_000
+        for modified, size, path in sorted(files):
+            if modified >= expire_before and total <= self.max_bytes:
+                break
+            try:
+                with self.lock:
+                    current = os.stat(path, follow_symlinks=False)
+                    if (current.st_mtime_ns, current.st_size) != (modified, size):
+                        continue
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            total -= size
 
     def encode(self, texts):
         texts = list(texts)
@@ -81,8 +121,9 @@ class CachedDocumentEncoder:
             values = {key: self._read(key) for key in dict.fromkeys(keys)}
             missing = {key: text for key, text in zip(keys, texts) if values[key] is None}
             pairs = list(missing.items())
-            for start in range(0, len(pairs), 64):
-                batch = pairs[start:start + 64]
+            batch_size = min(64, getattr(self.encoder, 'request_item_limit', 64))
+            for start in range(0, len(pairs), batch_size):
+                batch = pairs[start:start + batch_size]
                 vectors = self.encoder.encode([text for _, text in batch])
                 if len(vectors) != len(batch):
                     raise RuntimeError('文档编码器返回向量数量不符')
@@ -90,5 +131,6 @@ class CachedDocumentEncoder:
                 for (key, _), vector in zip(batch, checked):
                     values[key] = vector
                     self._save(key, vector)
-            self._cleanup()
-            return [values[key].copy().tolist() for key in keys]
+            result = [values[key].copy().tolist() for key in keys]
+        self._schedule_cleanup()
+        return result

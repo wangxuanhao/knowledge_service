@@ -4,7 +4,7 @@
 import json
 import re
 
-from ..core.llm_config import current_llm, validate_base_url
+from ..core.llm_config import completion_options, current_llm, validate_base_url
 from ..core.net import external_client
 
 
@@ -32,7 +32,8 @@ def _rewrite(question, turns, config):
     with external_client(8, proxy=config.proxy) as client:
         response = client.post(validate_base_url(config.base_url) + '/chat/completions',
                                headers={'Authorization': 'Bearer ' + config.api_key},
-                               json={'model': config.model, 'messages': messages, 'stream': False, 'max_tokens': 300})
+                               json={'model': config.model, 'messages': messages, 'stream': False, 'max_tokens': 300,
+                                     **completion_options(config.model)})
         response.raise_for_status()
         content = response.json()['choices'][0]['message']['content'].strip()
     payload = json.loads(re.sub(r'^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$', '', content))

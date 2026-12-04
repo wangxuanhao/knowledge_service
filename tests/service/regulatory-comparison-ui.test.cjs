@@ -6,6 +6,40 @@ const vm=require('node:vm');
 const {setup,settle}=require('./fixtures/sources-ui.cjs');
 const loadComparison=context=>vm.runInContext(fs.readFileSync(path.resolve(__dirname,'../../knowledge_service/web/regulatory-comparison.js'),'utf8'),context);
 
+test('a platform rule can be linked to a chosen regulation without running matching',async()=>{
+  const env=setup();await settle();
+  const {context,document}=env,host=document.createElement('div');
+  document.body.append(host);
+  const rule={chunk_version_id:'rule-1',document_title:'平台规则',text:'提前五天提醒'};
+  const article={chunk_version_id:'law-1',article_number:'第一条',document_title:'监管办法',text:'到期五日前告知'};
+  const calls=[];
+  context.api=async(url,body)=>{
+    calls.push({url,body});
+    if(url.includes('/rule-chunks/'))return {items:[rule]};
+    if(url.includes('/sources?'))return {documents:[{id:'law',metadata:{title:'监管办法'}}]};
+    if(url.includes('/articles/'))return {items:[article]};
+    if(url.endsWith('/manual'))return {status:'confirmed'};
+    if(url.includes('/documents/'))return {items:[{status:'confirmed',rule,regulation:article}],next_offset:null};
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderDocument(host,{doc:{id:'rule'},project:'project-one',accepts:()=>true});
+  const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text).click();
+  await click('手动关联');
+  assert.equal(host.querySelector('.regulatory-auto-panel').parentNode.hidden,true);
+  await click('查找资料');
+  await click('监管办法');
+  assert.match(host.querySelector('.regulatory-manual-link').textContent,/到期五日前告知/);
+  assert.ok(!host.querySelector('.regulatory-manual-link').querySelector('textarea'));
+  await click('确认手动关联');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.find(row=>row.url.endsWith('/manual')).body)),{
+    regulation_chunk_version:'law-1',rule_chunk_version:'rule-1',platform:'',
+  });
+  assert.ok(!calls.some(row=>row.url.endsWith('/match')));
+  await click('已关联结果');
+  assert.match(host.querySelector('.regulatory-saved').textContent,/已确认对应.*监管办法/);
+});
+
 test('selecting a law article exposes the matching rule and confirms it in place',async()=>{
   const env=setup();
   await settle();
@@ -42,9 +76,14 @@ test('selecting a law article exposes the matching rule and confirms it in place
   assert.equal(requests.find(row=>row.url.endsWith('/match')).body.chunk_version_id,'law-10');
   assert.match(host.textContent,/平台规则样本/);
   assert.doesNotMatch(host.textContent,/其他条款候选/);
-  host.querySelector('.regulatory-candidates').querySelector('textarea').value='条款和规则要求相同';
+  const rejection=host.querySelector('.regulatory-candidates').querySelector('.regulatory-rejection');
+  assert.equal(rejection?.hidden,true);
+  await byText('拒绝候选').click();
+  assert.equal(rejection.hidden,false);
+  await byText('拒绝候选').click();
+  assert.equal(rejection.hidden,true);
   await byText('确认关联').click();
-  assert.equal(requests.find(row=>row.url.endsWith('/reviews/match')).body.status,'confirmed');
+  assert.equal(JSON.stringify(requests.find(row=>row.url.endsWith('/reviews/match')).body),'{"status":"confirmed"}');
   assert.match(host.querySelector('.regulatory-saved').textContent,/平台规则样本/);
 });
 

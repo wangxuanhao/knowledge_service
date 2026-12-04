@@ -94,6 +94,49 @@ def test_invalid_embedding_is_never_cached(tmp_path):
     assert encoder.encode.call_count == 2
 
 
+def test_cache_cleanup_does_not_block_vector_batches(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from knowledge_service.integrations.embedding_cache import CachedDocumentEncoder
+
+    encoder = SimpleNamespace(identity='model', dimension=2, encode=lambda texts: [[1., 0.] for _ in texts])
+    cached = CachedDocumentEncoder(encoder, tmp_path)
+    cleanup_started = threading.Event()
+    release_cleanup = threading.Event()
+
+    def slow_cleanup():
+        cleanup_started.set()
+        release_cleanup.wait(10)
+
+    monkeypatch.setattr(cached, '_cleanup', slow_cleanup)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(cached.encode, ['第一批'])
+        try:
+            assert cleanup_started.wait(5)
+            assert first.result(timeout=2) == [[1., 0.]]
+            assert executor.submit(cached.encode, ['第二批']).result(timeout=2) == [[1., 0.]]
+        finally:
+            release_cleanup.set()
+
+
+def test_cache_cleanup_expires_old_files_and_evicts_oldest_over_budget(tmp_path):
+    import os
+    import time
+    from knowledge_service.integrations.embedding_cache import CachedDocumentEncoder
+
+    expired, older, recent = [tmp_path / name for name in ('expired.npy', 'older.npy', 'recent.npy')]
+    now = time.time()
+    for path, age in ((expired, 120), (older, 30), (recent, 10)):
+        path.write_bytes(b'vector')
+        os.utime(path, (now - age, now - age))
+
+    CachedDocumentEncoder(None, tmp_path, max_bytes=6, ttl=60)._cleanup()
+
+    assert not expired.exists()
+    assert not older.exists()
+    assert recent.read_bytes() == b'vector'
+
+
 def test_cache_directory_failure_does_not_block_valid_vector_output(tmp_path):
     from knowledge_service.integrations.embedding_cache import CachedDocumentEncoder
     root = tmp_path / 'not-a-directory'

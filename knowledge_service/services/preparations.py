@@ -38,11 +38,12 @@ class PreparationConflict(ValueError):
 
 def recognition_error(result):
     """Technical recognition failures block publication, including old caches."""
-    informational = {'ocr_disabled', 'ocr_text_filtered', 'asr_no_audio', 'asr_no_speech'}
+    informational = {'ocr_disabled', 'ocr_text_filtered', 'ocr_low_confidence', 'asr_no_audio', 'asr_no_speech'}
     return next((w for w in (result or {}).get('warnings', [])
         if isinstance(w, dict) and (str(w.get('code', '')).startswith(('ocr_', 'asr_'))
             or w.get('code') == 'source_asset_missing')
-        and not (w['code'] == 'source_asset_missing' and w.get('severity') == 'warning')
+        and not (w.get('severity') == 'warning'
+                 and (w['code'] == 'source_asset_missing' or str(w['code']).startswith('ocr_')))
         and w['code'] not in informational), None)
 
 
@@ -91,9 +92,13 @@ def _parser_runtime():
     root=Path(__file__).resolve().parents[1]
     code=['integrations/document_parser.py','integrations/document_package.py','integrations/image_ocr.py',
           'integrations/video_asr.py','services/source_ingest.py','services/image_ocr.py','services/video_asr.py',
-          'services/source_documents.py','integrations/markdown_parser.py','integrations/document_media.py']
+          'services/source_documents.py','services/source_media.py','integrations/markdown_parser.py','integrations/document_media.py']
     versions={path:hashlib.sha256((root/path).read_bytes()).hexdigest() for path in code}
-    model_config={key:value for key,value in os.environ.items() if key.startswith(('KG_DOCUMENT_','KG_OCR_','KG_IMAGE_OCR_','KG_VIDEO_ASR_','KG_SOURCE_REMOTE_'))}
+    legacy_media_keys = {'KG_IMAGE_OCR_BACKEND', 'KG_IMAGE_OCR_PROTOCOL', 'KG_IMAGE_OCR_URL',
+                         'KG_IMAGE_OCR_MODEL', 'KG_IMAGE_OCR_API_KEY'}
+    model_config={key:value for key,value in os.environ.items()
+        if key not in legacy_media_keys and key.startswith(
+            ('KG_DOCUMENT_','KG_OCR_','KG_IMAGE_OCR_','KG_VIDEO_ASR_','KG_SOURCE_REMOTE_'))}
     model_config.setdefault('KG_DOCUMENT_ARTIFACTS_PATH',str(root.parent/'data/model/document-parser/docling'))
     model_config.setdefault('KG_IMAGE_OCR_MODEL_ROOT','data/model/ocr/pp-ocr-v6-small')
     model_config.setdefault('KG_VIDEO_ASR_MODEL_ROOT','data/model/asr/SenseVoiceSmall')
@@ -135,10 +140,12 @@ def _parser_runtime():
     return versions, model_config, runtime, artifacts
 
 
-def fingerprint(digest, name, config, parser_runtime=None):
+def fingerprint(digest, name, config, parser_runtime=None, *, media_profile_ids=None):
     """Business metadata and chunk settings never enter the parse identity."""
     versions, model_config, runtime, artifacts = (parser_runtime or _parser_runtime)()
     effective_config={'ocr_mode':config.get('ocr_mode',os.getenv('KG_DOCUMENT_OCR_MODE','auto'))}
+    if media_profile_ids:
+        effective_config['media_profiles'] = media_profile_ids
     return hashlib.sha256(encoded([digest,Path(name).suffix.lower(),effective_config,versions,model_config,runtime,artifacts]).encode()).hexdigest()
 
 
@@ -180,6 +187,11 @@ class Preparations:
         self._attachment_indexes=OrderedDict()
         self._attachment_indexes_lock=Lock()
 
+    def media_profile_ids(self, project, store=None):
+        if project and hasattr(self.sources, 'media_profile_ids'):
+            return self.sources.media_profile_ids(project, reader=store.repo if store is not None else None)
+        return {}
+
     def create(self,project,owner,defaults):
         self.service.data.get_project(project)
         return self.public(self.store.create(project,owner,options(defaults)))
@@ -219,7 +231,7 @@ class Preparations:
             self.store.save(session)
             return self.public(session)
 
-    def public_item(self,item,parser_runtime=None,*,task=None,store=None):
+    def public_item(self,item,parser_runtime=None,*,task=None,store=None,media_profile_ids=None):
         store = store if store is not None else self.store
         # 对外返回条目的当前阶段和结果是否可用。内部预览快照、重放标识和原始结果缓存在这里收口，界面另走结果接口读取内容。
         private_fields = {'upload_key', 'upload_request', 'published_snapshot', 'task_id',
@@ -228,6 +240,10 @@ class Preparations:
         value.update(progress=None,started_at=None,heartbeat_at=None,error=item.get('error'),stage=item.get('status','staged'),result_ready=False)
         if task is None and item.get('task_id'):
             task=store.task_status(item['task_id'])
+        if task is not None:
+            media_profile_ids = task.get('media_profile_ids')
+        elif media_profile_ids is None:
+            media_profile_ids = self.media_profile_ids(item.get('project_id'), store)
         value['parse_task_id']=task['id'] if task else None
         # 只有与当前文件和解析配置对应的任务才能提供进度。取消、过期和已提交的条目保留自己的业务状态。
         if task and task['fingerprint']==item['parser_fingerprint'] and item['status'] not in ('cancelled','stale','published'):
@@ -239,10 +255,11 @@ class Preparations:
             value['vectorization'] = deepcopy(task['result'].get('vectorization'))
             if value['vectorization'] and value['vectorization']['status']=='ready':
                 from ..domain.search_projection import document_heading
+                from .project_embeddings import encoder_for
                 heading=document_heading(item['options'].get('title') or item['original_name'],item['original_name'])
                 if (value['vectorization'].get('heading')!=heading or
                         task['result'].get('chunk_settings')!={k:item['options'][k] for k in ('chunk_size','chunk_overlap','chunk_strategy')} or
-                        value['vectorization'].get('model')!=self.service.encoder.identity):
+                        value['vectorization'].get('model')!=encoder_for(self.service,item['project_id']).identity):
                     value['vectorization']['status']='pending'
         value['reusable']=bool(task and task['status']=='completed' and task['fingerprint']==item['parser_fingerprint'])
         value['existing_documents']=store.existing_documents(item['project_id'],item['file_sha256']) if item.get('project_id') else []
@@ -263,7 +280,7 @@ class Preparations:
         if (value['status'] not in ('published','queued','running','cancelling','cancelled')
                 and (value['reusable'] or value['status'] in ('completed','reused','failed','stale'))
                 and fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'],
-                                parser_runtime)!=item['parser_fingerprint']):
+                                parser_runtime, media_profile_ids=media_profile_ids)!=item['parser_fingerprint']):
             value.update(status='stale',stage='stale',result_ready=False,reusable=False,
                 error='解析器或模型已变化，请重新解析此文件。')
         return value
@@ -271,7 +288,9 @@ class Preparations:
     def public(self,session,*,parser_runtime=None,store=None):
         parser_runtime = parser_runtime or cache(_parser_runtime)
         value={key:deepcopy(val) for key,val in session.items() if key not in {'operations','items'}}
-        value['items']=[self.public_item(item, parser_runtime, store=store) for item in session['items']]
+        media_profile_ids = self.media_profile_ids(session['project_id'], store) if session['items'] else {}
+        value['items']=[self.public_item(item, parser_runtime, store=store, media_profile_ids=media_profile_ids)
+                        for item in session['items']]
         return value
 
     @project_operation(LOG, '上传待准备资料')
@@ -305,7 +324,9 @@ class Preparations:
                 if len(session['items'])>=self.batches.limits.max_batch_items or sum(i['size_bytes'] for i in session['items'])+staged.size>self.batches.limits.max_batch_bytes:
                     raise ValueError('超过会话文件数量或总大小上限')
                 item=dict(id=uuid4().hex,project_id=project,original_name=staged.original_name,size_bytes=staged.size,file_sha256=staged.digest,
-                    status='staged',options=merged,metadata_version=1,parser_fingerprint=fingerprint(staged.digest,staged.original_name,merged['parse_config']),
+                    status='staged',options=merged,metadata_version=1,parser_fingerprint=fingerprint(
+                        staged.digest,staged.original_name,merged['parse_config'],
+                        media_profile_ids=self.media_profile_ids(project)),
                     batch_id=None,duplicate_of=next((i['id'] for i in session['items'] if i['file_sha256']==staged.digest),None),
                     upload_key=key,upload_request=request)
                 item['chunk_version']=chunk_version(item)
@@ -323,7 +344,11 @@ class Preparations:
     def _change(self,item,fields):
         merged=apply_fields(item['options'],fields)
         updated=options(merged)
-        current=fingerprint(item['file_sha256'],item['original_name'],updated['parse_config'])
+        task = self.store.task_status(item['task_id']) if (
+            item.get('task_id') and updated['parse_config'] == item['options']['parse_config']) else None
+        media_profile_ids = task.get('media_profile_ids') if task else self.media_profile_ids(item.get('project_id'))
+        current=fingerprint(item['file_sha256'],item['original_name'],updated['parse_config'],
+                            media_profile_ids=media_profile_ids)
         old=item['parser_fingerprint']
         item['options']=updated
         item['metadata_version']+=1
@@ -401,6 +426,7 @@ class Preparations:
             # 否则任务会用上传时的默认值切片，与用户选择不一致。
             configured=session.get('publication_settings') or {}
             chunk={key:configured[key] for key in ('chunk_strategy','chunk_size','chunk_overlap') if configured.get(key) is not None}
+            media_profile_ids = self.media_profile_ids(project)
             for item in selected:
                 chunk_fields = chunk
                 if item['options'].get('metadata', {}).get('material_category') == 'regulatory':
@@ -409,12 +435,14 @@ class Preparations:
                     self._change(item, chunk_fields)
                 # A changed parser/model runtime is a new explicit parse request.
                 # 解析指纹绑定文件内容、名称与解析配置，重试可以复用有效的任务。切片版本另外用于判断预览是否仍与当前切片设置一致。
-                item['parser_fingerprint']=fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'])
+                item['parser_fingerprint']=fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'],
+                                                       media_profile_ids=media_profile_ids)
                 item['chunk_version']=chunk_version(item)
                 # A cancelled item can share a healthy completed task. Reset
                 # only invalid cached results, never its neighbours' good work.
                 cached=self.store.find_task(project,item['parser_fingerprint'])
-                self.store.attach(project,item,retry=bool(cached and recognition_error(cached.get('result'))))
+                self.store.attach(project,item,retry=bool(cached and recognition_error(cached.get('result'))),
+                                  media_profile_ids=media_profile_ids)
                 item.pop('cancelled_task_id',None)
             session['operations'][token]={'digest':digest}
             self.store.save(session)
@@ -441,29 +469,36 @@ class Preparations:
         task=self.store.task(item.get('task_id')) if item.get('task_id') else None
         if not task or task['status']!='completed' or task['fingerprint']!=item['parser_fingerprint'] or item['status'] in ('stale','cancelled'):
             raise PreparationConflict('解析结果尚未就绪或已过期')
-        if fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'])!=item['parser_fingerprint']:
+        if fingerprint(item['file_sha256'],item['original_name'],item['options']['parse_config'],
+                       media_profile_ids=(task.get('options') or {}).get('_media_profile_ids'))!=item['parser_fingerprint']:
             raise PreparationConflict('解析器或模型已变化，请明确重新开始解析')
         error=recognition_error(task.get('result'))
         if error:raise PreparationConflict('附件识别未完成，不能入库：'+(error.get('message') or error['code']))
         result=deepcopy(task['result'])
+        result['warnings'] = [warning for warning in result.get('warnings', [])
+                              if not isinstance(warning, dict) or warning.get('code') != 'ocr_low_confidence']
         item_options=item['options']
         title=item_options.get('title') or item['original_name']
         source_version_id=result['source_version_id']
         source=self.sources.get(project,source_version_id) if include_document_details else None
         # Rechunk from immutable native blocks and saved media receipts only.
         chunk_settings={k:item_options[k] for k in ('chunk_size','chunk_overlap','chunk_strategy')}
-        if result.get('chunk_settings')!=chunk_settings:
-            from .source_ingest import prepare_source_ingest
+        from .source_ingest import contains_partial_image_ocr, prepare_source_ingest
+        partial_ocr = contains_partial_image_ocr(result['chunks'])
+        if result.get('chunk_settings')!=chunk_settings or partial_ocr:
             chunk_options={**item_options,'title':title}
 
             def build():
                 frozen=source if source is not None else self.sources.get(project,source_version_id)
-                chunks,text,warnings=prepare_source_ingest(self.sources,project,frozen,chunk_options,cached_only=True)
+                chunks,text,warnings=prepare_source_ingest(self.sources,project,frozen,chunk_options,
+                                                          cached_only=True, strict_media=True)
                 combined=list(result.get('warnings',[]))
                 combined.extend(w for w in warnings if w not in combined)
                 return dict(chunks=chunks,text=text,warnings=combined[:100],chunk_settings=chunk_settings)
 
-            result.update(self.store.rechunk_result(item['id'],source_version_id,item['chunk_version'],build))
+            replacement = (build() if partial_ocr else
+                           self.store.rechunk_result(item['id'],source_version_id,item['chunk_version'],build))
+            result.update(replacement)
             if (result.get('vectorization') or {}).get('status')=='ready':
                 result['vectorization']=dict(status='pending')
         if source is not None:

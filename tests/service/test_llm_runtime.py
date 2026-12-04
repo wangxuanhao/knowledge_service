@@ -1,7 +1,9 @@
 """An operation keeps its model even when another request changes the default."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 
@@ -9,6 +11,32 @@ def config(model):
     from knowledge_service.core.llm_config import LLMConfig
     return LLMConfig(profile_id=model, name=model, base_url='https://models.example/v1',
                      model=model, api_key='secret-' + model, max_tokens=65536, proxy=None)
+
+
+def test_dsv4_turns_off_thinking_in_semantica_requests(monkeypatch):
+    from knowledge_service.core.llm_config import completion_options
+    from knowledge_service.integrations.semantica_adapter import _semantica_provider
+
+    providers = pytest.importorskip('semantica.semantic_extract.providers')
+    OpenAI = pytest.importorskip('openai').OpenAI
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'OK'}}]})
+
+    with OpenAI(base_url='https://models.example/v1', api_key='test',
+                http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        def use_test_client(provider):
+            provider.client = client
+
+        monkeypatch.setattr(providers.OpenAIProvider, '_init_client', use_test_client)
+        provider = providers.create_provider(_semantica_provider('dsv4'), use_pool=False, model='dsv4')
+        assert provider.generate('Reply OK') == 'OK'
+
+    assert completion_options('previous-model') == {}
+    assert calls == [{'model': 'dsv4', 'messages': [{'role': 'user', 'content': 'Reply OK'}],
+                      'temperature': 0.5, 'top_p': 0.95, 'chat_template_kwargs': {'thinking': False}}]
 
 
 def test_runtime_operation_resolves_once_and_restores_context():

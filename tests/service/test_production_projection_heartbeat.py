@@ -54,7 +54,7 @@ class DeliveryAuthority:
 def delivery(*, fail_heartbeat=False):
     authority = DeliveryAuthority(fail_heartbeat=fail_heartbeat)
     writes = []
-    store = SimpleNamespace(check_collection=lambda **_kwargs: None,
+    store = SimpleNamespace(check_writable=lambda **_kwargs: None,
         upsert_rows=lambda rows, **_kwargs: writes.extend(rows))
 
     def encode(texts):

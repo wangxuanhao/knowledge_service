@@ -12,7 +12,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from ..core.time import utc_now
-from .llm_runtime import llm_operation
+from .llm_runtime import llm_operation, pin_project_llm, project_llm
 from ..models import Question, Scope
 from ..repository.scoped_reads import ScopedReads
 
@@ -119,10 +119,10 @@ class RetrievalExperiments:
                     if cursor else None)
         return state
 
-    def _runtime(self):
+    def _runtime(self, project=None):
         from .answers import answer_messages
         from ..core.llm_config import bound_llm_config
-        config = bound_llm_config() or self.llm_models.resolve()
+        config = bound_llm_config() or project_llm(self.llm_models, project)
         return {'configured': config.configured, 'model': config.model or None,
                 'endpoint_digest': digest(config.base_url),
                 'prompt_digest': digest(inspect.getsource(answer_messages)),
@@ -166,14 +166,16 @@ class RetrievalExperiments:
                 **scope, '_explicit_known_at': explicit_known, '_explicit_valid_at': explicit_valid}, reader=reader)
             scope['known_at'], scope['valid_at'] = frozen['known_at'], frozen['valid_at']
             snapshot = self._snapshot(project, scope, reader=reader)
-        model = self._runtime()
+        model = self._runtime(project)
+        from .project_embeddings import encoder_for
+        encoder = encoder_for(self.service, project)
         manifest = {'schema_version': 1, 'scope': scope, 'settings': settings,
             'questions': frozen_questions, 'variants': variants,
             'explicit_known_at': explicit_known, 'explicit_valid_at': explicit_valid,
             'qa_index_snapshot': frozen.get('_qa_index_snapshot'),
             'input_snapshot': snapshot, 'model': model,
-            'encoder': {'identity': self.service.encoder.identity,
-                        'semantic': self.service.encoder.semantic},
+            'encoder': {'identity': encoder.identity,
+                        'semantic': encoder.semantic},
             'generate': request.get('generate', False) is True,
             'graph_budget': {'max_nodes': 500, 'max_edges': 200},
             'token_budget': None, 'token_budget_status': 'service_does_not_configure_token_limit',
@@ -185,7 +187,7 @@ class RetrievalExperiments:
             'summary': {}, 'completed_items': 0, 'total_items': len(variants) * len(questions),
             'attempts': 0, 'job_id': None}
         if manifest['generate']:
-            self.llm_models.pin('experiment:' + run['id'])
+            pin_project_llm(self.llm_models, 'experiment:' + run['id'], project)
         self._enqueue(run)
         # Creation has no results to disclose. Reads and worker checkpoints
         # still verify the frozen inputs before returning or producing results.
@@ -322,9 +324,11 @@ class RetrievalExperiments:
             return self._invalidate(run)
         manifest = deepcopy(run['manifest'])
         # Re-execution must use the same model/encoder/prompt configuration.
-        runtime = self._runtime()
+        runtime = self._runtime(project)
+        from .project_embeddings import encoder_for
+        encoder = encoder_for(self.service, project)
         if runtime != manifest['model'] or manifest['encoder'] != {
-                'identity': self.service.encoder.identity, 'semantic': self.service.encoder.semantic}:
+                'identity': encoder.identity, 'semantic': encoder.semantic}:
             run.update(status='failed', error='模型、编码器或提示模板已变化，不能继续固定实验', updated_at=utc_now())
             self.repo.save_artifact(ARTIFACT, run)
             return self.get(project, id, actor_id=actor_id)

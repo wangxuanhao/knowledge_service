@@ -175,3 +175,49 @@ def test_cancelled_handler_cannot_complete_and_does_not_block_next_job(tmp_path)
     finally:
         release.set()
         jobs.close()
+
+
+def test_semantic_index_timeout_tracks_new_progress_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from knowledge_service.services import jobs as jobs_module
+
+    repo = Repository(tmp_path / 'index-timeout')
+    clock = SimpleNamespace(now=0)
+    observed, reported, release = Event(), Event(), Event()
+    repeat_requested, repeated = Event(), Event()
+    update_task = repo.update_task
+
+    def observe(kind, task, updates):
+        result = update_task(kind, task, updates)
+        if clock.now == 3800 and ('heartbeat_at' in updates or updates.get('error_type') == 'TaskTimeout'):
+            observed.set()
+        return result
+
+    def handler(_payload, _project, progress, _task_id):
+        clock.now = 3500
+        progress('100 events applied', 86)
+        clock.now = 3800
+        progress('200 events applied', 86)
+        reported.set()
+        assert repeat_requested.wait(10)
+        progress('200 events applied', 86)
+        repeated.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(jobs_module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(repo, 'update_task', observe)
+    jobs = Jobs(repo, handlers={'semantic_index': handler}, heartbeat_seconds=.02, workers=1)
+    try:
+        task = jobs.enqueue('semantic_index', {})
+        assert reported.wait(5)
+        assert observed.wait(5)
+        assert repo.get_artifact('job', task['id'])['status'] == 'running'
+        clock.now = 7300
+        repeat_requested.set()
+        assert repeated.wait(5)
+        clock.now = 7401
+        assert wait_job(repo, task['id'], 'failed')['error_type'] == 'TaskTimeout'
+    finally:
+        repeat_requested.set()
+        release.set()
+        jobs.close()

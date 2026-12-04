@@ -304,7 +304,7 @@ async function jobList(){const r=await api('/api/jobs',undefined,'GET');
 }
 function watch(job){wb.jobs.set(job.id,job);jobList();}
 bind('load-jobs',jobList);
-setInterval(async()=>{if(!wb.jobs.size)return;try{const jobs=await jobList();for(const j of jobs){if(wb.jobs.has(j.id)&&!['queued','running'].includes(j.status)){wb.jobs.delete(j.id);if(j.status==='completed'){await projects();if(j.result?.project){const project=$('project');project.value=j.result.project.id;project.dispatchEvent(new Event('change',{bubbles:true}));status('导入完成：'+j.result.project.name+'。进入图谱页查看。');}}}}}catch(e){status(e.message,true);}},3000);
+setInterval(async()=>{if(!wb.jobs.size)return;try{const jobs=await jobList();for(const j of jobs){if(wb.jobs.has(j.id)&&!['queued','running'].includes(j.status)){wb.jobs.delete(j.id);if(j.status==='completed'&&j.result?.project){await projects({refresh:true});const project=$('project');project.value=j.result.project.id;project.dispatchEvent(new Event('change',{bubbles:true}));status('导入完成：'+j.result.project.name+'。进入图谱页查看。');}}}}catch(e){status(e.message,true);}},3000);
 function readParseSettings(){
   const settings={chunk_strategy:$('parse-strategy').value,chunk_size:Number($('parse-size').value),chunk_overlap:Number($('parse-overlap').value),extract_attributes:$('extraction-mode').value!=='documents'&&$('parse-attributes').checked,relation_constraint_mode:$('parse-relation-constraints').value,resolve_entities:$('parse-resolve').checked,auto_merge:$('parse-merge').checked,merge_threshold:Number($('parse-threshold').value)};
   if(!Number.isInteger(settings.chunk_size)||settings.chunk_size<100||settings.chunk_size>10000)throw Error('最大字符数需为 100–10000 的整数');

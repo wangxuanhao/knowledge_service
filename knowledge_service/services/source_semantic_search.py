@@ -5,16 +5,18 @@ import hashlib
 import json
 from math import isfinite
 
+from ..domain.search_match import explain_match
 from ..repository.page_reads import PageReads
 from ..repository.scoped_reads import _snapshot_read
 from ..utils.filters import encode_filter_json
+from .project_embeddings import encoder_for
 from .retrieval import RetrievalEngine
 
 
 class SourceSemanticSearch:
     def __init__(self, service):
         self.repo=service.repository
-        self.encoder=service.encoder
+        self.service=service
         self.milvus=getattr(service,'milvus_store',None)
 
     @_snapshot_read
@@ -35,7 +37,7 @@ class SourceSemanticSearch:
             return {'documents':[],'total':0,'counts':counts,'next_cursor':None,
                 'search_mode':retrieval_mode,'result_limit':100,'matched_chunk_count':0,
                 'total_is_exact':False,'complete':True}
-        engine=RetrievalEngine(self.repo,self.encoder,self.milvus)
+        engine=RetrievalEngine(self.repo,encoder_for(self.service,project),self.milvus)
         # 先确定原始资料资格，再在其切片内检索。切片命中后回到父资料汇总，最终列表展示资料以及最相关的命中位置。
         chunk_scope={key:scope[key] for key in ('valid_at','known_at','applicability','include_unknown') if key in scope}
         chunk_scope.update(filters=None,_source_document_scope=scope)
@@ -55,44 +57,86 @@ class SourceSemanticSearch:
             if source and (previous is None or (-score,chunk['id'],chunk['version_id'])<
                     (-float(previous['score']),previous['id'],previous['version_id'])):
                 best[source]=chunk
-        docs=PageReads(self.repo).source_summaries(project,scope,list(best))
+        reads=PageReads(self.repo)
+        docs=reads.source_summaries(project,scope,list(best),headers_only=True)
         complete=result.get('complete',False) and len(docs)==len(best)
         docs.sort(key=lambda doc:(-float(best[doc['id']]['score']),doc['id']))
         for doc in docs:
-            chunk=best[doc['id']]
-            from ..domain.search_match import explain_match
-            channels=chunk.get('match_channels') or (['semantic'] if retrieval_mode=='semantic' else [])
-            doc['match']={**explain_match(doc,query,text=str(chunk.get('text') or ''),mode=retrieval_mode,
-                channels=channels,strategy=(result.get('retrieval_policy') or {}).get('hybrid_strategy')),
-                'score':float(chunk['score']),'chunk_id':chunk['id'],'chunk_version_id':chunk['version_id']}
-            status=doc.get('metadata',{}).get('status')
-            category=status if status in {'processing','failed'} else 'ready'
-            counts[category]+=1;counts['all']+=1
-        # Bind every authoritative chunk version, parent version and score, so
-        # source changes or a new ranking cannot silently shift later pages.
-        identity=[project,scope,query,retrieval_mode,engine._index,state,
-            [(d['id'],d['version_id'],d['match']) for d in docs],
-            [(c['id'],c['version_id'],c['score']) for c in chunks]]
-        fingerprint=hashlib.sha256(encode_filter_json(identity).encode()).hexdigest()
-        if _identity is not None:
-            _identity.append(fingerprint)
+            counts[doc['state']]+=1
+            counts['all']+=1
+        selected=[doc for doc in docs if state=='all' or doc['state']==state]
         offset=0
+        token_version=2
         if cursor is not None:
             try:
                 token=json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+                token_version=token.get('version',1)
                 offset=token['offset']
-                # 游标与本次范围、查询和当前结果绑定。范围或候选变化后要求重新读取第一页，防止用旧偏移跳过或重复展示资料。
-                if token['fingerprint']!=fingerprint or type(offset) is not int or not 0<offset<len(docs):
+                if token_version not in (1,2) or type(offset) is not int or not 0<offset<len(selected):
                     raise ValueError()
-            except (ValueError,KeyError,TypeError,UnicodeError):
+                cursor_fingerprint=token['fingerprint']
+            except (ValueError,KeyError,TypeError,AttributeError,UnicodeError):
                 raise ValueError('资料检索游标已失效，请重新搜索') from None
-        selected=[d for d in docs if state=='all' or
-            (d.get('metadata',{}).get('status') if d.get('metadata',{}).get('status') in {'processing','failed'} else 'ready')==state]
-        page=selected[offset:offset+limit]
-        following=offset+len(page)
-        next_cursor=(base64.urlsafe_b64encode(json.dumps({'fingerprint':fingerprint,'offset':following}).encode()).decode()
+        strategy=(result.get('retrieval_policy') or {}).get('hybrid_strategy')
+        identity=[project,scope,query,retrieval_mode,engine._index,state]
+        chunk_ranks=[(c['id'],c['version_id'],c['score']) for c in chunks]
+        # Authoritative versions and match inputs reconstruct the same snippet.
+        fingerprint=_fingerprint([*identity, strategy, [
+            (doc['id'],doc['version_id'],doc['state'],best[doc['id']]['version_id'],
+             _channels(best[doc['id']],retrieval_mode)) for doc in docs], chunk_ranks])
+        page_headers=selected[offset:offset+limit]
+        hydrated=None
+        legacy=None
+        if token_version==1 or _identity is not None:
+            # Preserve in-flight cursors, including keyword cursors whose
+            # identity contains an earlier semantic step's legacy fingerprint.
+            hydrated, present=self._hydrate(reads,project,scope,docs,best,query,retrieval_mode,strategy)
+            legacy=_fingerprint([*identity,
+                [(d['id'],d['version_id'],d['match']) for d in hydrated],chunk_ranks])
+            if _identity is not None:
+                _identity.append(legacy)
+        if cursor is not None:
+            expected=legacy if token_version==1 else fingerprint
+            if cursor_fingerprint!=expected:
+                raise ValueError('资料检索游标已失效，请重新搜索')
+        if hydrated is None:
+            page, present=self._hydrate(reads,project,scope,page_headers,best,query,retrieval_mode,strategy)
+        else:
+            by_version={doc['version_id']:doc for doc in hydrated}
+            page=[by_version[d['version_id']] for d in page_headers if d['version_id'] in by_version]
+        complete=complete and present
+        following=offset+len(page_headers)
+        next_cursor=(base64.urlsafe_b64encode(json.dumps({'version':2,'fingerprint':fingerprint,'offset':following}).encode()).decode()
                      if following<len(selected) else None)
         return {'documents':page,'total':len(selected),'counts':counts,'next_cursor':next_cursor,
             'search_mode':retrieval_mode,'result_limit':100,'matched_chunk_count':len(chunks),
             'total_is_exact':False,'complete':complete,
             **({'incomplete_reason':result.get('incomplete_reason') or 'source_authority_changed'} if not complete else {})}
+
+    @staticmethod
+    def _hydrate(reads, project, scope, headers, best, query, mode, strategy):
+        summaries=reads.source_summaries(project,scope,[doc['id'] for doc in headers],
+            qualified_versions=[doc['version_id'] for doc in headers])
+        by_version={doc['version_id']:doc for doc in summaries}
+        texts=reads.chunk_texts(project,[best[doc['id']]['version_id'] for doc in headers
+            if doc['version_id'] in by_version and 'text' not in best[doc['id']]])
+        documents=[]
+        for header in headers:
+            doc=by_version.get(header['version_id'])
+            chunk=best[header['id']]
+            text=chunk.get('text',texts.get(chunk['version_id']))
+            if doc is None or (text is None and 'text' not in chunk):
+                continue
+            doc['match']={**explain_match(doc,query,text=str(text or ''),mode=mode,
+                channels=_channels(chunk,mode),strategy=strategy),
+                'score':float(chunk['score']),'chunk_id':chunk['id'],'chunk_version_id':chunk['version_id']}
+            documents.append(doc)
+        return documents,len(documents)==len(headers)
+
+
+def _channels(chunk, mode):
+    return chunk.get('match_channels') or (['semantic'] if mode=='semantic' else [])
+
+
+def _fingerprint(identity):
+    return hashlib.sha256(encode_filter_json(identity).encode()).hexdigest()

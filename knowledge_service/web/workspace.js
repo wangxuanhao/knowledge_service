@@ -42,7 +42,7 @@
   const TEXT_OPS=[{v:'eq',t:'等于'},{v:'ne',t:'不等于'},{v:'contains',t:'包含'},{v:'in',t:'属于集合'},{v:'gte',t:'大于等于'},{v:'lte',t:'小于等于'},{v:'exists',t:'字段存在'}];
   const KIND_OPS=TEXT_OPS.slice(0,2);
   const operators=field=>TIME_FIELDS.has(field)?TIME_OPS:field==='kind'?KIND_OPS:TEXT_OPS;
-  const fieldLabel=field=>window.ScopeFields.label(field);
+  const fieldLabel=field=>projectFacet(field)?.label||window.ScopeFields.label(field);
   const choiceSources={
     records:window.WorkspaceContext.createLookup(),
     documents:window.WorkspaceContext.createLookup(),
@@ -84,7 +84,7 @@
   function renderExistingValues(select,field){
     const choices=conditionChoices(field);
     select.innerHTML='<option value="">'+(choices.length?'选择已有值':'暂无候选，可直接输入')+'</option>'+
-      choices.map((item,index)=>`<option value="${index}">${esc(item.label??(typeof item.value==='string'?item.value:JSON.stringify(item.value)))}</option>`).join('');
+      choices.map((item,index)=>`<option value="${index}">${esc(item.label??window.ScopeFields.displayValue(field,item.value))}</option>`).join('');
     select.disabled=!choices.length;
   }
   // 仅在筛选编辑区打开时按来源读取，并复用同一范围已有结果。返回后再次检查项目、筛选键和当前打开状态。
@@ -114,6 +114,8 @@
   }
   const visibleFacets=()=>usesPostgresFields()?window.ScopeFields.visibleFacets(cb.facets,{
     showSystem:Boolean(get('cb-show-system')?.checked),selected:cb.conditions.map(c=>c.field),
+    excluded:window.WorkspaceContext?.page==='sources'?
+      ['metadata.material_category','metadata.regulatory_type','metadata.regulatory_issuer']:[],
   }):[];
   function fieldOptions(selectedField){
     const choices=[...window.ScopeFields.retrievalFields(),...visibleFacets().map(f=>({v:f.field,l:fieldLabel(f.field)+' · '+f.records+' 条'}))];
@@ -176,8 +178,7 @@
   function renderChips(){
     get('cb-active-chips').innerHTML=cb.conditions.map(c=>{
       const time=window.DisplayTime.format;
-      const value=TIME_FIELDS.has(c.field)?time(c.value,c.value||''):
-        c.field==='kind'?(KIND_OPTIONS.find(([kind])=>kind===c.value)?.[1]||''):valueText(c.value);
+      const value=window.ScopeFields.displayValue(c.field,c.value,{formatTime:time});
       const label=c.op==='interval'?`${fieldLabel(c.field)} ${time(c.from,'?')} → ${time(c.to,'?')}`:`${fieldLabel(c.field)} ${opLabel(c.op)} ${value}`;
       return `<span class="cb-chip"><span>${esc(label)}</span><button data-id="${c.id}" title="删除">×</button></span>`;
     }).join('');
@@ -293,8 +294,11 @@
   // Metadata discovery: quick-pick a project field + existing value into a new condition.
   function selectFacet(){
     const field=cb.facets.find(f=>f.field===get('metadata-field-choice').value);
-    get('metadata-value-choice').innerHTML='<option value="">选择已有值，或在下方手填</option>'+(field?.values||[]).map((v,i)=>`<option value="${i}">${esc(JSON.stringify(v.value))}</option>`).join('');
-    if(field){get('metadata-facet-summary').textContent=`${field.records} 条记录有此字段 · ${field.types.join(' / ')}${field.truncated?' · 值较多，仅列出部分':''}`;}
+    get('metadata-value-choice').innerHTML='<option value="">选择已有值，或在下方手填</option>'+(field?.values||[]).map((v,i)=>`<option value="${i}">${esc(window.ScopeFields.displayValue(field.field,v.value))}</option>`).join('');
+    if(field){
+      const typeLabels={string:'文本',number:'数字',boolean:'是或否',array:'列表',null:'空值'};
+      get('metadata-facet-summary').textContent=`${field.records} 条记录有此字段 · ${field.types.map(type=>typeLabels[type]||type).join(' / ')}${field.truncated?' · 值较多，仅列出部分':''}`;
+    }
   }
   get('metadata-field-choice').onchange=()=>{selectFacet();const val=get('metadata-field-choice').value;if(val)addCondition(val);};
   get('metadata-value-choice').onchange=()=>{
@@ -305,31 +309,36 @@
   };
   function renderFacetChoices(records){
     const previous=get('metadata-field-choice').value,fields=visibleFacets();
-    get('metadata-field-choice').innerHTML='<option value="">选择其他 Metadata 字段</option>'+fields.map(f=>`<option value="${esc(f.field)}">${esc(fieldLabel(f.field))} · ${f.records} 条</option>`).join('');
+    get('metadata-field-choice').innerHTML='<option value="">选择项目字段</option>'+fields.map(f=>`<option value="${esc(f.field)}">${esc(fieldLabel(f.field))} · ${f.records} 条</option>`).join('');
     if(fields.some(f=>f.field===previous)){get('metadata-field-choice').value=previous;selectFacet();}
     else{get('metadata-value-choice').innerHTML='<option value="">先选择字段</option>';get('metadata-facet-summary').textContent=`${fields.length} 个可选字段${records!=null?' · '+records+' 条记录':''}${get('cb-show-system')?.checked?' · 包含系统字段':' · 系统字段已收起'}`;}
   }
   get('cb-show-system')?.addEventListener('change',()=>{renderFacetChoices();renderCB();});
   const metadataLookup=window.WorkspaceContext.createLookup();
+  const moreFields=get('scope-extra');
   let displayedMetadataKey=null;
   async function discoverMetadata(){
     const p=current,page=window.WorkspaceContext?.page;
     // A closed page-owned filter rail must not scan the project at startup.
-    if(!p||!details.open||!window.WorkspaceContext?.isContentPage(window.WorkspaceContext.page))return;
+    if(!p||!details.open||!moreFields.open||!window.WorkspaceContext?.isContentPage(page))return;
     if(!usesPostgresFields()){cb.facets=[];renderFacetChoices();renderCB();return;}
     // Metadata discovery ignores the Metadata predicate so users can edit it.
-    const {filters,...range}=scope(),key=JSON.stringify([p,range]),url=endpoint('/metadata/facets');
+    const {filters,...range}=scope(),kind=page==='sources'?'document':null;
+    const key=JSON.stringify([p,range,kind]),url=endpoint('/metadata/facets');
     if(displayedMetadataKey!==key){cb.facets=[];renderFacetChoices();renderCB();}
-    const result=await metadataLookup.read(key,()=>api(url,{...range,filters}));
+    const result=await metadataLookup.read(key,()=>api(url,{...range,filters,...(kind?{kinds:[kind]}:{})}));
     const {filters:currentFilters,...currentRange}=scope();
-    if(p!==current||page!==window.WorkspaceContext?.page||!details.open||!usesPostgresFields()||key!==JSON.stringify([current,currentRange])||metadataLookup.peek(key)!==result)return;
+    if(p!==current||page!==window.WorkspaceContext?.page||!details.open||!moreFields.open||!usesPostgresFields()||
+      key!==JSON.stringify([current,currentRange,kind])||metadataLookup.peek(key)!==result)return;
     displayedMetadataKey=key;
     cb.facets=result.fields;
     cb.facetsProject=p;
     renderFacetChoices(result.records);
     renderCB();
   }
-  details.addEventListener('toggle',()=>{if(details.open)discoverMetadata().catch(error=>status(error.message,true));});
+  for(const disclosure of [details,moreFields])disclosure.addEventListener('toggle',()=>{
+    if(disclosure.open)discoverMetadata().catch(error=>status(error.message,true));
+  });
   for(const id of ['scope-purpose','scope-known-at','search-mode','qa-mode'])get(id)?.addEventListener('change',()=>{
     renderFacetChoices();renderCB();if(details.open)discoverMetadata().catch(error=>status(error.message,true));
   });
@@ -386,7 +395,13 @@
   }
   function applyTimelinePoint(value){
     if(get('known-at').value===value){renderTimelinePoints();return;}
-    get('known-at').value=value;if(window.WorkspaceContext){WorkspaceContext.store.edit(current,'search',{...WorkspaceContext.read(current,'search'),known_at:value||null});WorkspaceContext.store.apply(current,'search');WorkspaceContext.restore();}renderTimelinePoints();
+    get('known-at').value=value;
+    if(window.WorkspaceContext){
+      const material=WorkspaceContext.material(current,'search');
+      WorkspaceContext.edit(current,{...WorkspaceContext.read(current,'search'),known_at:value||null,...(material?{material}:{})},'search');
+      WorkspaceContext.restore();
+    }
+    renderTimelinePoints();
     document.dispatchEvent(new CustomEvent('workspace:scope-changed',{detail:{projectId:current,page:'search',scope:WorkspaceContext.read(current,'search')}}));
   }
   function moveTimeline(direction){
@@ -665,8 +680,10 @@
   async function loadEntityChoices(query='',cursor=null,target='graph'){
     const project=current;if(!project)return null;
     const picker=target==='graph'?ui.picker:(ui.mindmapPicker||= {request:0,options:[]}),prefix=target==='graph'?'graph':'mindmap',selectId=target==='graph'?'graph-entity-choice':'mindmap-root';
-    const request=++picker.request,applied={...window.WorkspaceContext?.read(project,'search')||scope(),...ontologyScope()},ticket=window.WorkspaceContext?.ticket(project,'search'),stamp=JSON.stringify(applied);
-    const isCurrent=()=>request===picker.request&&project===current&&(!ticket||window.WorkspaceContext.accepts(ticket,current,'search'))&&stamp===JSON.stringify({...window.WorkspaceContext?.read(project,'search')||scope(),...ontologyScope()});
+    const choicesScope=()=>({...window.WorkspaceContext?.read(project,'search')||scope(),...ontologyScope(),
+      ...(target==='graph'?window.WorkspaceContext?.graphMaterialScope?.(project):{})});
+    const request=++picker.request,applied=choicesScope(),ticket=window.WorkspaceContext?.ticket(project,'search'),stamp=JSON.stringify(applied);
+    const isCurrent=()=>request===picker.request&&project===current&&(!ticket||window.WorkspaceContext.accepts(ticket,current,'search'))&&stamp===JSON.stringify(choicesScope());
     if(picker.stamp!==stamp||picker.query!==query.trim()){cursor=null;picker.pages=[null];}
     const pages=picker.pages||[null];let index=pages.indexOf(cursor);if(index<0){index=pages.length;pages.push(cursor);}
     for(const id of ['first','prev','next']){const button=get(prefix+'-choice-'+id);if(button)button.disabled=true;}
@@ -1067,6 +1084,7 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
   // workbench.js 的 #graph-expand / #load-graph / 证据条目三个入口都按名字引用这个槽位，
   // 见下方 act('graph-expand') 与 workbench.js 注释。
   const graphScope=()=>({...window.WorkspaceContext?.read(current,'search')||scope(),...ontologyScope(),
+    ...window.WorkspaceContext?.graphMaterialScope?.(current),
     entity_type:get('type-scope').value||null,
     predicate:get('predicate-scope').value||null});
   const graphOwnerScope=()=>{const {entity_type,predicate,...owner}=graphScope();return owner;};

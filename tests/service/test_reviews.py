@@ -62,7 +62,7 @@ def install_failing_projection(service, monkeypatch):
     class Store:
         dim = service.encoder.dimension
 
-        def check_collection(self, **kwargs):
+        def check_writable(self, **kwargs):
             return True
 
         def upsert_rows(self, *args, **kwargs):

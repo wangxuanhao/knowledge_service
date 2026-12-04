@@ -61,6 +61,8 @@ def install(app, service):
         row = repository.get_record(
             project_id, record_id, valid_at=valid_at, known_at=known_at)
         detail = public(row)
+        if detail.get('kind') == 'document' and known_at is None:
+            detail['scope_correction_available'] = True
         # 实体详情要能看出"它属于哪个类、父类是谁"：层级在类之间，实体节点上没有，
         # 所以这里补上它类型的父类与祖先链（与 /subgraph 同一份数据：service.ontology_family）。
         if detail.get('kind') == 'entity':

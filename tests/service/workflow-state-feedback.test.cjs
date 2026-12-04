@@ -200,7 +200,7 @@ function projectsFixture(current='A'){
   const document={body:new Element(),createElement:()=>new Element(),addEventListener(){},removeEventListener(){}};
   let fail=false;
   const context=vm.createContext({window:{DisplayTime:require('../../knowledge_service/web/display-time.js'),Auth:{whenReady:async()=>{}},WorkspaceContext:{projectPayload:name=>({name})}},document,$:get,current,
-    requestAnimationFrame:fn=>fn(),setTimeout:fn=>fn(),esc:value=>String(value),projects:async()=>{},status:(...args)=>messages.push(args),
+    requestAnimationFrame:fn=>fn(),setTimeout:fn=>fn(),esc:value=>String(value),projects:async()=>[{id:'A',name:'原名称'}],status:(...args)=>messages.push(args),
     api:async(url,body,method)=>{calls.push({url,body,method});if(fail)throw Error('服务暂不可用，请重试');
       if(method==='DELETE')return {deleted:{records:3},cleaned:{milvus:false,neo4j:false},cleanup_queued:true};
       return {projects:[{id:'A',name:'原名称'}]};}});
@@ -212,7 +212,7 @@ test('project deletion returns after the authoritative write and shows queued cl
   const env=projectsFixture('B');await env.context.window.ProjectsView.refresh();env.rename.onclick();
   const actions=env.overlays[0].innerHTML.match(/<div class="project-settings-links">([\s\S]*?)<\/div>/)?.[1]||'';
   assert.deepEqual([...actions.matchAll(/id="([^"]+)"/g)].map(([,id])=>id),
-    ['project-index-config','project-overview','project-backup','project-remove']);
+    ['project-model-config','project-index-config','project-overview','project-backup','project-remove']);
   env.overlays[0].querySelector('#project-remove').onclick();
   const confirmation=env.overlays[1];confirmation.querySelector('#projects-delete-input').value='原名称';
   assert.equal(env.calls.some(({method})=>method==='DELETE'),false);

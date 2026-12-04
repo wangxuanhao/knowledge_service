@@ -79,3 +79,17 @@ def test_shared_llm_errors_pause_by_combined_ratio_and_observation_floor():
     assert not should_pause(['llm_timeout','llm_rate_limited','llm_unavailable',None,None],ratio=.8)
     assert not should_pause(['ocr_timeout']*5)
     assert not should_pause(['document_parse_failed']*5)
+
+
+def test_discovery_without_a_model_reports_a_specific_public_error():
+    from knowledge_service.core.llm_config import LLMConfig, bound_llm
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+
+    with bound_llm(LLMConfig()), pytest.raises(RuntimeError) as failure:
+        SemanticaExtractor().discover('供开放发现使用的资料正文')
+    wrapped = RuntimeError('文档已保留；摄取失败')
+    wrapped.__cause__ = failure.value
+    error = classify_error(wrapped)
+    assert error.code == 'llm_not_configured'
+    assert '项目设置 → 模型配置' in error.message
+    assert error.retryable is False

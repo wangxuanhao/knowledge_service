@@ -369,34 +369,81 @@ def parse_markdown(text, document_version_id=''):
     return MarkdownParser().parse(text, document_version_id)
 
 
+def _table_chunk_ranges(text, payload, header_end, max_chars):
+    rows = payload['rows']
+    if len(text) <= max_chars:
+        yield 0, len(text), {'table_start_row': 0, 'table_end_row': len(rows)}
+        return
+
+    row_widths = [len(' | '.join(row)) for row in rows]
+    prefix_width = header_end + 1
+    row_budget = max_chars - prefix_width
+    # An oversized row needs fragments. Avoid duplicating a wide header for
+    # fragments that would each have less room for source text than the prefix.
+    repeat_header = row_budget > 0 and (
+        row_budget >= prefix_width or max(row_widths, default=0) <= row_budget
+    )
+    if not repeat_header:
+        for start in range(0, header_end, max_chars):
+            yield start, min(start + max_chars, header_end), {'table_start_row': 0, 'table_end_row': 0}
+        row_budget = max_chars
+
+    def row_range(start, end, first_row, last_row):
+        metadata = {
+            'table_start_row': first_row,
+            'table_end_row': last_row,
+            'table_source_lines': payload['row_source_lines'][first_row:last_row],
+        }
+        if repeat_header:
+            metadata['repeated_header'] = True
+        elif start == end:
+            # An empty row can still map to its preceding newline.
+            start -= 1
+        return start, end, metadata
+
+    first_row = 0
+    row_start = group_start = prefix_width
+    for ordinal, width in enumerate(row_widths):
+        row_end = row_start + width
+        if ordinal > first_row and row_end - group_start > row_budget:
+            yield row_range(group_start, row_start - 1, first_row, ordinal)
+            first_row, group_start = ordinal, row_start
+        if width > row_budget:
+            for start in range(row_start, row_end, row_budget):
+                yield row_range(start, min(start + row_budget, row_end), ordinal, ordinal + 1)
+            first_row, group_start = ordinal + 1, row_end + 1
+        row_start = row_end + 1
+    if first_row < len(rows):
+        yield row_range(group_start, row_start - 1, first_row, len(rows))
+
+
 def chunk_markdown_blocks(parsed, max_chars=2000):
-    """Keep blocks intact; oversized tables repeat headers with original row spans."""
+    """Keep table rows together when possible and map each chunk to the original block."""
     if max_chars < 1:
         raise ValueError('max_chars must be positive')
     chunks = []
     for block in parsed['blocks']:
         text = block['normalized_text']
-        pieces = []
         if block['type'] == 'table':
             payload = block['payload']
-            header = ' | '.join(payload['headers'])
-            rows = payload['rows']
-            if len(text) <= max_chars:
-                pieces = [(text, 0, len(text), {'table_start_row': 0, 'table_end_row': len(rows)})]
-            else:
-                group=[]; start=0; used=len(header); source_offset=len(header)+1
-                for ordinal,row in enumerate(rows):
-                    row_text=' | '.join(row)
-                    if group and used+len(row_text)+1>max_chars:
-                        part=header+'\n'+'\n'.join(group)
-                        pieces.append((part,source_offset,source_offset+sum(len(r)+1 for r in group)-1,{'table_start_row':start,'table_end_row':ordinal,'table_source_lines':payload['row_source_lines'][start:ordinal],'repeated_header':True}))
-                        source_offset+=sum(len(r)+1 for r in group);group=[];start=ordinal;used=len(header)
-                    group.append(row_text);used+=len(row_text)+1
-                if group:
-                    pieces.append((header+'\n'+'\n'.join(group),source_offset,source_offset+sum(len(r)+1 for r in group)-1,{'table_start_row':start,'table_end_row':len(rows),'table_source_lines':payload['row_source_lines'][start:],'repeated_header':True}))
+            header_end = len(' | '.join(payload['headers']))
+            ranges = _table_chunk_ranges(text, payload, header_end, max_chars)
         else:
-            pieces=[(text[start:start+max_chars],start,min(start+max_chars,len(text)),{}) for start in range(0,len(text),max_chars)]
-        for part,start,end,metadata in pieces:
-            ordinal=len(chunks)
-            chunks.append(dict(id='md-'+str(ordinal),text=part,ordinal=ordinal,source_spans=[dict(block_id=block['block_id'],chunk_start_char=0,chunk_end_char=len(part),block_start_char=start,block_end_char=end,payload=metadata)],metadata=dict(source_kind='markdown',source_document_version_id=block['document_version_id'],heading_path=block['heading_path'],**metadata)))
+            ranges = ((start, min(start + max_chars, len(text)), {})
+                      for start in range(0, len(text), max_chars))
+        for start, end, metadata in ranges:
+            spans = []
+            prefix = ''
+            if metadata.get('repeated_header'):
+                prefix = text[:header_end + 1]
+                spans.append(dict(block_id=block['block_id'], chunk_start_char=0, chunk_end_char=header_end,
+                                  block_start_char=0, block_end_char=header_end,
+                                  payload={'table_header': True, 'repeated_header': True}))
+            part = prefix + text[start:end]
+            spans.append(dict(block_id=block['block_id'], chunk_start_char=len(prefix), chunk_end_char=len(part),
+                              block_start_char=start, block_end_char=end, payload=metadata))
+            ordinal = len(chunks)
+            chunks.append(dict(id='md-' + str(ordinal), text=part, ordinal=ordinal, source_spans=spans,
+                               metadata=dict(source_kind='markdown', source_document_version_id=block['document_version_id'],
+                                             heading_path=block['heading_path'], **metadata)))
     return chunks

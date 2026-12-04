@@ -8,8 +8,8 @@ from itertools import islice
 from uuid import uuid4
 
 from ..repository.core import drain_projection_cleanups
-from ..repository.projection_store import ProjectionLeaseLost, ProjectionRebuildRequired
-from ..integrations.milvus_store import MilvusSchemaMismatch
+from ..repository.projection_store import ProjectionEncodingRetry, ProjectionLeaseLost, ProjectionRebuildRequired
+from ..integrations.milvus_store import MilvusIndexesPending, MilvusSchemaMismatch, UPSERT_BATCH_ROWS
 
 
 LOG = logging.getLogger('knowledge_service.projection_runtime')
@@ -18,17 +18,17 @@ LOG = logging.getLogger('knowledge_service.projection_runtime')
 class ProjectedRows:
     """Rebuild rows rehydrate the captured PG version pages on each pass."""
 
-    def __init__(self, inputs, catalog, index_version, count):
+    def __init__(self, inputs, catalog, state, count):
         self.inputs, self.catalog = inputs, catalog
-        self.index_version, self.count = index_version, count
+        self.state, self.count = state.copy(), count
 
     def __len__(self):
         return self.count
 
     def __iter__(self):
-        from ..domain.search_projection import build_projections
+        from ..domain.search_projection import build_generation_projections
         for value in self.inputs:
-            yield from build_projections(value,self.catalog,index_version=self.index_version)
+            yield from build_generation_projections(value, self.catalog, self.state)
 
 
 # 外部索引写入耗时可能超过租约周期，独立续租让执行者能在继续写入前发现接管。
@@ -84,6 +84,12 @@ class MilvusProjectionAdapter:
         self._encoder = encoder
         self._lock = threading.RLock()
 
+    def with_encoder(self, encoder):
+        from copy import copy
+        adapter = copy(self)
+        adapter._encoder = encoder
+        return adapter
+
     def _store(self):
         store = self._store_source() if callable(self._store_source) else self._store_source
         if store is None:
@@ -101,10 +107,29 @@ class MilvusProjectionAdapter:
             return []
         if self._encoder is None:
             raise RuntimeError('Milvus projection encoder is unavailable')
-        vectors = self._encoder.encode([row['text'] for row in rows])
+        try:
+            vectors = self._encoder.encode([row['text'] for row in rows])
+        except (ProjectionLeaseLost, ProjectionRebuildRequired, MilvusSchemaMismatch):
+            raise
+        except Exception as exc:
+            raise ProjectionEncodingRetry(str(exc)) from exc
         if len(vectors) != len(rows):
-            raise RuntimeError('embedding output count mismatch')
+            raise ProjectionEncodingRetry('embedding output count mismatch')
         return [dict(row, embedding=vector) for row, vector in zip(rows, vectors)]
+
+    def _encode_isolating_failures(self, rows, prepared, rejected, check_lease, *, isolate=True):
+        check_lease()
+        try:
+            prepared.extend(self._encode(rows))
+        except ProjectionEncodingRetry as exc:
+            if not isolate:
+                raise
+            if len(rows) == 1:
+                rejected.append((rows[0], exc))
+                return
+            middle = len(rows) // 2
+            self._encode_isolating_failures(rows[:middle], prepared, rejected, check_lease)
+            self._encode_isolating_failures(rows[middle:], prepared, rejected, check_lease)
 
     def _event_change(self, project_id, event, index_version, catalog):
         # A never-built project's CRUD event contains no Milvus envelope.
@@ -152,7 +177,7 @@ class MilvusProjectionAdapter:
             else:
                 # Missing/incompatible storage must fail before loading or
                 # invoking a potentially expensive semantic model.
-                self._store().check_collection(catalog=catalog)
+                self._store().check_writable(catalog=catalog)
                 current()
                 first = self._encode(rows[:self.BATCH_SIZE])
                 current()
@@ -165,71 +190,130 @@ class MilvusProjectionAdapter:
             current()
             return True
 
-    def apply_batch(self, project_id, events, *, fence, index_version, catalog, lease_is_current):
-        """Group independent changes from one contiguous claim for rebuild catch-up."""
-        scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
-        sequences, delete_ids, rows = [], [], []
-        records = set()
-        has_upsert = False
+    def isolate_failed_event(self, project_id, event, error, *, fence, index_version, catalog, lease_is_current):
+        record_id, rows = self._event_change(project_id, event, index_version, catalog)
+        ids = {row['record_id'] for row in rows}
+        if record_id is not None:
+            ids.add(record_id)
+        seq = int(event['seq'])
 
         def current():
             if not lease_is_current():
                 raise ProjectionLeaseLost('Milvus projection heartbeat was lost')
-            # The authority protects a contiguous interval. Checking both ends
-            # covers every event in the group even if some have no indexed rows.
-            self._check(project_id, sequences[0], fence)
-            if sequences[0] != sequences[-1]:
-                self._check(project_id, sequences[-1], fence)
+            self._check(project_id, seq, fence)
+
+        prepared, rejected = [], []
+        if len(rows) == 1:
+            rejected.append((rows[0], error))
+        else:
+            for start in range(0, len(rows), self.BATCH_SIZE):
+                self._encode_isolating_failures(rows[start:start + self.BATCH_SIZE],
+                                                prepared, rejected, current)
+        scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
+        with self._lock:
+            current()
+            self._store().delete_records(sorted(ids), **scope)
+            current()
+            if prepared:
+                self._store().upsert_rows(prepared, **scope)
+                current()
+        return rejected
+
+    def apply_batch(self, project_id, events, *, fence, index_version, catalog, lease_is_current,
+                    claimed_range=None):
+        """Group independent changes from one contiguous, fenced claim."""
+        if claimed_range is not None:
+            start, end = claimed_range
+            if any(not start <= int(event['seq']) <= end for event in events):
+                raise ProjectionLeaseLost('Milvus batch contains events outside the active claim')
+        scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
+        sequences, delete_ids, rows = [], [], []
+        records = set()
+        has_upsert = False
+        completed_through = None
+        encoding_seconds = milvus_seconds = large_event_seconds = 0.0
+
+        def current():
+            if not lease_is_current():
+                raise ProjectionLeaseLost('Milvus projection heartbeat was lost')
+            if claimed_range is None:
+                self._check(project_id, sequences[0], fence)
+                if sequences[0] != sequences[-1]:
+                    self._check(project_id, sequences[-1], fence)
 
         def flush():
-            nonlocal has_upsert
+            nonlocal has_upsert, encoding_seconds, milvus_seconds, completed_through
             if not sequences:
                 return
             current()
             if has_upsert:
-                self._store().check_collection(catalog=catalog)
+                started = time.perf_counter()
+                self._store().check_writable(catalog=catalog)
+                milvus_seconds += time.perf_counter() - started
                 current()
-            prepared = self._encode(rows)
-            current()
-            if delete_ids:
-                self._store().delete_records(tuple(delete_ids), **scope)
+            # 编码可能等待远程接口。只在提交这一组 Milvus 变更时持有共享锁。
+            started = time.perf_counter()
+            try:
+                prepared = self._encode(rows)
+            except ProjectionEncodingRetry as exc:
+                exc.completed_through = completed_through
+                exc.failed_through = sequences[-1]
+                raise
+            encoding_seconds += time.perf_counter() - started
+            started = time.perf_counter()
+            with self._lock:
                 current()
-            if prepared:
-                self._store().upsert_rows(prepared, **scope)
-                current()
+                if delete_ids:
+                    self._store().delete_records(tuple(delete_ids), **scope)
+                    current()
+                if prepared:
+                    self._store().upsert_rows(prepared, **scope)
+                    current()
+            milvus_seconds += time.perf_counter() - started
+            completed_through = sequences[-1]
             sequences.clear()
             delete_ids.clear()
             rows.clear()
             records.clear()
             has_upsert = False
 
-        with self._lock:
-            for event in events:
-                change = self._event_change(project_id, event, index_version, catalog)
-                if change is None:
-                    continue
-                record_id, event_rows = change
-                if len(event_rows) > self.BATCH_SIZE:
-                    flush()
-                    if self.apply(project_id, event, fence=fence, index_version=index_version,
-                                  catalog=catalog, lease_is_current=lease_is_current) is False:
-                        raise ProjectionLeaseLost('Milvus projection lease was lost')
-                    continue
-                touched = {row['record_id'] for row in event_rows}
-                if record_id is not None:
-                    touched.add(record_id)
-                # Keep the order of operations on the same record, including
-                # legacy single-row envelopes and empty replacement envelopes.
-                if (records & touched or len(rows) + len(event_rows) > self.BATCH_SIZE
-                        or len(sequences) == self.BATCH_SIZE):
-                    flush()
-                records.update(touched)
-                sequences.append(int(event['seq']))
-                if record_id is not None:
-                    delete_ids.append(record_id)
-                rows.extend(event_rows)
-                has_upsert = has_upsert or event['operation'] == 'upsert'
-            flush()
+        for event in events:
+            change = self._event_change(project_id, event, index_version, catalog)
+            if change is None:
+                continue
+            record_id, event_rows = change
+            if len(event_rows) > self.BATCH_SIZE:
+                flush()
+                started = time.perf_counter()
+                try:
+                    written = self.apply(project_id, event, fence=fence, index_version=index_version,
+                                         catalog=catalog, lease_is_current=lease_is_current)
+                except ProjectionEncodingRetry as exc:
+                    exc.completed_through = completed_through
+                    exc.failed_through = int(event['seq'])
+                    raise
+                if written is False:
+                    raise ProjectionLeaseLost('Milvus projection lease was lost')
+                completed_through = int(event['seq'])
+                large_event_seconds += time.perf_counter() - started
+                continue
+            touched = {row['record_id'] for row in event_rows}
+            if record_id is not None:
+                touched.add(record_id)
+            # Keep the order of operations on the same record, including
+            # legacy single-row envelopes and empty replacement envelopes.
+            if (records & touched or len(rows) + len(event_rows) > self.BATCH_SIZE
+                    or len(sequences) == self.BATCH_SIZE):
+                flush()
+            records.update(touched)
+            sequences.append(int(event['seq']))
+            if record_id is not None:
+                delete_ids.append(record_id)
+            rows.extend(event_rows)
+            has_upsert = has_upsert or event['operation'] == 'upsert'
+        flush()
+        LOG.info('索引变更投递完成 · 事件=%d · 编码=%.1f ms · Milvus提交（含锁和校验）=%.1f ms · 大事件单独处理=%.1f ms',
+                 len(events), encoding_seconds * 1000, milvus_seconds * 1000, large_event_seconds * 1000)
         return True
 
     def index_configuration(self):
@@ -244,7 +328,9 @@ class MilvusProjectionAdapter:
 
     def preflight(self, project_id, state, inputs):
         from ..domain.search_filter_catalog import default_catalog
-        from ..domain.search_projection import build_projections
+        from ..domain.search_projection import (
+            MATERIAL_CONTEXT_CAPABILITY, build_generation_projections, supports_material_incident_contexts,
+        )
         configuration = self.index_configuration()
         if any(key in state and state[key] != value for key, value in configuration.items()):
             raise MilvusSchemaMismatch('项目构建模型已改变，需要新构建版本重新向量化')
@@ -254,42 +340,59 @@ class MilvusProjectionAdapter:
         from ..integrations.milvus_store import row_bytes
         if iter(inputs) is inputs:
             raise ValueError('构建输入需要可重复读取的 PG 快照页')
+        material_contexts = 'search_capabilities' not in state or supports_material_incident_contexts(state)
+        state['search_capabilities'] = ['attributes_v1', 'attribute_windows_v1', 'source_contexts_v1',
+                                        'entity_source_contexts_v1', 'relation_source_contexts_v1', 'entity_fact_contexts_v1']
+        if material_contexts:
+            state['search_capabilities'].append(MATERIAL_CONTEXT_CAPABILITY)
         count = 0
         for value in inputs:
-            for row in build_projections(value,catalog,index_version=state['index_version']):
+            for row in build_generation_projections(value, catalog, state):
                 if row_bytes(row) + int(self._store().dim) * 4 + 128 > 24 * 1024 * 1024:
                     raise ValueError('平铺投影单行超过 RPC 字节预算')
                 count += 1
         if self._encoder is None:
             raise RuntimeError('Milvus projection encoder is unavailable')
         state.update(catalog=catalog.to_dict(), **configuration, destination='knowledge_vectors')
-        state['search_capabilities']=['attributes_v1','attribute_windows_v1','source_contexts_v1',
-                                    'entity_source_contexts_v1','relation_source_contexts_v1','entity_fact_contexts_v1']
         # All type/capacity checks above complete before any encoder or write RPC.
         self._store().ensure_collection(project_id=project_id,
                                         index_version=state['index_version'], catalog=catalog)
-        return catalog, ProjectedRows(inputs, catalog, state['index_version'], count)
+        return catalog, ProjectedRows(inputs, catalog, state, count)
 
     # 重建按批编码、写入并登记可核验的结果，避免一次在内存中持有整套索引。
     def load_rows(self, project_id, rows, state, catalog, *, lease_is_current,
-                  receipt_page=None):
+                  receipt_page=None, remaining_rows=None, isolate_encoding_failures=False):
         def check_lease():
             if not lease_is_current():
                 raise ProjectionLeaseLost('Milvus rebuild lease was lost')
+
         indexed = 0
-        iterator = iter(rows)
+        iterator = iter(rows) if remaining_rows is None else remaining_rows
         while True:
             check_lease()
-            page = list(islice(iterator, self.BATCH_SIZE))
+            page = list(islice(iterator, UPSERT_BATCH_ROWS))
             if not page:
                 break
-            prepared = self._encode(page)
+            prepared, rejected = [], []
+            for start in range(0, len(page), self.BATCH_SIZE):
+                self._encode_isolating_failures(page[start:start + self.BATCH_SIZE],
+                    prepared, rejected, check_lease, isolate=isolate_encoding_failures)
             check_lease()
-            self._store().upsert_rows(prepared, project_id=project_id,
-                                     index_version=state['index_version'], catalog=catalog)
+            if rejected and remaining_rows is not None:
+                # A previous worker could have written this page before its PG receipt committed.
+                self._store().delete_vectors([row['vector_id'] for row, _ in rejected],
+                    project_id=project_id, index_version=state['index_version'], catalog=catalog)
+                check_lease()
+            if prepared:
+                self._store().upsert_rows(prepared, project_id=project_id,
+                                         index_version=state['index_version'], catalog=catalog)
             check_lease()
             if receipt_page is not None:
-                receipt_page(page)
+                if rejected:
+                    rejected_ids = {row['vector_id'] for row, _ in rejected}
+                    receipt_page([row for row in page if row['vector_id'] not in rejected_ids], rejected)
+                else:
+                    receipt_page(page)
             indexed += len(prepared)
         return indexed
 
@@ -300,6 +403,14 @@ class MilvusProjectionAdapter:
     def validate_subset(self,project_id,state,catalog,*,expected):
         return self._store().validate_projection_subset(expected,project_id=project_id,
             index_version=state['index_version'],catalog=catalog)
+
+    def validate_records(self, project_id, state, catalog, *, record_ids, expected):
+        return self._store().validate_projection_records(record_ids, expected, project_id=project_id,
+            index_version=state['index_version'], catalog=catalog)
+
+    def read_records(self, project_id, index_version, catalog, record_ids):
+        return self._store().projection_record_rows(record_ids, project_id=project_id,
+            index_version=index_version, catalog=catalog)
 
     def validate_count(self,project_id,state,catalog,*,expected_count):
         return self._store().validate_projection_count(expected_count,project_id=project_id,
@@ -427,6 +538,9 @@ class ProjectionWorker:
                 self._milvus_audit_positions[project_id]={'signature':(generation,sequence),
                     'after':result['after'],'count':result['authority_vectors']}
             else:self._milvus_audit_positions.pop(project_id,None)
+        except MilvusIndexesPending as pending:
+            LOG.debug('Milvus 索引正在构建，本轮对账延后 · 项目=%s · 索引=%s',
+                      project_id, ', '.join(pending.names))
         except Exception as exc:
             if current():projections.flag_audit_failure(project_id,generation,schema_version,sequence,str(exc))
             self._milvus_audit_positions.pop(project_id,None)
@@ -449,7 +563,15 @@ class ProjectionWorker:
                     cursor = self.repository.projections.cursor(project['id'], 'milvus') or {}
                     model = (cursor.get('rebuild_state') or {}).get('embedding_model')
                     adapter = self.sync.adapters['milvus']
-                    changed = model and model != adapter._encoder.identity
+                    models = getattr(self.sync, 'embedding_models', None)
+                    changed = False
+                    if models is not None:
+                        active = models.profiles.selected_id(project['id'], 'embedding')
+                        pending = models.profiles.selected_id(project['id'], 'embedding', pending=True)
+                        changed = active != pending
+                    if model and not changed:
+                        encoder = models.encoder(project['id']) if models else adapter._encoder
+                        changed = encoder is not None and model != encoder.identity
                     if state in {'not_built','requires_rebuild'} or (changed and state != 'building'):
                         self.auto_rebuild(project['id'])
                 delivered += self.drain_project(project['id'])

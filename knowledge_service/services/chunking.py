@@ -146,18 +146,12 @@ def split_source_blocks(blocks, options, return_text=False):
         if block['type'] == 'table':
             flush()
             table_rows = chunk_markdown_blocks({'blocks': [block]}, options.get('chunk_size', 1800))
-            header_length = len(' | '.join(block['payload']['headers']))
             for row in table_rows:
-                span = row['source_spans'][0]
+                # The last span maps the original content after any repeated header.
+                span = row['source_spans'][-1]
                 span['payload'].update({key:block['payload'][key] for key in ('source_locations','page_no') if key in block['payload']})
                 row['start_char'] = stream_offset + span['block_start_char']
                 row['end_char'] = stream_offset + span['block_end_char']
-                if span['payload'].get('repeated_header'):
-                    # The repeated header comes from the original header, not the row offset.
-                    row['source_spans'] = [
-                        {**span, 'chunk_end_char': header_length, 'block_start_char': 0,
-                         'block_end_char': header_length, 'payload': {'table_header': True, 'repeated_header': True}},
-                        {**span, 'chunk_start_char': header_length + 1}]
             rows.extend(table_rows)
             text_parts.append(block['normalized_text'])
             stream_offset += len(block['normalized_text']) + 2

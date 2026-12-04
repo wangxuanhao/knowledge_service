@@ -207,6 +207,52 @@ def test_library_reopens_the_current_file_progress_without_visiting_jobs(progres
     assert detail.get_by_role('button', name='重新处理', exact=True).is_hidden()
 
 
+@pytest.mark.parametrize('width', [390, 1280])
+def test_bulk_discovery_failure_preserves_the_searchable_source(progress_workbench, width):
+    page = progress_workbench.page
+    page.set_viewport_size({'width': width, 'height': 820})
+    library = page.locator('#tab-sources')
+    drawer = page.locator('#library-workspace-drawer')
+    title = '关于存量经营类目权限的通知.md'
+    model_error = '当前项目未配置大语言模型。请在「项目设置 → 模型配置」中选择模型，再重试。'
+    document = {'id': 'rule', 'metadata': {'title': title, 'source_file': title, 'status': 'ready',
+                'extraction_mode': 'documents', 'source_document_version_id': 'fixed'}}
+    batch = {'id': 'reprocess', 'status': 'completed_with_errors', 'total': 1,
+             'counts': {'needs_attention': 1}, 'settings': {'extraction_mode': 'discovery'}}
+    item = {'id': 'rule-job', 'original_name': title, 'status': 'needs_attention', 'stage': 'extraction',
+            'error_code': 'llm_not_configured', 'failed_chunk_ordinal': 0, 'public_error': model_error}
+
+    def reprocess(route):
+        assert route.request.post_data_json['document_ids'] == ['rule']
+        assert route.request.post_data_json['extraction_mode'] == 'discovery'
+        document['processing_task'] = {'batch_id': batch['id'], 'batch_item_id': item['id'],
+                                       'status': 'failed', 'extraction_mode': 'discovery'}
+        route.fulfill(status=202, json={'batch': batch, 'accepted_count': 1, 'skipped': []})
+
+    page.route('**/projects/p/sources?*', lambda r: r.fulfill(json={'documents': [document], 'total': 1}))
+    page.route('**/projects/p/documents/reprocess', reprocess)
+    page.route('**/projects/p/ingest-batches?*', lambda r: r.fulfill(json={'items': [batch]}))
+    page.route('**/projects/p/ingest-batches/reprocess/items?*',
+               lambda r: r.fulfill(json={'batch': batch, 'items': [item]}))
+    library.get_by_role('button', name='刷新', exact=True).click()
+    library.get_by_role('button', name='批量重处理', exact=True).click()
+    library.get_by_role('checkbox', name='全选本页').check()
+    library.get_by_role('button', name='配置重处理', exact=True).click()
+    page.locator('#source-batch-submit').click()
+    drawer.get_by_text(model_error, exact=True).wait_for()
+    assert drawer.get_by_text('处理失败', exact=True).is_visible()
+    assert drawer.get_by_text('失败详情 · 抽取 · 第 1 个切片', exact=True).is_visible()
+    assert drawer.get_by_role('button', name='只重试失败切片', exact=True).count() == 0
+    assert drawer.locator('.workspace-drawer-body').evaluate('(node) => node.scrollWidth <= node.clientWidth + 1')
+    drawer.get_by_role('button', name='关闭 ×', exact=True).click()
+    row = library.locator('.source-directory-row')
+    row.get_by_text('重处理失败', exact=True).wait_for()
+    assert '已入库 · 仅文档检索' in row.inner_text()
+    assert row.evaluate('(node) => node.scrollWidth <= node.clientWidth + 1')
+    library.get_by_role('button', name='批量重处理', exact=True).click()
+    assert library.get_by_role('checkbox', name='选择 ' + title).is_enabled()
+
+
 def test_regulatory_directory_matches_a_selected_article(progress_workbench):
     page = progress_workbench.page
     web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
@@ -236,9 +282,10 @@ def test_regulatory_directory_matches_a_selected_article(progress_workbench):
     page.locator('.source-item').filter(has_text='监管办法').click()
     detail = page.locator('#source-detail-drawer')
     detail.get_by_role('button', name='条款与关联', exact=True).click()
-    detail.get_by_text('逐条查看与匹配', exact=True).click()
+    detail.get_by_role('button', name='手动关联', exact=True).click()
     detail.locator('blockquote').get_by_text('自动续费前五日提醒用户。', exact=True).wait_for()
     detail.get_by_label('平台（可选）', exact=True).fill('淘宝')
+    detail.get_by_text('查找当前片段的候选', exact=True).click()
     detail.get_by_text('补充匹配要求（可选）', exact=True).click()
     detail.get_by_label('匹配要求', exact=True).fill('续费前提醒')
     detail.get_by_role('button', name='查找对应规则', exact=True).click()
@@ -286,13 +333,60 @@ def test_regulatory_tab_reuses_pending_requests_and_can_retry(progress_workbench
     detail.get_by_role('status').filter(has_text='条款读取失败').wait_for()
 
     detail.get_by_role('button', name='重试加载条款', exact=True).click()
-    detail.get_by_text('逐条查看与匹配', exact=True).click()
+    detail.get_by_role('button', name='手动关联', exact=True).click()
     detail.locator('blockquote').get_by_text(article['text'], exact=True).wait_for()
     assert (len(article_requests), len(result_requests)) == (2, 0)
     detail.get_by_text('已关联结果', exact=True).click()
     empty_results = detail.get_by_text('该资料暂无已确认的法规对照。', exact=True)
     empty_results.wait_for()
     assert (len(article_requests), len(result_requests)) == (2, 1)
+
+
+def test_manual_regulatory_link_is_usable_with_a_narrow_drawer(progress_workbench):
+    page = progress_workbench.page
+    page.set_viewport_size({'width': 430, 'height': 850})
+    web = Path(__file__).resolve().parents[2] / 'knowledge_service' / 'web'
+    page.add_style_tag(path=str(web / 'regulatory-comparison.css'))
+    page.add_script_tag(path=str(web / 'regulatory-comparison.js'))
+    root = f'**/projects/{progress_workbench.project}'
+    received = []
+    regulation = {'id': 'law', 'metadata': {'title': '监管办法', 'status': 'ready', 'material_category': 'regulatory'}}
+    article = {'chunk_version_id': 'law-1', 'article_number': '第一条', 'text': '到期五日前告知用户。'}
+    evidence = {'chunk_version_id': 'rule-1', 'document_title': '平台协议', 'text': '提前五天提醒。'}
+    page.route(root + '/sources?*', lambda route: route.fulfill(json={
+        'documents': [{'id': 'rule', 'metadata': {'title': '平台协议'}}]
+        if 'limit=12' in route.request.url else [regulation],
+        'total': 1,
+    }))
+    page.route(root + '/regulatory-comparison/articles/law', lambda route: route.fulfill(json={'items': [article]}))
+    page.route(root + '/regulatory-comparison/rule-chunks/rule', lambda route: route.fulfill(json={'items': [evidence]}))
+    page.route(root + '/regulatory-comparison/documents/law?*', lambda route: route.fulfill(json={
+        'items': [], 'next_offset': None,
+    }))
+
+    def save(route):
+        received.append(route.request.post_data_json)
+        route.fulfill(json={'status': 'confirmed'})
+
+    page.route(root + '/regulatory-comparison/manual', save)
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    page.get_by_role('button', name='条款与关联 · 监管办法').click()
+    drawer = page.locator('#regulatory-reading-drawer')
+    drawer.get_by_role('heading', name='自动匹配平台规则').wait_for()
+    drawer.get_by_role('button', name='手动关联', exact=True).click()
+    assert drawer.get_by_role('heading', name='自动匹配平台规则').is_hidden()
+    drawer.get_by_label('资料名称或关键词', exact=True).fill('平台')
+    drawer.get_by_role('button', name='查找资料', exact=True).click()
+    drawer.get_by_role('button', name='平台协议', exact=True).click()
+    drawer.get_by_text('提前五天提醒。', exact=True).last.wait_for()
+    confirm = drawer.get_by_role('button', name='确认手动关联', exact=True)
+    assert confirm.is_enabled()
+    assert drawer.get_by_label('关联依据', exact=True).count() == 0
+    confirm.click()
+    drawer.get_by_text('已保存关联', exact=False).wait_for()
+    assert received == [{'regulation_chunk_version': 'law-1', 'rule_chunk_version': 'rule-1',
+                         'platform': ''}]
+    assert drawer.locator('.workspace-drawer-body').evaluate('(body) => body.scrollWidth <= body.clientWidth + 1')
 
 
 def test_library_restores_submission_preview_progress_after_closing_the_drawer(progress_workbench):
@@ -305,8 +399,10 @@ def test_library_restores_submission_preview_progress_after_closing_the_drawer(p
     draft = {'id': 'draft', 'items': [item]}
     page.route(f'**/projects/{project}/preparations', lambda r: r.fulfill(json={'items': [draft]}))
     page.route(f'**/projects/{project}/preparations/draft', lambda r: r.fulfill(json=draft))
-    entry = page.locator('#tab-sources').get_by_role('button', name='解析进度', exact=True)
+    entry = page.locator('#tab-sources').get_by_role('button', name='处理进度', exact=True)
+    drafts = drawer.get_by_role('button', name='上传草稿与解析', exact=True)
     entry.click()
+    drafts.click()
     drawer.get_by_role('button', name='待解析规则.md · 1 份 · 1 份解析中').click()
     progress = drawer.locator('[data-preparation-step="2"] progress')
     progress.wait_for()
@@ -314,6 +410,7 @@ def test_library_restores_submission_preview_progress_after_closing_the_drawer(p
     close.click()
     item['progress']['completed'] = 6
     entry.click()
+    drafts.click()
     drawer.locator('[data-preparation-step="2"] progress[value="6"]').wait_for()
 
 
@@ -564,6 +661,66 @@ def test_zip_pdf_preview_actions_stay_outside_the_sandbox(native_workbench):
     attachment.get_by_role('button', name='关闭附件预览').click()
     assert unlinked.evaluate('element => element === document.activeElement')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+@pytest.mark.parametrize('exit_attempt', ['collapse', 'start', 'discard', 'save'])
+@pytest.mark.parametrize('editor_kind', ['bulk', 'single'])
+def test_preparation_settings_do_not_leave_hidden_edits(progress_workbench, editor_kind, exit_attempt):
+    page = progress_workbench.page
+    page.evaluate("""() => {
+      const mode = document.createElement('select');
+      mode.id = 'extraction-mode';
+      mode.add(new Option('仅文档检索', 'documents'));
+      $('ingest-mode-slot').append(mode);
+      window.readParseSettings = () => ({chunk_strategy: 'paragraph'});
+      window.IngestOntology = {refresh() {}, settings: () => ({})};
+      localStorage.setItem('kg_preparation:local:p', 'settings-draft');
+    }""")
+    item = dict(id='a', original_name='规则.md', status='staged', options={}, metadata_version=1)
+    draft = dict(id='settings-draft', items=[item], settings_version=0)
+    draft_path = '**/projects/p/preparations/settings-draft'
+    writes = []
+
+    def write(route):
+        action = route.request.url.rsplit('/', 1)[-1]
+        writes.append(action)
+        if action in ('bulk', 'a'):
+            item['metadata_version'] += 1
+        elif action == 'parse':
+            assert route.request.post_data_json['versions'] == {'a': item['metadata_version']}
+            item.update(status='completed', result_ready=True)
+        route.fulfill(json=item if action == 'a' else draft)
+
+    page.route(draft_path, lambda route: route.fulfill(json=draft))
+    for action in ('settings', 'bulk', 'items/a', 'parse'):
+        page.route(draft_path + '/' + action, write)
+    page.locator('#upload-source').click()
+    page.get_by_role('button', name='下一步：配置资料', exact=True).click()
+    toggle = page.get_by_role('button', name='批量设置所选文件' if editor_kind == 'bulk' else '设置', exact=True)
+    start = page.get_by_role('button', name='开始解析（1 份）', exact=True)
+    editor = page.locator('#preparation-settings-editor')
+    toggle.click()
+    editor.wait_for(state='visible')
+    if exit_attempt == 'collapse':
+        toggle.click()
+        editor.wait_for(state='hidden')
+        assert toggle.get_attribute('aria-expanded') == 'false'
+    elif exit_attempt in ('discard', 'save'):
+        if editor_kind == 'bulk':
+            editor.get_by_role('checkbox', name='修改平台', exact=True).check()
+        editor.get_by_label('平台范围', exact=True).select_option('all')
+        toggle.click()
+        assert editor.is_visible()
+        assert toggle.get_attribute('aria-expanded') == 'true'
+        start.click()
+        assert writes == []
+        assert editor.get_by_text('请先保存或取消当前设置。', exact=True).is_visible()
+        editor.get_by_role('button', name='保存设置' if exit_attempt == 'save' else '取消设置', exact=True).click()
+        editor.wait_for(state='hidden')
+    start.click()
+    page.get_by_role('button', name='下一步：确认处理', exact=True).wait_for()
+    save_action = 'bulk' if editor_kind == 'bulk' else 'a'
+    assert writes == ([save_action] if exit_attempt == 'save' else []) + ['settings', 'parse']
 
 
 def test_native_same_name_files_and_mixed_platform_bulk_configuration(native_workbench):

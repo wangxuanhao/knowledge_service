@@ -191,17 +191,20 @@ def merge_keyword_rankings(rankings, limit):
 
 class RetrievalEngine:
     """Rank the page scope in Milvus, then hydrate only bounded authority hits."""
+    checks_index_model = True
     MODES = frozenset({'hybrid', 'semantic', 'keyword'})
     PAGE_SCOPE = frozenset({'applicability', 'filters', 'valid_at', 'known_at',
                            'include_unknown', 'ontology_scope', 'ontology_ids',
-                           '_source_document_scope'})
+                           '_source_document_scope', 'source_material'})
     MAX_REFILLS = 4
     MAX_NATIVE_LIMIT = 512
 
-    def __init__(self, repository, encoder, milvus_store=None, *, projection_schema_versions=None):
+    def __init__(self, repository, encoder, milvus_store=None, *, projection_schema_versions=None,
+                 allow_pending_search=True):
         import threading
         self.repository, self.encoder, self.milvus = repository, encoder, milvus_store
         self.schema_version = {**PROJECTION_SCHEMA_VERSIONS, **(projection_schema_versions or {})}['milvus']
+        self.allow_pending_search = allow_pending_search
         self._index = None
         self._index_lock = threading.Lock()
 
@@ -209,15 +212,30 @@ class RetrievalEngine:
     def _current_index(self, project, expected=None):
         from ..domain.search_filter_catalog import FilterCatalog
         with self._index_lock:
-            index = self.repository.projections.search_index(project, self.schema_version)
+            projections = self.repository.projections
+            published = getattr(projections, 'published_search_index', None)
+            read_index = (published if self.allow_pending_search and expected is None and callable(published)
+                          else projections.search_index)
+            index = read_index(project, self.schema_version)
             if expected is not None and (expected.get('project_id') != project or any(
                     index[name] != expected.get(name) for name in ('index_version', 'watermark'))):
                 raise RuntimeError('问答冻结期间项目索引已变化，请重新提问')
-            if self._index is not None and any(index[name] != self._index[name]
-                    for name in ('index_version', 'watermark')):
-                raise RuntimeError('项目索引已变化，请重新检索')
+            if self._index is not None:
+                keys = ('index_version', 'embedding_model') if 'applied_seq' in index else ('index_version', 'watermark')
+                if any(index[name] != self._index[name] for name in keys):
+                    raise RuntimeError('项目索引已变化，请重新检索')
+                index = self._index
             self._index = index
         return index, FilterCatalog.from_dict(index['catalog'])
+
+    def _fence_search_hits(self, project, index, hits, message):
+        projections = self.repository.projections
+        if 'applied_seq' in index:
+            return projections.confirm_published_search_rows(project, self.schema_version, index, hits)
+        if not projections.search_index_is_current(project, index['index_version'],
+                                                   self.schema_version, index['watermark']):
+            raise RuntimeError(message)
+        return hits
 
     def _rank_current(self, project, query, mode, kinds, target, scope, pg_scope,
                       platform_match, index, catalog, vector):
@@ -234,6 +252,10 @@ class RetrievalEngine:
                 query_vector=vector, kinds=kinds, k=limit, scope=scope,
                 index_version=index['index_version'], catalog=catalog,
                 platform_match=platform_match)
+            native_count = len(hits)
+            if index.get('index_pending'):
+                hits = self.repository.projections.confirm_published_search_rows(
+                    project, self.schema_version, index, hits, require_vector=True)
             fresh = [hit for hit in hits if hit.get('vector_id',hit.get('version_id')) not in seen]
             ids = list(dict.fromkeys(hit['record_id'] for hit in fresh if hit.get('record_id')))
             if ids:
@@ -245,7 +267,7 @@ class RetrievalEngine:
             ranked=qualified_hits(self.repository,project,{**pg_scope,'_platform_match':platform_match},list(rows_by_version.values()),hits)
             if mode=='keyword':ranked=[{**row,'keyword_score':row['score']} for row in ranked]
             # 拿够目标条数，或检索端已经没有更多候选时，可以标为完成。达到尝试或数量上限仍缺额，要让调用方知道结果可能不全。
-            if len(ranked) >= target or len(hits) < limit:
+            if len(ranked) >= target or native_count < limit:
                 return ranked[:target], len(seen), True
             if limit == self.MAX_NATIVE_LIMIT:
                 break
@@ -259,7 +281,7 @@ class RetrievalEngine:
         from ..integrations.milvus_filters import compile_filter, compile_scope
         from ..repository.scoped_reads import ScopedReads
         from ..utils.filters import validate_filter
-        from .scoped_ranking import ontology_type_rows, rank_qualified
+        from .scoped_ranking import attach_material_representatives, ontology_type_rows, rank_qualified
         if retrieval_mode not in self.MODES:
             raise ValueError('retrieval_mode 必须是 hybrid、semantic 或 keyword')
         if not isinstance(query, str) or not query.strip():
@@ -306,9 +328,11 @@ class RetrievalEngine:
             hits = []
             for kinds, target in batches:
                 if target:
-                    hits.extend(ScopedReads(self.repository).ranked_keyword(project_id,
-                        {**page_scope, '_platform_match': platform_match}, expanded_query,
-                        kinds=kinds, limit=target))
+                    selected = {**page_scope, '_platform_match': platform_match}
+                    ranked = ScopedReads(self.repository).ranked_keyword(project_id, selected, expanded_query,
+                        kinds=kinds, limit=target)
+                    hits.extend(attach_material_representatives(self.repository, project_id, selected,
+                                                                kinds, ranked, 'keyword'))
             complete, candidates, backend = True, len(hits), 'postgres_history'
         else:
             if self.milvus is None or not self.milvus.available:
@@ -318,6 +342,8 @@ class RetrievalEngine:
                 raise RuntimeError('当前索引尚未包含属性，请在项目页面重新向量化')
             native_scope = dict(page_scope)
             if native_scope.pop('_source_document_scope', None) is not None:
+                qualified_batches = True
+            if native_scope.pop('source_material', None) is not None:
                 qualified_batches = True
             if current_qa:
                 native_scope.pop('known_at', None)
@@ -341,7 +367,8 @@ class RetrievalEngine:
                     raise RuntimeError('语义和混合检索需要真实语义编码模型')
                 # 索引用的模型与查询模型要相同。输出维度相等也不代表语义空间相同，否则相似度没有可靠含义。
                 if index['embedding_model'] != self.encoder.identity:
-                    raise RuntimeError('索引模型与当前编码器不同，请重新向量化当前项目')
+                    from ..integrations.milvus_store import MilvusSchemaMismatch
+                    raise MilvusSchemaMismatch('索引模型与当前编码器不同，请重新向量化当前项目')
                 vector = cached_query_vector(self.encoder, expanded_query, query_vector_cache)
             hits, candidates, complete = [], 0, True
             for kinds, target in batches:
@@ -350,9 +377,7 @@ class RetrievalEngine:
                     retrieval_mode, kinds, target, native_scope, pg_scope, platform_match, index, catalog, vector)
                 hits.extend(rows); candidates += checked; complete = complete and finished
             # 查询可能分成多路或多页。返回前再校验索引代际与水位，防止另一轮构建刚切换时交付旧代际的结果。
-            if not self.repository.projections.search_index_is_current(
-                    project_id, index['index_version'], self.schema_version, index['watermark']):
-                raise RuntimeError('检索期间项目索引已变化，请稍后重试')
+            hits = self._fence_search_hits(project_id, index, hits, '检索期间项目索引已变化，请稍后重试')
             backend = 'milvus'
         direct_hits = list(hits)
         original_hits = direct_hits
@@ -420,9 +445,14 @@ class RetrievalEngine:
             hits = [{**row, 'retrieval_channel': 'ontology_type'}
                     if (row.get('version_id') or row['id']) not in original_versions else row
                     for row in hits]
-        if (type_iris or entity_guided or compare_original) and backend == 'milvus' and not self.repository.projections.search_index_is_current(
-                project_id, index['index_version'], self.schema_version, index['watermark']):
-            raise RuntimeError('本体补召回期间项目索引已变化，请稍后重试')
+        if (type_iris or entity_guided or compare_original) and backend == 'milvus':
+            hits = self._fence_search_hits(project_id, index, hits, '本体补召回期间项目索引已变化，请稍后重试')
+        from ..domain.search_projection import supports_material_incident_contexts
+        material_index_pending = (backend == 'milvus' and page_scope.get('source_material') and
+                                  any(kind != 'chunk' for kind in channels) and
+                                  not supports_material_incident_contexts(index))
+        if material_index_pending:
+            complete = False
         result = {'hits': hits, 'candidate_count': candidates,
             'filter_stage': 'before_ranking', 'requested_mode': retrieval_mode,
             'active_mode': retrieval_mode, 'degraded': False, '_backend': backend,
@@ -437,8 +467,11 @@ class RetrievalEngine:
                                if retrieval_mode in {'keyword', 'hybrid'} else None,
             'valid_at': page_scope.get('valid_at'), 'known_at': page_scope.get('known_at'),
             'backends': {backend: {'active': True, 'hits': len(hits)}}}
+        if backend == 'milvus' and index.get('index_pending'):
+            result['index_pending'] = True
         if not complete:
-            result['incomplete_reason'] = 'authority_refill_budget'
+            result['incomplete_reason'] = ('material_source_index_refresh' if material_index_pending
+                                           else 'authority_refill_budget')
         if expansion:
             result['backends']['ontology'] = {'active': bool(type_hits or related_hits), 'hits': len(type_hits) + len(related_hits)}
             result['ontology_expansion'] = {

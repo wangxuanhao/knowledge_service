@@ -4,9 +4,10 @@ from math import isfinite
 
 from ..domain.applicability import build_scope_predicate, dimension_mode
 from ..domain.entity_identity import source_qualified
+from ..repository.material_contexts import context_key
 
 
-def qualified_hits(repository, project, scope, rows, hits):
+def qualified_hits(repository, project, scope, rows, hits, *, material_proofs=None):
     by_version = {row['version_id']: row for row in rows}
     candidates = []
     context_ids = set()
@@ -15,7 +16,7 @@ def qualified_hits(repository, project, scope, rows, hits):
         if row is None or row['id'] != hit.get('record_id'):
             continue
         candidates.append((hit, row))
-        if hit.get('support_context_id'):
+        if (material_proofs is None or row['kind'] == 'chunk') and hit.get('support_context_id'):
             context_ids.add(row['id'])
 
     # Only a candidate carrying an exact source-context key can use support.
@@ -35,7 +36,11 @@ def qualified_hits(repository, project, scope, rows, hits):
         if row['id'] in seen:continue
         context_id=hit.get('support_context_id')
         support=None
-        if context_id:
+        if material_proofs is not None and row['kind'] != 'chunk':
+            support = material_proofs.get(context_key(hit))
+            if support is None:
+                continue
+        elif context_id:
             support=next((value for value in supports.get(row['id'],[]) if value['id']==context_id
                 and value['version']==hit.get('support_context_version')),None)
             if support is None:continue
@@ -46,7 +51,8 @@ def qualified_hits(repository, project, scope, rows, hits):
         score=float(hit.get('score') or 0)
         if not isfinite(score):raise RuntimeError('Milvus 返回无效的排名分数')
         value={key:val for key,val in row.items() if key!='embedding'}
-        value.update({key:hit[key] for key in ('rrf_score','backend_ranks','match_channels') if key in hit},score=score)
+        value.update({key:hit[key] for key in ('rrf_score','backend_ranks','match_channels','matched_source_contexts')
+                      if key in hit},score=score)
         if support is not None:
             value['matched_source_context']={key:support.get(key) for key in
                 ('id','version','assertion_id','document_id','document_version_id','record_version_id',

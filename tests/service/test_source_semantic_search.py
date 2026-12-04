@@ -20,7 +20,7 @@ def setup(tmp_path, monkeypatch):
     encoder=SimpleNamespace(identity='semantic-test',semantic=True,encode=lambda texts:[[1.,0.] for _ in texts])
     service=KnowledgeService(repo,encoder)
     index={'index_version':7,'catalog':FilterCatalog(1,()).to_dict(),'embedding_model':encoder.identity,'dim':2,'watermark':1}
-    monkeypatch.setattr(type(repo.projections),'search_index',lambda *args:index)
+    monkeypatch.setattr(type(repo.projections),'search_index',lambda *args, **kwargs:index)
     monkeypatch.setattr(type(repo.projections),'search_index_is_current',lambda *args:True)
     calls=[]
     def search(project,query,**kwargs):
@@ -34,8 +34,44 @@ def setup(tmp_path, monkeypatch):
 
 
 def test_parent_scope_is_applied_before_chunk_ranking_and_summary_is_bounded(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import json
+
+    from knowledge_service.repository.page_reads import PageReads
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+    from knowledge_service.utils.filters import encode_filter_json
+
     repo,p,rows,explorer,calls=setup(tmp_path, monkeypatch)
+    run = repo.create_ingest_run(p, 'a', rows['a']['version_id'])
+    repo.update_ingest_run(p, run['id'], run['version'], status='interrupted')
+    interrupted = repo.put_record(p, {'id': 'unfinished', 'kind': 'chunk', 'source_id': 'a',
+        'text': 'unfinished', 'metadata': {'run_id': run['id']}})
+    rows['unfinished'] = {**interrupted, 'score': 1.0}
     scope={'filters':{'field':'metadata.region','op':'eq','value':'east'}}
+    full_chunk_reads, summary_reads, chunk_text_reads = [], [], []
+    original_by_ids = ScopedReads.by_ids
+    original_summaries = PageReads.source_summaries
+    original_execute = SqliteishConnection.execute
+
+    def by_ids(reader, project, selected, ids, **kwargs):
+        if kwargs.get('kinds') == ['chunk']:
+            full_chunk_reads.extend(ids)
+        return original_by_ids(reader, project, selected, ids, **kwargs)
+
+    def summaries(reader, project, selected, ids, **kwargs):
+        if not kwargs.get('headers_only'):
+            summary_reads.extend(ids)
+        return original_summaries(reader, project, selected, ids, **kwargs)
+
+    def execute(database, statement, params=(), **kwargs):
+        if ' AS chunk_text' in statement:
+            chunk_text_reads.extend(params[-1])
+        return original_execute(database, statement, params, **kwargs)
+
+    monkeypatch.setattr(ScopedReads, 'by_ids', by_ids)
+    monkeypatch.setattr(PageReads, 'source_summaries', summaries)
+    monkeypatch.setattr(SqliteishConnection, 'execute', execute)
     result=explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1)
     assert [d['id'] for d in result['documents']]==['a']
     assert result['documents'][0]['match']['chunk_id']=='a2'
@@ -45,9 +81,20 @@ def test_parent_scope_is_applied_before_chunk_ranking_and_summary_is_bounded(tmp
     assert result['total']==2 and result['matched_chunk_count']==3
     assert result['total_is_exact'] is False and result['result_limit']==100 and result['complete']
     assert all(call['kinds']==['chunk'] and '_source_document_scope' not in call['scope'] for call in calls)
+    assert all('text' not in call['lexical_outputs'] for call in calls)
     assert set(calls[0]['eligible_version_ids'])=={rows[x]['version_id'] for x in ('a1','a2','b1')}
+    assert not full_chunk_reads
+    assert summary_reads == ['a']
+    assert chunk_text_reads == [rows['a2']['version_id']]
     second=explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1,cursor=result['next_cursor'])
     assert second['documents'][0]['id']=='b'
+    legacy_identity=[p,scope,'meaning','semantic',repo.projections.search_index(), 'all',
+        [(d['id'],d['version_id'],d['match']) for d in result['documents']+second['documents']],
+        [(id,rows[id]['version_id'],rows[id]['score']) for id in ('a2','a1','b1')]]
+    legacy_fingerprint=hashlib.sha256(encode_filter_json(legacy_identity).encode()).hexdigest()
+    legacy_cursor=base64.urlsafe_b64encode(json.dumps({'fingerprint':legacy_fingerprint,'offset':1}).encode()).decode()
+    assert explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1,
+        cursor=legacy_cursor)['documents']==second['documents']
     failed=explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',state='failed')
     assert failed['total']==1 and failed['counts']['all']==2
     with pytest.raises(ValueError,match='游标'):
@@ -62,6 +109,27 @@ def test_parent_id_gate_qualifies_document_id_instead_of_chunk_id(tmp_path, monk
     result=explorer.sources(p,{'filters':{'field':'id','op':'eq','value':'a'}},query='meaning',retrieval_mode='semantic')
     assert [d['id'] for d in result['documents']]==['a']
     assert set(calls[0]['eligible_version_ids'])=={rows[x]['version_id'] for x in ('a1','a2')}
+
+
+@pytest.mark.parametrize('mode', ['keyword', 'semantic', 'hybrid'])
+def test_regulatory_multi_select_qualifies_parent_documents(tmp_path, monkeypatch, mode):
+    repo, project, rows, explorer, calls = setup(tmp_path, monkeypatch)
+    for doc_id, category, kind, issuer in [
+        ('a', 'regulatory', 'law', '甲机关'), ('b', 'regulatory', 'standard', '乙机关'),
+        ('c', 'platform_rule', 'standard', '乙机关'),
+    ]:
+        repo.put_record(project, {'id': doc_id, 'kind': 'document', 'text': '统一检索',
+            'metadata': {'material_category': category, 'regulatory_type': kind, 'regulatory_issuer': issuer}},
+            expected_version=1)
+    filters = {'and': [
+        {'field': 'metadata.material_category', 'op': 'eq', 'value': 'regulatory'},
+        {'field': 'metadata.regulatory_type', 'op': 'in', 'value': ['law', 'standard']},
+        {'field': 'metadata.regulatory_issuer', 'op': 'in', 'value': ['乙机关', '丙机关']},
+    ]}
+    result = explorer.sources(project, {'filters': filters}, query='统一检索', retrieval_mode=mode)
+    assert [doc['id'] for doc in result['documents']] == ['b']
+    if mode != 'keyword':
+        assert calls and all(call['eligible_version_ids'] == [rows['b1']['version_id']] for call in calls)
 
 
 def test_empty_and_point_queries_use_directory_but_nonempty_failure_is_explicit(tmp_path, monkeypatch):

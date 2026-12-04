@@ -12,6 +12,7 @@ from .core import _json
 
 
 ASSERTION_READ_BATCH_SIZE = 1000
+SCOPE_REVIEW_PREFIX = 'assertion-scope-review:'
 
 
 class AssertionStore:
@@ -226,6 +227,12 @@ class AssertionStore:
         allowed = reprocess and old_status == 'rejected' and status == 'pending'
         if not allowed and status not in ALLOWED_TRANSITIONS[old_status]:
             raise ValueError(f'无效的断言状态转换：{old_status} -> {status}')
+        if status == 'accepted' and current.get('document_id'):
+            scope_review = self._db.execute("""SELECT 1 FROM artifacts
+                WHERE project_id=? AND kind='assertion_scope_review' AND id=?""",
+                (project_id, SCOPE_REVIEW_PREFIX + project_id + ':' + assertion_id)).fetchone()
+            if scope_review:
+                raise ValueError('该断言持有更正前的资料范围，请按当前资料重新处理并核对新结果')
         canonical = current['canonical_record_id'] if canonical_record_id is None else canonical_record_id
         if status == 'accepted' and not canonical:
             raise ValueError('接受的断言必须关联规范记录')

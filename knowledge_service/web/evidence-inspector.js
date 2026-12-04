@@ -59,6 +59,11 @@
     const frozen=frozenSourceDocument(excerpt);if(frozen)openSource(frozen);
   };
   function localTime(value){return window.DisplayTime.format(value,'未记录');}
+  function sourceMaterialText(doc){
+    const fields=window.ScopeFields;
+    return [fields?.materialCategories[doc.material_category],fields?.regulatoryTypes[doc.regulatory_type],
+      doc.regulatory_issuer].filter(Boolean).join(' · ');
+  }
   const typeHint=type=>{const primary=labelOf(type),local=term(type);return primary===local?esc(primary):`${esc(primary)} <span class="subtle">${esc(local)}</span>`;};
   window.renderEvidenceInspector=async(row,options,{scope:fixedScope}={})=>{
     attributePanel?.dispose();attributePanel=null;
@@ -162,7 +167,7 @@
       if(timeSource==='未知'&&row.version_id&&result.record_version_id===row.version_id&&result.effective_time_source){
         $('inspector-time-source').textContent=temporal.provenance({metadata:{effective_time_source:result.effective_time_source}});
       }
-      $('inspector-source-list').innerHTML=result.documents.length?result.documents.map((doc,i)=>`<article class="source-evidence-card"><strong>${esc(doc.title)}</strong><small>来源修订 r${doc.version} · ${esc({exact:'精确证据位置',recovered_in_chunk:'历史切片内恢复定位',chunk:'仅保存切片级位置',offset:'记录偏移定位',passage:'证据文本匹配',text:'名称 / 内容匹配',unlocated:'历史来源无法定位'}[doc.mode])}</small><blockquote>${esc(doc.preview||'原文内容未保存')}</blockquote><button data-source-evidence="${i}">${doc.source_location?.document_version_id?'在原文中打开 ↗':doc.highlight?'查看原文并定位 ↗':'查看来源文档 ↗'}</button></article>`).join(''):`<p class="evidence-empty">${esc(result.message)}</p>`;
+      $('inspector-source-list').innerHTML=result.documents.length?result.documents.map((doc,i)=>`<article class="source-evidence-card"><strong>${esc(doc.title)}</strong>${sourceMaterialText(doc)?'<small>'+esc(sourceMaterialText(doc))+'</small>':''}<small>来源修订 r${doc.version} · ${esc({exact:'精确证据位置',recovered_in_chunk:'历史切片内恢复定位',chunk:'仅保存切片级位置',offset:'记录偏移定位',passage:'证据文本匹配',text:'名称 / 内容匹配',unlocated:'历史来源无法定位'}[doc.mode])}</small><blockquote>${esc(doc.preview||'原文内容未保存')}</blockquote><button data-source-evidence="${i}">${doc.source_location?.document_version_id?'在原文中打开 ↗':doc.highlight?'查看原文并定位 ↗':'查看来源文档 ↗'}</button></article>`).join(''):`<p class="evidence-empty">${esc(result.message)}</p>`;
       host.querySelectorAll('[data-source-evidence]').forEach(b=>b.onclick=()=>openSource(result.documents[Number(b.dataset.sourceEvidence)],row.kind==='entity'?row.text:null));
     }catch(e){if(accepts()&&$('inspector-source-list'))$('inspector-source-list').textContent='来源读取失败：'+e.message;}
   };

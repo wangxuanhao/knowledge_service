@@ -3,7 +3,11 @@
   const root = $('projects-root');
   if(!root) return;
   let projectsCache = [];
+  let projectStats = new Map();
   let renderEpoch = 0;
+  let entryEpoch = 0;
+  document.addEventListener('workspace:page-changed',()=>{entryEpoch++;});
+  $('project').addEventListener('change',()=>{entryEpoch++;});
 
   /* ---- custom modal (overlay + panel), ESC and click-outside close ---- */
   function openModal({title, body, footer}){
@@ -64,27 +68,35 @@
   }
 
   /* ---- project card ---- */
+  function statsCounts(counts={},placeholder='待获取'){
+    return [
+      ['文档','documents','document'], ['实体','entities','entity'],
+      ['关系','relations','relation'], ['片段','chunks','chunk'],
+    ].map(([label,plural,singular])=>
+      `<div class="project-count"><strong>${esc(counts[plural] ?? counts[singular] ?? placeholder)}</strong><span>${label}</span></div>`
+    ).join('');
+  }
+
+  function publicationStatus(value,fallback){
+    if(!Number.isInteger(value))return fallback;
+    return value?'本体已发布 · '+value+' 个发布快照':'尚未发布本体';
+  }
+
   function projectCard(p){
     const isCurrent = p.id === current;
-    const counts = p.counts || {};
     return `
-      <article class="project-card ${isCurrent ? 'current' : ''}">
+      <article class="project-card ${isCurrent ? 'current' : ''}" data-project-id="${esc(p.id)}">
         <div class="project-card-head">
           <h3>${esc(p.name)}</h3>
           ${isCurrent ? '<span class="project-current-badge">当前项目</span>' : ''}
         </div>
-        <p class="project-created">创建于 ${esc(window.DisplayTime.format(p.created_at))} · ${Number.isInteger(p.ontology_publications)?(p.ontology_publications?'本体已发布 · '+p.ontology_publications+' 个发布快照':'尚未发布本体'):'前往本体建模层查看发布状态'}</p>
+        <p class="project-created">创建于 ${esc(window.DisplayTime.format(p.created_at))} · <span class="project-publication">正在读取统计…</span></p>
         <p class="project-id" title="项目 ID：接口路径、日志、向量库分区都用它定位">
           <span>项目 ID</span>
           <code>${esc(p.id)}</code>
           <button type="button" class="project-id-copy" data-copy-id="${esc(p.id)}" aria-label="复制项目 ID">复制</button>
         </p>
-        <div class="project-counts">
-          <div class="project-count"><strong>${counts.documents ?? counts.document ?? '待获取'}</strong><span>文档</span></div>
-          <div class="project-count"><strong>${counts.entities ?? counts.entity ?? '待获取'}</strong><span>实体</span></div>
-          <div class="project-count"><strong>${counts.relations ?? counts.relation ?? '待获取'}</strong><span>关系</span></div>
-          <div class="project-count"><strong>${counts.chunks ?? counts.chunk ?? '待获取'}</strong><span>片段</span></div>
-        </div>
+        <div class="project-counts">${statsCounts()}</div>
         <div class="project-actions">
           <button data-switch="${esc(p.id)}">进入项目</button>
           <button data-rename="${esc(p.id)}" class="secondary">设置</button>
@@ -94,27 +106,41 @@
   }
 
   /* ---- actions ---- */
+  function selectProject(id){
+    const select=$('project');
+    select.value=id;
+    select.dispatchEvent(new Event('change'));
+  }
+
   async function switchProject(id){
+    const entry=++entryEpoch;
+    const ownsSession=window.Auth?.scopeCacheOwner?.();
     try{
-      await projects();
-      $('project').value = id;
-      $('project').dispatchEvent(new Event('change'));
-      const chosen=projectsCache.find(item=>item.id===id);window.KnowledgeTabs.open((chosen?.counts?.documents||0)>0?'qa':'sources');
+      const counts=projectStats.get(id)?.counts;
+      const documents=counts?.documents ?? counts?.document;
+      const hasDocuments=Number.isInteger(documents)
+        ? documents>0
+        : (await api('/api/projects/'+encodeURIComponent(id)+'?include_has_documents=true',undefined,'GET')).has_documents;
+      if(entry!==entryEpoch||ownsSession?.()===false)return;
+      selectProject(id);
+      window.KnowledgeTabs.open(hasDocuments?'qa':'sources');
     }catch(e){
-      status(e.message, true);
+      if(entry===entryEpoch&&ownsSession?.()!==false)status(e.message, true);
     }
   }
 
   function openRename(id){
     const project = projectsCache.find(p => p.id === id);
     if(!project) return;
+    const previous = document.activeElement;
     const {overlay, close, feedback} = openModal({
       title: '项目设置',
       body: `
         <label>项目名称<input id="projects-rename-input" maxlength="200"></label>
         <p class="subtle">处理方式在每次上传时选择。</p>
         <div class="project-settings-links">
-          <button id="project-index-config" class="secondary">项目向量化</button>
+          <button id="project-model-config" class="secondary">模型配置</button>
+          <button id="project-index-config" class="secondary">检索索引</button>
           <button id="project-overview" class="secondary">项目概览</button>
           <button id="project-backup" class="secondary">知识备份</button>
           <button id="project-remove" class="danger">删除项目…</button>
@@ -122,9 +148,17 @@
       footer: `<button id="projects-rename-confirm">保存</button><button class="secondary" id="projects-rename-cancel">取消</button>`
     });
     const field = overlay.querySelector('#projects-rename-input');
+    overlay.querySelector('#project-model-config').onclick=()=>{close();window.ProjectModelConfig.open(id,project.name,previous);};
     overlay.querySelector('#project-index-config').onclick=()=>{close();window.ProjectVectorIndex.open(id).catch(e=>status(e.message,true));};
     overlay.querySelector('#project-remove').onclick=()=>{close();openDelete(id);};
-    for(const [button,view] of [['project-overview','overview'],['project-backup','snapshots']])overlay.querySelector('#'+button).onclick=async()=>{await projects();$('project').value=id;$('project').dispatchEvent(new Event('change'));close();window.RuntimeView.show(view,{load:false});window.KnowledgeTabs.open('runtime');};
+    for(const [button,view] of [['project-overview','overview'],['project-backup','snapshots']]){
+      overlay.querySelector('#'+button).onclick=()=>{
+        selectProject(id);
+        close();
+        window.RuntimeView.show(view,{load:false});
+        window.KnowledgeTabs.open('runtime');
+      };
+    }
     field.value = project.name;
     field.focus();
     field.select();
@@ -137,7 +171,7 @@
       feedback('处理中…');
       try{
         await api('/api/projects/' + encodeURIComponent(id), {name}, 'PUT');
-        await projects();
+        await projects({refresh:true});
         status('项目已重命名：' + name);
         close();
         await renderProjects();
@@ -172,7 +206,7 @@
       status('处理中…');
       try{
         const r = await api('/api/projects/' + encodeURIComponent(id) + '?defer_cleanup=true', undefined, 'DELETE');
-        await projects();
+        await projects({refresh:true});
         if(current === id){
           window.WorkspaceContext?.store.removeProject(id);
           try{localStorage.removeItem('kg_qa_v1_'+id);sessionStorage.removeItem('knowledge-project');}catch{}
@@ -201,7 +235,7 @@
       title: '创建项目',
       body: `
         <label>项目名称<input id="create-name" maxlength="200" placeholder="新项目名称"></label>
-        <p class="subtle">先创建空项目，再添加文件。处理时可选仅文档、按已有本体抽取或开放发现。</p>`,
+        <p class="subtle">新项目默认使用本地 OCR、向量化和语音转写。大语言模型可在项目设置中配置。</p>`,
       footer: `<button id="create-project">创建</button><button class="secondary" id="cancel-project">取消</button>`
     });
     const nameField = overlay.querySelector('#create-name');
@@ -215,9 +249,8 @@
       feedback('处理中…');
       try{
         const p = await api('/api/projects', window.WorkspaceContext.projectPayload(name));
-        await projects();
-        $('project').value = p.id;
-        $('project').dispatchEvent(new Event('change'));
+        await projects({refresh:true});
+        selectProject(p.id);
         status('项目已创建：' + name);
         close();
         window.KnowledgeTabs.open('sources');
@@ -229,23 +262,42 @@
   }
 
   /* ---- render ---- */
+  async function hydrateProjectStats(epoch,ownsSession){
+    let result;
+    let fallback='前往本体建模层查看发布状态';
+    try{
+      result=await api('/api/projects',undefined,'GET');
+    }catch{
+      fallback='统计读取失败，重新打开项目管理可重试';
+    }
+    if(epoch!==renderEpoch||ownsSession?.()===false)return;
+    projectStats=new Map((result?.projects||[]).map(project=>[project.id,project]));
+    for(const card of root.querySelectorAll('.project-card')){
+      const stats=projectStats.get(card.dataset.projectId);
+      card.querySelector('.project-publication').textContent=publicationStatus(stats?.ontology_publications,fallback);
+      card.querySelector('.project-counts').innerHTML=statsCounts(stats?.counts || {},'—');
+    }
+  }
+
   async function renderProjects(){
     const epoch = ++renderEpoch;
+    let ownsSession;
     try{
       await (window.Auth&&window.Auth.whenReady?window.Auth.whenReady():Promise.resolve());
       if(epoch !== renderEpoch) return;
-      const result = await api('/api/projects', undefined, 'GET');
-      if(epoch !== renderEpoch) return;
-      projectsCache = result.projects || [];
-      const projects = projectsCache;
+      ownsSession=window.Auth?.scopeCacheOwner?.();
+      const rows = await projects();
+      if(epoch !== renderEpoch||ownsSession?.()===false) return;
+      projectsCache = rows;
+      projectStats = new Map();
       root.innerHTML = `
         <div class="projects-header">
-          <h2>项目列表 <small id="projects-visible-count" aria-live="polite">${projects.length}</small></h2>
+          <h2>项目列表 <small id="projects-visible-count" aria-live="polite">${rows.length}</small></h2>
           <input id="projects-find" type="search" placeholder="查找项目名称" aria-label="查找项目">
           <button id="new-project">＋ 创建项目</button>
         </div>
-        ${projects.length
-          ? `<div class="projects-grid">${projects.map(projectCard).join('')}</div><p class="projects-empty" id="projects-no-matches" hidden>没有符合名称的项目</p>`
+        ${rows.length
+          ? `<div class="projects-grid">${rows.map(projectCard).join('')}</div><p class="projects-empty" id="projects-no-matches" hidden>没有符合名称的项目</p>`
           : `<div class="projects-empty"><div class="projects-empty-icon">📂</div><div class="projects-empty-title">暂无项目</div><div class="projects-empty-text">点击“＋ 创建项目”创建第一个知识项目</div></div>`}
       `;
       $('new-project').onclick = openCreate;
@@ -256,20 +308,20 @@
           card.hidden=!card.querySelector('h3').textContent.toLowerCase().includes(query);
           if(!card.hidden)visible++;
         }
-        $('projects-visible-count').textContent=query?visible+' / '+projects.length:String(projects.length);
-        if(projects.length)$('projects-no-matches').hidden=visible>0;
+        $('projects-visible-count').textContent=query?visible+' / '+rows.length:String(rows.length);
+        if(rows.length)$('projects-no-matches').hidden=visible>0;
       };
       root.querySelectorAll('[data-switch]').forEach(b=>b.onclick=()=>switchProject(b.dataset.switch));
       root.querySelectorAll('[data-rename]').forEach(b=>b.onclick=()=>openRename(b.dataset.rename));
       root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>openDelete(b.dataset.delete));
       root.querySelectorAll('[data-copy-id]').forEach(b=>b.onclick=()=>copyProjectId(b));
+      if(rows.length)void hydrateProjectStats(epoch,ownsSession);
     }catch(e){
-      if(epoch !== renderEpoch) return;
+      if(epoch !== renderEpoch||ownsSession?.()===false) return;
       root.innerHTML = `<div class="panel"><p class="subtle">加载项目列表失败：${esc(e.message)}</p></div>`;
     }
   }
 
-  // Navigation owns project-card reads. The shared project selector has its own
-  // startup inventory; a hidden management page must not request it again.
+  // The picker and cards use the same directory. Statistics load on this page only.
   window.ProjectsView={refresh:renderProjects,create:openCreate};
 })();

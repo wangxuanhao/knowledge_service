@@ -105,6 +105,38 @@ def test_formal_write_plan_rechecks_ontology_snapshot_before_execution(tmp_path)
         repo.get_record(project_id, 'planned-person')
 
 
+def test_document_only_ingest_uses_scoped_write_checks_and_fences_replaced_chunks(tmp_path, monkeypatch):
+    repo, service, project_id = _system(tmp_path)
+    service.write(project_id, [{'id': 'unrelated', 'kind': 'entity', 'type': 'Person', 'text': 'Unrelated'}])
+
+    def full_snapshot(project):
+        pytest.fail(f'document completion scanned the whole project: {project}')
+
+    monkeypatch.setattr(repo, '_formal_write_snapshot_data', full_snapshot)
+    result = service.ingest(project_id, {
+        'title': '平台规则', 'text': '正文适用条款。' * 100, 'extraction_mode': 'documents',
+        'chunk_size': 300, 'chunk_overlap': 0,
+    })
+    document = result['document']
+    assert result['status'] == 'completed' and len(result['records']) > 1
+    assert all(chunk['source_id'] == document['id'] for chunk in result['records'])
+    assert repo.get_record(project_id, 'unrelated')['text'] == 'Unrelated'
+    chunk = repo.get_record(project_id, result['records'][0]['id'])
+    document = repo.get_record(project_id, document['id'])
+    completion = {key: value for key, value in document.items() if key in RecordWrite.model_fields}
+    changed_chunk = {key: value for key, value in chunk.items() if key in RecordWrite.model_fields}
+    changed_chunk['text'] = '并发提交的切片'
+    repo.put_record(project_id, changed_chunk, expected_version=chunk['version'])
+
+    with pytest.raises(ValueError, match='版本冲突'):
+        service.write(project_id, [{**changed_chunk, 'text': '过期任务的切片'}],
+                      operation='extract', completion=(completion, document['version']),
+                      expected_versions={chunk['id']: chunk['version']})
+
+    assert repo.get_record(project_id, chunk['id'])['text'] == '并发提交的切片'
+    assert repo.get_record(project_id, document['id'])['version_id'] == document['version_id']
+
+
 def test_new_facts_reject_deprecated_terms_but_old_version_records_remain_valid(tmp_path):
     repo, service, project_id = _system(tmp_path)
     old = repo.get_ontology(project_id)

@@ -450,3 +450,62 @@ def test_pdf_ocr_focus_uses_original_page_without_duplicate_scan(browser):
     assert marker.evaluate('e=>e.style.height')=='10%'
     assert page.locator('.source-reader-body figure.source-reader-image').count()==0
     page.close()
+
+
+def test_reader_shows_regulatory_comparison_in_the_source_view(browser):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    calls = []
+    evidence = {
+        'document_title': 'Related regulation',
+        'source_version_id': 'related-v2',
+        'text': 'Advance notice required',
+    }
+
+    def respond(route):
+        path = route.request.url.split('http://reader.test', 1)[1]
+        if '/regulatory-comparison/' in path:
+            calls.append(path)
+            route.fulfill(json={'items': [{'status': 'confirmed', 'regulation': evidence}],
+                                'next_offset': None})
+        elif path.endswith('/rendered'):
+            text = evidence['text'] if '/related-v2/' in path else 'Current document text'
+            route.fulfill(content_type='text/html', body=f'<p>{text}</p>')
+        elif '/source-documents/' in path:
+            version = path.rsplit('/', 1)[-1]
+            route.fulfill(json=dict(document_id='rule', original_name=version + '.md',
+                                    version=1, sha256='fixed', blocks=[], assets=[], chunks=[]))
+        else:
+            route.fulfill(content_type='text/html', body='<body></body>')
+
+    page.route('http://reader.test/**', respond)
+    page.goto('http://reader.test/')
+    page.evaluate("""() => {
+        window.current = 'p';
+        window.api = async (path, body, method) => (await fetch(path, {method})).json();
+    }""")
+    for asset in ('workspace-drawers.js', 'source-content.js', 'source-reader.js', 'regulatory-comparison.js'):
+        page.add_script_tag(path=str(WEB / asset))
+    page.evaluate("SourceReader.open({projectId:'p', versionId:'rule-v1'})")
+    reader = page.get_by_role('dialog', name='rule-v1.md')
+    body = reader.locator('.source-reader-body')
+    reading = reader.get_by_role('button', name='阅读视图', exact=True)
+    compare = reader.get_by_role('button', name='法规对照', exact=True)
+
+    compare.click()
+    assert compare.get_attribute('aria-pressed') == 'true'
+    assert reading.get_attribute('aria-pressed') == 'false'
+    body.get_by_text(evidence['text'], exact=True).wait_for()
+    assert page.get_by_role('dialog').count() == 1
+    assert calls == ['/api/projects/p/regulatory-comparison/documents/rule?source_version=rule-v1&offset=0']
+
+    reading.click()
+    body.get_by_text('Current document text', exact=True).wait_for()
+    assert compare.get_attribute('aria-pressed') == 'false'
+
+    compare.click()
+    body.get_by_role('button', name='在原文中定位').click()
+    related_reader = page.get_by_role('dialog', name='related-v2.md')
+    related_reader.get_by_text(evidence['text'], exact=True).wait_for()
+    assert related_reader.get_by_role('button', name='阅读视图').get_attribute('aria-pressed') == 'true'
+    page.close()

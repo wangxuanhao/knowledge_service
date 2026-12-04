@@ -1,6 +1,13 @@
 /* 索引覆盖统计与项目状态使用不同展示容器，紧凑页面可共用同一状态组件。 */
 .search-index-counts{display:grid;grid-template-columns:minmax(80px,1fr) minmax(0,2fr);gap:10px 16px;padding:16px;background:var(--ks-surface-soft,#f3f7f7);border-radius:8px}
 .search-index-counts dt{font-weight:600}.search-index-counts dd{margin:0;overflow-wrap:anywhere}.search-index-dialog progress{width:100%;height:8px;accent-color:var(--ks-accent,#0e7c7b)}
+.search-index-check{display:grid;gap:12px;margin:18px 0 4px;padding:16px;border:1px solid var(--ks-line,#d5e4e4);border-radius:8px}
+.search-index-check h4,.search-index-check p{margin:0}
+.search-index-check-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.search-index-check-fields label{display:flex;flex-direction:column;gap:6px}
+.search-index-check[hidden],.search-index-check [hidden]{display:none}
+.search-index-check-actions{display:flex;gap:8px;flex-wrap:wrap}
+.search-index-check ul{margin:8px 0 0;padding-inline-start:20px;overflow-wrap:anywhere}
 .project-vector-status{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;min-width:0;font-size:12px}
 .project-vector-status[hidden]{display:none}
 #tab-search[data-retrieval-mode="community"] .project-vector-status{display:none}

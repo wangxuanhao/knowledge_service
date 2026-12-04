@@ -1,18 +1,92 @@
 // 编辑条件先更新草稿，页面发请求时只读取已经应用的条件。
 /* The existing condition builder edits a draft; requests only read the store. */
 (()=>{
-  const context=window.WorkspaceContext,store=context.store,get=id=>document.getElementById(id);
+  const context=window.WorkspaceContext,get=id=>document.getElementById(id);
   get('ingest-back-sources').onclick=()=>window.KnowledgeTabs.open('sources');
   get('ingest-open-jobs').onclick=()=>showRuntimeView('jobs');
   const panel=get('scope'),details=get('cb-details');let trigger=null;
   const dimensions=['platforms','businesses','audiences'],vocabularyLookup=context.createLookup();
+  const materialSource=get('scope-material-category'),typePicker=get('scope-material-type');
+  const issuerPicker=get('scope-material-issuer'),issuerInput=get('scope-issuer-query');
+  const issuerLookup=context.createLookup();
   let vocabulary={},vocabularyRequest=0,vocabularyStatus='';
+  let types=new Set(),issuers=new Set(),issuerValues=[],issuerRequest=0,issuerTimer=null;
+  const category=()=>context.page==='sources'?context.sourceCategory():context.page==='search'?materialSource.value:'';
+  const materialValue=()=>category()?{category:category(),
+    ...(category()==='regulatory'?{types:[...types],issuers:[...issuers]}:{})}:undefined;
+  function option(value,label,values){
+    const row=document.createElement('label'),box=document.createElement('input');
+    box.type='checkbox';box.value=value;box.checked=values.has(value);
+    row.append(box,label);return row;
+  }
+  function materialSummary(){
+    const typeLabels=[...types].map(value=>window.ScopeFields.regulatoryTypes[value]||value);
+    for(const [control,values] of [[typePicker,typeLabels],[issuerPicker,[...issuers]]]){
+      const summary=control.querySelector('summary span');
+      summary.textContent=values.join('、')||'不限';summary.title=values.join('、');
+    }
+  }
+  function renderIssuers(){
+    const options=get('scope-issuer-options');
+    const values=new Set([...issuers,...issuerValues]);
+    options.replaceChildren(...[...values].map(value=>{
+      const row=option(value,value,issuers);
+      row.firstChild.disabled=issuers.size>=100&&!issuers.has(value);
+      return row;
+    }));
+    materialSummary();
+  }
+  async function loadIssuers(){
+    if(!current||!details.open||!issuerPicker.open||category()!=='regulatory')return;
+    const project=current,revision=++issuerRequest,q=issuerInput.value.trim();
+    const knownAt=context.read(project).known_at||null;
+    const active=()=>revision===issuerRequest&&project===current&&details.open&&issuerPicker.open&&category()==='regulatory';
+    const status=get('scope-issuer-status');
+    status.textContent='正在读取发布机关…';
+    try{
+      const params=new URLSearchParams({field:'regulatory_issuer',q});
+      const key=JSON.stringify([project,knownAt,q]);
+      const result=await issuerLookup.read(key,()=>api(endpoint('/metadata/facets?'+params),{known_at:knownAt}));
+      if(!active()||issuerLookup.peek(key)!==result)return;
+      if(!Array.isArray(result?.values))throw Error('发布机关选项暂不可用');
+      issuerValues=result.values;
+      status.textContent=result.has_more?'显示前 50 项，可输入关键词缩小范围。':
+        issuerValues.length?'':q?'没有匹配的发布机关':'当前项目暂无发布机关';
+    }catch{
+      if(!active())return;
+      issuerValues=[];
+      status.textContent='发布机关读取失败，请修改搜索词或重新展开。';
+    }
+    renderIssuers();
+  }
+  function renderMaterial(){
+    get('scope-material-source').hidden=context.page!=='search';
+    get('scope-material-fields').hidden=category()!=='regulatory';
+    get('scope-applicability').open=category()!=='regulatory'&&
+      (context.page!=='search'||category()==='platform_rule'||get('scope-purpose').value!=='graph');
+    if(category()==='regulatory'){
+      const options=typePicker.querySelector('.scope-choice-options');
+      options.replaceChildren(...Object.entries(window.ScopeFields.regulatoryTypes)
+        .map(([value,label])=>option(value,label,types)));
+      renderIssuers();
+    }
+  }
+  function restoreMaterial(){
+    const material=context.material(current);
+    materialSource.value=context.page==='search'?material?.category||'':'';
+    types=new Set(material?.types||[]);issuers=new Set(material?.issuers||[]);issuerValues=[];
+    issuerRequest++;
+    if(issuerTimer!==null)clearTimeout(issuerTimer);
+    issuerTimer=null;issuerInput.value='';
+    typePicker.open=issuerPicker.open=false;
+    renderMaterial();
+  }
   const picker=name=>get('query-'+name);
   const selected=name=>Array.from(picker(name)?.querySelectorAll?.('input:checked')||[],input=>input.value);
   function updatePicker(name){
     const label=picker(name)?.querySelector?.('summary span');
     if(!label)return;
-    const values=selected(name).map(value=>value||'未填写');
+    const values=selected(name).map(value=>value||'待确认');
     label.textContent=values.join('、')||'不限';
     label.title=values.join('、');
   }
@@ -28,7 +102,7 @@
         const label=document.createElement('label'),input=document.createElement('input');
         input.type='checkbox';input.value=value;input.checked=value?checked.has(value):!!includesUnfilled;
         input.disabled=!current;
-        label.append(input,value||'未填写');options.append(label);
+        label.append(input,value||'待确认');options.append(label);
       }
       if(vocabularyStatus||!values.size){
         const message=document.createElement('small');message.textContent=vocabularyStatus||'当前项目没有已填写的值';options.append(message);
@@ -91,10 +165,12 @@
     panel.classList.toggle('hidden',!allowed);details.open=false;
     const purpose=get('scope-purpose-controls');if(purpose)purpose.hidden=page!=='search';
     const shared=page==='search'||page==='qa';
-    get('scope-heading').textContent=shared?'检索与问答范围':'资料筛选';
+    const selectedGraph=page==='search'&&get('scope-purpose').value==='graph';
+    get('scope-heading').textContent=selectedGraph?'图谱筛选':shared?'检索与问答范围':'资料筛选';
     get('scope-applicability-help').textContent=shared?'从当前项目的已有值中多选。应用后，检索与问答共用这些条件。':'从当前项目的已有值中选择，可多选。';
     if(allowed&&!window.GraphWorkspaceLayout?.placeScope(panel))placePanel(page);
     const value=context.read(current);
+    restoreMaterial();
     vocabulary=vocabularyLookup.peek(current)||{};
     vocabularyStatus=current?'':'请先选择项目';
     for(const name of dimensions)picker(name).open=false;
@@ -119,19 +195,38 @@
     for(const key of ['ontology_scope','ontology_ids','kinds'])if(applied[key]!==undefined)preserved[key]=applied[key];
     const queryScope=window.ApplicabilityUI?.readQueryScope?.()||{};
     if(Object.values(queryScope.applicability||{}).some(dimension=>dimension.values.length>64))throw Error('每个适用范围最多选择 64 个值');
-    return {...preserved,...time,filters:filters?JSON.parse(filters):null,...queryScope};
+    const material=context.page==='qa'?context.material(current,'search'):materialValue();
+    return {...preserved,...time,filters:filters?JSON.parse(filters):null,...queryScope,
+      ...(material?{material}:{})};
   }
   function changed(){
     details.open=false;renderChips();
     document.dispatchEvent(new CustomEvent('workspace:scope-changed',{detail:{projectId:current,page:context.page,scope:context.read(current)}}));
   }
-  function apply(){store.edit(current,context.page,capture());store.apply(current,context.page);changed();}
-  function reset(){store.reset(current,context.page);restore();changed();}
+  function apply(){context.edit(current,capture());changed();}
+  function reset(){
+    const material=context.page==='qa'?context.material(current,'search'):undefined;
+    context.resetApplied(current);
+    if(material)context.edit(current,{material});
+    restore();changed();
+  }
   function renderChips(){
     const host=get('applied-scope-chips');if(!host)return;host.replaceChildren();
-    const value=context.read(current),parts=[];
+    const value=context.read(current),material=context.material(current),parts=[];
+    if(material)value.material=material;
+    if(context.page==='search'&&material?.category){
+      parts.push({label:'图谱来源：'+window.ScopeFields.materialCategories[material.category],remove(){delete value.material;}});
+    }
+    if(context.page==='search'||context.page==='sources'){
+      for(const [key,condition] of [['types','文件类型'],['issuers','发布机关']]){
+        const values=material?.[key]||[];
+        if(values.length)parts.push({label:condition+'：'+values.map(item=>key==='types'?
+          window.ScopeFields.regulatoryTypes[item]||item:item).join('、'),remove(){delete value.material[key];}});
+      }
+    }
     for(const [key,label] of [['platforms','平台'],['businesses','业务'],['audiences','对象']]){
-      const labels=window.ApplicabilityUI?.selectionLabels?.(value.applicability?.[key])||[];
+      const labels=(window.ApplicabilityUI?.selectionLabels?.(value.applicability?.[key])||[])
+        .map(label=>label==='未填写'?'待确认':label);
       if(labels.length)parts.push({label:label+'：'+labels.join('、'),key});
     }
     if(value.valid_at)parts.push({label:'业务时点（固定）：'+window.DisplayTime.format(value.valid_at)+' · '+(value.include_unknown===false?'不含生效时间未知':'含生效时间未知'),key:'valid_at'});
@@ -164,7 +259,7 @@
         if(item.remove)item.remove();
         else if(dimensions.includes(item.key))delete value.applicability[item.key];
         else{value[item.key]=null;if(item.key==='valid_at')value.include_unknown=true;}
-        store.edit(current,context.page,value);store.apply(current,context.page);restore();changed();
+        context.edit(current,value);restore();changed();
       };
       host.append(button);
     }
@@ -182,12 +277,55 @@
     Object.assign(details.style,{position:'fixed',left:left+'px',right:'auto',top:top+'px',
       width:width+'px',maxHeight:Math.max(0,height-top-12)+'px'});
   }
-  get('scope-toggle').onclick=()=>{if(details.open){restore();}else{restore();details.open=true;trigger=get('scope-toggle');positionPanel();picker('platforms')?.querySelector?.('summary')?.focus();void loadVocabulary();}renderChips();};
+  get('scope-toggle').onclick=()=>{
+    if(details.open){restore();}
+    else{
+      restore();details.open=true;trigger=get('scope-toggle');positionPanel();
+      (category()==='regulatory'?typePicker.querySelector('summary'):
+        get('scope-applicability').open?picker('platforms').querySelector('summary'):get('scope-applicability').querySelector('summary')).focus();
+      if(get('scope-applicability').open)void loadVocabulary();
+    }
+    renderChips();
+  };
   window.addEventListener?.('resize',positionPanel);
   get('scope-close').onclick=()=>{restore();trigger?.focus();};
   details.addEventListener('toggle',()=>get('scope-toggle').setAttribute('aria-expanded',String(details.open)));
   document.addEventListener('keydown',event=>{if(event.key==='Escape'&&details.open){restore();trigger?.focus();}});
   get('scope-time-mode').addEventListener('change',timeControls);
+  get('scope-applicability').addEventListener('toggle',()=>{
+    if(details.open&&get('scope-applicability').open)void loadVocabulary();
+  });
+  materialSource.addEventListener('change',()=>{
+    get('scope-purpose').value='graph';renderMaterial();
+    get('scope-heading').textContent='图谱筛选';
+    if(category()==='regulatory'&&issuerPicker.open)void loadIssuers();
+  });
+  get('scope-purpose').addEventListener('change',event=>{
+    get('scope-heading').textContent=event.target.value==='graph'?'图谱筛选':'检索与问答范围';
+    renderMaterial();
+  });
+  typePicker.addEventListener('change',event=>{
+    const box=event.target;
+    if(box.type==='checkbox'){if(box.checked)types.add(box.value);else types.delete(box.value);materialSummary();}
+  });
+  issuerPicker.addEventListener('change',event=>{
+    const box=event.target;
+    if(box.type==='checkbox'){
+      if(box.checked)issuers.add(box.value);else issuers.delete(box.value);
+      for(const input of get('scope-issuer-options').querySelectorAll('input')){
+        input.disabled=issuers.size>=100&&!issuers.has(input.value);
+      }
+      materialSummary();
+    }
+  });
+  issuerPicker.addEventListener('toggle',()=>{if(issuerPicker.open)void loadIssuers();});
+  issuerInput.addEventListener('input',()=>{
+    issuerRequest++;clearTimeout(issuerTimer);
+    issuerValues=[];renderIssuers();
+    get('scope-issuer-status').textContent='正在查找…';
+    if(issuerInput.value.trim())issuerTimer=setTimeout(loadIssuers,220);
+    else void loadIssuers();
+  });
   for(const name of dimensions)picker(name).addEventListener('change',()=>updatePicker(name));
   context.register({restore,apply,reset});
 })();

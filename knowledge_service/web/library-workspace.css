@@ -16,6 +16,8 @@
 #library-workspace-drawer .workspace-drawer-heading { align-items:center; padding-block:14px; margin-bottom:0; }
 #library-workspace-drawer .workspace-drawer-heading p { margin-top:2px; }
 #library-workspace-drawer .library-workspace-nav { padding-bottom:8px; }
+#library-workspace-drawer .library-workspace-nav button { margin:0; }
+#library-workspace-drawer .library-workspace-nav button[aria-pressed=true] { background:var(--ui-accent-dim); color:var(--ui-accent); border-color:var(--ui-accent); }
 #library-workspace-drawer .library-project-context { margin:8px 0; }
 #library-workspace-drawer .library-upload-steps button { text-align:center; }
 #library-workspace-drawer .preparation-stage { margin-top:12px; }

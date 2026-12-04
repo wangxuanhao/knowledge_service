@@ -24,6 +24,7 @@ import logging
 import re
 from copy import deepcopy
 
+from ..core.llm_config import completion_options
 from ..core.net import external_client
 
 LOG = logging.getLogger('knowledge_service.hierarchy')
@@ -67,7 +68,7 @@ def _llm_settings():
     url, key, model = config.base_url, config.api_key, config.model
     if not all((url, key, model)):
         raise HierarchySuggestionsUnavailable(
-            '未配置 KG_LLM_BASE_URL、KG_LLM_API_KEY、KG_LLM_MODEL，跳过层级建议')
+            '本项目尚未启用大模型，跳过层级建议')
     return url, key, model
 
 
@@ -211,6 +212,7 @@ def suggest_hierarchy(class_names, *, examples=(), request_name='', timeout=120,
                 {'role': 'user', 'content': build_prompt(
                     class_names, examples=examples, request_name=request_name)},
             ],
+            **completion_options(model),
             'temperature': 0,
         })
         response.raise_for_status()

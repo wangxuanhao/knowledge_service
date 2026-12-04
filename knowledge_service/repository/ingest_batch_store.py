@@ -17,7 +17,7 @@ def _row(row):
     if row is None:
         return None
     value = dict(row)
-    for name in ('settings_json', 'options_json', 'result'):
+    for name in ('settings_json', 'options_json', 'result', 'metadata'):
         if isinstance(value.get(name), str):
             value[name] = json.loads(value[name])
     if 'settings_json' in value:
@@ -156,6 +156,68 @@ class IngestBatchStore:
             self.db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))',
                 ('document-reprocess:'+project_id+':'+document_id,))
             yield
+
+    @contextmanager
+    def bulk_reprocessing_guard(self, receipt_id):
+        with self.repo.unit_of_work():
+            self.db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', (receipt_id,))
+            yield
+
+    def bulk_reprocessing_inputs(self, project_id, document_ids):
+        """Read selected registration metadata under the bulk transaction."""
+        # Lock in the same order as batch retry, then read only registration data.
+        lock_names = ['document-reprocess:'+project_id+':'+document_id for document_id in document_ids]
+        self.db.execute('''SELECT pg_advisory_xact_lock(hashtextextended(name,0))
+            FROM unnest(?::text[]) AS locks(name) ORDER BY name COLLATE "C"''', (lock_names,))
+        rows = self.db.execute('''WITH inputs AS (
+            SELECT r.project_id,r.id,r.version_id,body.metadata,body.valid_from,body.valid_until
+            FROM record_versions r CROSS JOIN LATERAL jsonb_to_record(r.payload::jsonb)
+                AS body(metadata jsonb,valid_from text,valid_until text)
+            WHERE r.project_id=? AND r.id=ANY(?::text[])
+              AND r.superseded_at IS NULL AND r.read_kind='document' AND NOT r.read_quarantined
+        )
+        SELECT d.id,d.version_id,d.metadata,d.valid_from,d.valid_until,
+               src.id AS source_version_id,src.original_name,
+               latest.document_generation AS latest_generation,latest.settings_json,latest.options_json,
+               (EXISTS (SELECT 1 FROM ingest_batch_items active WHERE active.project_id=d.project_id
+                 AND active.document_id=d.id AND active.status IN ('pending','running','retry_wait','interrupted'))
+                OR (d.metadata->>'status'='processing' AND NOT EXISTS (
+                    SELECT 1 FROM ingest_batch_items receipt WHERE receipt.project_id=d.project_id
+                    AND receipt.document_id=d.id AND receipt.id=d.metadata->>'batch_item_id'))
+                OR EXISTS (SELECT 1 FROM artifacts job WHERE job.project_id=d.project_id AND job.kind='job'
+                    AND job.id=d.metadata->>'durable_task_id'
+                    AND job.payload::jsonb->>'status' IN ('queued','running'))) AS active
+        FROM inputs d LEFT JOIN source_document_versions src ON src.project_id=d.project_id
+          AND src.document_id=d.id AND src.id=d.metadata->>'source_document_version_id'
+        LEFT JOIN LATERAL (
+            SELECT i.document_generation,i.options_json,b.settings_json FROM ingest_batch_items i
+            JOIN ingest_batches b ON b.id=i.batch_id AND b.project_id=i.project_id
+            WHERE i.project_id=d.project_id AND i.document_id=d.id
+            ORDER BY i.document_generation DESC,i.created_at DESC,i.id DESC LIMIT 1
+        ) latest ON TRUE''', (project_id, document_ids)).fetchall()
+        return {row['id']: _row(row) for row in rows}
+
+    def add_existing_sources(self, project_id, batch_id, inputs, idempotency_key):
+        """Register a locked selection in one insert without reading source bytes."""
+        batch = self.db.execute('SELECT status FROM ingest_batches WHERE project_id=? AND id=? FOR UPDATE',
+                                (project_id, batch_id)).fetchone()
+        if batch is None or batch['status'] != 'draft':
+            raise ValueError('batch accepts files only while draft')
+        rows = [{**entry, 'id': uuid4().hex} for entry in inputs]
+        inserted = self.db.execute('''INSERT INTO ingest_batch_items
+            (id,batch_id,project_id,document_id,source_document_id,source_version_id,
+             document_generation,original_name,size_bytes,file_sha256,idempotency_key,options_json,upload_object_id)
+            SELECT input.id,?,source.project_id,source.document_id,source.document_id,source.id,
+                   input.generation,source.original_name,object.size_bytes,object.sha256,
+                   'bulk-document-reprocess:' || ? || ':' || input.id,input.options,source.source_object_id
+            FROM jsonb_to_recordset(?::jsonb) AS input(id text, document_id text,
+                source_version_id text, generation integer, options jsonb)
+            JOIN source_document_versions source ON source.project_id=?
+                AND source.document_id=input.document_id AND source.id=input.source_version_id
+            JOIN source_objects object ON object.id=source.source_object_id RETURNING id''',
+            (batch_id, idempotency_key, _json(rows), project_id)).fetchall()
+        if len(inserted) != len(rows):
+            raise ValueError('部分原件已失效，请刷新资料库后重试')
 
     def reprocessing_operation(self, project_id, document_id, key):
         with self.repo._transaction():
@@ -514,7 +576,7 @@ class IngestBatchStore:
                          (existing['status']=='running' and existing['attempt']>1))):
                     return self.get_batch(project_id,batch_id)
                 raise ValueError('item is not retryable')
-            for row in rows:
+            for row in sorted(rows, key=lambda row: row['document_id']):
                 with self.document_reprocessing_guard(project_id, row['document_id']):
                     latest = self.db.execute('''SELECT MAX(document_generation) FROM ingest_batch_items
                         WHERE project_id=? AND document_id=?''', (project_id,row['document_id'])).fetchone()[0]

@@ -19,9 +19,14 @@ def _configuration_failure(retrieval, scope, error):
     from ..integrations.milvus_store import VectorDimensionMismatch
 
     encoder = getattr(retrieval, 'encoder', None)
-    model = getattr(getattr(retrieval, 'milvus', None), 'encoder_identity', '')
+    store = getattr(retrieval, 'milvus', None)
+    dimension = getattr(store, 'dim', None)
+    declared = getattr(encoder, 'dimension', None)
+    static_model = getattr(store, 'encoder_identity', '')
     if encoder is not None and (not getattr(encoder, 'semantic', False)
-            or (model and model != encoder.identity)):
+            or (dimension is not None and declared is not None and dimension != declared)
+            or (static_model and not getattr(retrieval, 'checks_index_model', False)
+                and static_model != encoder.identity)):
         return True
     if (scope or {}).get('known_at') is not None and not (scope or {}).get('_qa_current_snapshot'):
         return True

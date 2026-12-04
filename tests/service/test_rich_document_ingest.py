@@ -13,36 +13,63 @@ from knowledge_service.services.document_ingest_runner import DocumentIngestRunn
 from knowledge_service.models import IngestBatchSettings
 
 
-class UnreadableImageOCR:
+class UnavailableImageOCR:
     engine = 'test'
     languages = 'en'
     configuration_fingerprint = 'test'
 
     def recognize(self, data):
-        raise OCRError('ocr_low_confidence', 'no readable text')
+        raise OCRError('ocr_engine_unavailable', 'OCR engine unavailable')
 
 
-def test_batch_documents_tolerates_failed_ocr_but_strict_mode_does_not(tmp_path):
+def test_batch_extracts_usable_text_without_image_errors_in_model_input(tmp_path, monkeypatch):
     from knowledge_service.repository import Repository
     from knowledge_service.services.service import KnowledgeService
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+    from io import BytesIO
+    from PIL import Image
+
+    def image(color):
+        output = BytesIO()
+        Image.new('RGB', (96, 96), color).save(output, format='PNG')
+        return output.getvalue()
+
+    good, bad = image('blue'), image('red')
+
+    class MixedImages(UnavailableImageOCR):
+        def recognize(self, data):
+            if data == bad:
+                return super().recognize(data)
+            return dict(engine_version='test', preprocess_fingerprint='test', blocks=[
+                dict(text='Recognized chart rule', normalized_text='Recognized chart rule',
+                     confidence=.98, x=0, y=0, width=.5, height=.5)])
+
+    inputs = []
+
+    def discover(self, text, **options):
+        inputs.append(text)
+        return []
+
+    monkeypatch.setattr(SemanticaExtractor, 'discover', discover)
+    markdown = 'Article text\n\n![broken](bad.png) ![missing](missing.png) ![chart](good.png)'
     repo=Repository(tmp_path/'reading.sqlite');project=repo.create_project('reading')['id']
-    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),UnreadableImageOCR())
+    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),MixedImages())
     for mode in ['documents','discovery']:
         settings=IngestBatchSettings(extraction_mode=mode).model_dump();batch=repo.ingest_batches.create_batch(project,settings)
-        row=repo.ingest_batches.add_item(project,batch['id'],'a.md',b'Article text\n\n![image](x.png)','hash',mode,100,10000)
-        source=sources.persist(project,row['document_id'],b'original','a.md',text='Article text\n\n![image](x.png)',assets=[dict(kind='local',status='available',original_path='x.png',data=png())])
+        row=repo.ingest_batches.add_item(project,batch['id'],'a.md',markdown.encode(),'hash',mode,100,10000)
+        source=sources.persist(project,row['document_id'],b'original','a.md',text=markdown,assets=[
+            dict(kind='local',status='available',original_path=path,data=data)
+            for path,data in [('bad.png',bad), ('good.png',good)]])
         repo.ingest_batches.transition(project,batch['id'],'start');item=repo.ingest_batches.claim(batch['id'],'worker',60)
         item['source_version_id']=source['id']
         runner=DocumentIngestRunner(service,repo.ingest_batches,repo.ingest_checkpoints,sources)
-        if mode=='documents':
-            result=runner.run(item,settings,'worker')
-            assert result['document']['metadata']['status']=='ready'
-            assert result['document']['metadata']['warnings']
-            assert all('no readable text' not in r['text'] for r in result['records'])
-            assert sources.get(project,source['id'])['assets'][0]['status']=='needs_attention'
-        else:
-            with pytest.raises(OCRError): runner.run(item,settings,'worker')
-        repo.ingest_batches.finish(item['id'],'worker',item['lease_token'],'succeeded' if mode=='documents' else 'failed')
+        result=runner.run(item,settings,'worker')
+        assert result['document']['metadata']['status']=='ready'
+        warnings = result['document']['metadata']['warnings']
+        assert {w['code'] for w in warnings if isinstance(w,dict)} >= {'ocr_engine_unavailable','source_asset_missing'}
+        assert sources.get(project,source['id'])['assets'][0]['status']=='needs_attention'
+        repo.ingest_batches.finish(item['id'],'worker',item['lease_token'],'succeeded')
+    assert ' '.join(' '.join(inputs).split()) == 'Article text Recognized chart rule'
     repo.close()
 
 
@@ -144,9 +171,9 @@ def test_strict_ocr_failure_marks_retained_upload_failed(tmp_path,task_id,mode):
     from knowledge_service.models import UploadOptions
     from hashlib import sha256
     class Parser:
-        def parse(self,*a,**k):return ParsedDocument('Article\n\n![](image.png)',{},[dict(kind='local',status='available',original_path='image.png',data=png())])
+        def parse(self,*a,**k):return ParsedDocument('![](image.png)',{},[dict(kind='local',status='available',original_path='image.png',data=png())])
     repo=Repository(tmp_path/'failed-ocr.sqlite');project=repo.create_project('failed OCR')['id']
-    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),UnreadableImageOCR())
+    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),UnavailableImageOCR())
     path=tmp_path/'a.md';path.write_bytes(b'Article')
     uploads=DocumentUploads(tmp_path,Parser())
     with pytest.raises(OCRError):
@@ -155,7 +182,7 @@ def test_strict_ocr_failure_marks_retained_upload_failed(tmp_path,task_id,mode):
     document=repo.current_records(project,kinds=['document'])[0]
     assert document['metadata']['status']=='failed'
     assert document['metadata']['active_stage']=='ocr'
-    assert document['metadata']['error_code']=='ocr_low_confidence'
+    assert document['metadata']['error_code']=='ocr_engine_unavailable'
     assert document['metadata']['public_error']
     assert sources.get(project,document['metadata']['source_document_version_id'])['source_text']
 
@@ -168,9 +195,9 @@ def test_durable_upload_retry_reuses_source_and_ready_replay_needs_no_staged_fil
     from knowledge_service.models import UploadOptions
     from hashlib import sha256
     class Parser:
-        def parse(self,*a,**k):return ParsedDocument('Article\n\n![](image.png)',{},[dict(kind='local',status='available',original_path='image.png',data=png())])
+        def parse(self,*a,**k):return ParsedDocument('![](image.png)',{},[dict(kind='local',status='available',original_path='image.png',data=png())])
     repo=Repository(tmp_path/'retry.sqlite');project=repo.create_project('retry')['id']
-    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),UnreadableImageOCR())
+    service=KnowledgeService(repo,HashingEncoder());sources=SourceDocumentService(repo,SourceObjectStore(tmp_path/'objects'),UnavailableImageOCR())
     path=tmp_path/'a.md';path.write_bytes(b'Article')
     upload=DocumentUploads(tmp_path,Parser());staged=StagedUpload(path,'a.md',7,sha256(b'Article').hexdigest())
     with pytest.raises(OCRError):upload.ingest(service,project,staged,UploadOptions(extraction_mode='discovery'),task_id='task',sources=sources)

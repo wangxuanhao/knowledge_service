@@ -20,6 +20,12 @@ test('vector availability follows the current index watermark and real task prog
   assert.equal(indexStatus({...current,automatic:false}).label,'向量检索未启用');
 });
 
+test('published records remain searchable while pending events are synchronized',()=>{
+  const status=indexStatus({automatic:true,state:'building',searchable:true,applied_seq:30,watermark:42});
+  assert.equal(status.label,'已索引资料可检索');
+  assert.match(status.detail,/12 项变更/);
+});
+
 test('the monitor refreshes from building to ready and ignores a prior project response',async()=>{
   let release,poll;const views=[];
   const monitor=createMonitor({
@@ -60,4 +66,20 @@ test('a compact status for an empty project stops polling',async()=>{
     render:()=>{},schedule:()=>assert.fail('empty project should stop polling'),cancel:()=>{},
   });
   await monitor.sync('empty',true);
+});
+
+test('the drawer polls a manual check even while search is available',async()=>{
+  let poll;
+  let reconciliation={status:'running'};
+  const monitor=createMonitor({
+    read:()=>Promise.resolve({state:'ready',applied_seq:4,watermark:4,reconciliation}),
+    render:()=>{},schedule:callback=>{poll=callback;return callback;},cancel:()=>{},
+  });
+  await monitor.sync('current',true,{includeCounts:true});
+  assert.equal(typeof poll,'function');
+  const next=poll;
+  reconciliation={status:'completed'};
+  poll=null;
+  await next();
+  assert.equal(poll,null);
 });

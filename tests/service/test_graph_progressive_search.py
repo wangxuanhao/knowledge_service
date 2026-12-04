@@ -98,6 +98,8 @@ def test_source_conditions_use_the_same_accepted_publication(graph, tmp_path):
             'id': document_id, 'kind': 'document', 'text': text, 'valid_from': '2026-11-01',
             'metadata': {'title': document_id + ' 资料', 'published_at': published_at,
                          'source_document_version_id': source['id'],
+                         'material_category': 'regulatory' if document_id == 'taobao' else 'platform_rule',
+                         'regulatory_type': 'standard' if document_id == 'taobao' else None,
                          'applicability': {'platforms': {'mode': 'specific', 'values': [platform]}}},
         })
         chunk = repo.put_record(project, {
@@ -134,6 +136,12 @@ def test_source_conditions_use_the_same_accepted_publication(graph, tmp_path):
     assert location['status'] == 'available'
     assert location['block_id'] == originals.get(project, match['source']['source_version_id'])['blocks'][0]['block_id']
     assert match['source']['quote'] == '退款细则'
+    material = {'category': 'regulatory', 'types': ['standard']}
+    same_source = search(seeds=['found'], hops=0, source_material=material, filter_steps=[keyword])
+    assert same_source['matches'][0]['source']['assertion_id'] == 'taobao-assertion'
+    separate_source = search(seeds=['found'], hops=0, source_material=material,
+                             filter_steps=[{'field': 'source_platform', 'value': '京东'}])
+    assert separate_source['matches'] == []
 
     for failing_step in ({**platform, 'value': '京东'}, {**date, 'value': '2026-11-19'},
                          {**date, 'value': '2026-11-01'}):

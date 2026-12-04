@@ -8,7 +8,8 @@ import math
 from uuid import uuid4
 from weakref import WeakValueDictionary
 from ..core.time import utc_now
-from ..integrations.image_ocr import ExternalOCRAdapter, ExternalOCRError, OCRError, OcrBlock, image_ocr_adapter
+from ..integrations.image_ocr import ExternalOCRAdapter, ExternalOCRError, OCRError, OcrBlock, RapidOCRAdapter, image_ocr_adapter
+from .source_media import use_media_adapter
 
 _SLOTS_LOCK = threading.Lock()
 _IMAGE_LOCKS = WeakValueDictionary()
@@ -19,7 +20,8 @@ _GROUNDED_QUALITY_VERSION = 'grounded-unscored-v1'
 
 
 class ImageOCRService:
-    def __init__(self, store, object_store, adapter=None, min_confidence=None, min_average_confidence=None,max_low_confidence_ratio=None,min_text_chars=None):
+    def __init__(self, store, object_store, adapter=None, min_confidence=None, min_average_confidence=None,
+                 max_low_confidence_ratio=None, min_text_chars=None, *, model_profiles=None):
         min_confidence=float(os.getenv('KG_IMAGE_OCR_MIN_CONFIDENCE','0.6')) if min_confidence is None else min_confidence
         min_average_confidence=float(os.getenv('KG_IMAGE_OCR_MIN_AVERAGE_CONFIDENCE','0.75')) if min_average_confidence is None else min_average_confidence
         max_low_confidence_ratio=float(os.getenv('KG_IMAGE_OCR_MAX_LOW_CONFIDENCE_RATIO','0.25')) if max_low_confidence_ratio is None else max_low_confidence_ratio
@@ -27,7 +29,11 @@ class ImageOCRService:
         if not (0 <= min_confidence <= 1 and 0 <= min_average_confidence <= 1 and 0<=max_low_confidence_ratio<=1):
             raise ValueError('OCR confidence thresholds must be within 0..1')
         if not isinstance(min_text_chars,int) or min_text_chars<1: raise ValueError('OCR minimum text length must be positive')
-        self.store,self.object_store,self.adapter=store,object_store,adapter or image_ocr_adapter()
+        self.store, self.object_store = store, object_store
+        self.model_profiles = model_profiles
+        self.adapter = adapter
+        self._default_adapter = (RapidOCRAdapter(check_environment_backend=False)
+                                 if model_profiles is not None else image_ocr_adapter())
         remote_limit = int(os.getenv('KNOWLEDGE_OCR_CONCURRENCY', '1'))
         if remote_limit < 1:
             raise ValueError('KNOWLEDGE_OCR_CONCURRENCY must be positive')
@@ -35,6 +41,13 @@ class ImageOCRService:
             self._remote_slots = _REMOTE_SLOTS.setdefault(remote_limit, threading.BoundedSemaphore(remote_limit))
         self.min_confidence,self.min_average_confidence=min_confidence,min_average_confidence
         self.max_low_confidence_ratio,self.min_text_chars=max_low_confidence_ratio,min_text_chars
+
+    def adapter_for(self, project_id=None, profile=None):
+        if self.adapter is not None:
+            return self.adapter
+        if profile is None and self.model_profiles is not None and project_id is not None:
+            profile = self.model_profiles.resolve(project_id, 'ocr')
+        return image_ocr_adapter(profile) if profile is not None and profile.backend == 'api' else self._default_adapter
 
     @property
     def quality_policy(self):
@@ -47,7 +60,7 @@ class ImageOCRService:
 
     def quality_check(self, output):
         accepted, average, _ = self._quality_check(
-            output, grounded_unscored=getattr(self.adapter, 'grounded_unscored', False))
+            output, grounded_unscored=getattr(self.adapter_for(), 'grounded_unscored', False))
         return accepted, average
 
     def _quality_check(self, output, *, grounded_unscored=False):
@@ -91,23 +104,29 @@ class ImageOCRService:
         with _SLOTS_LOCK:
             image_lock = _IMAGE_LOCKS.setdefault(key, threading.Lock())
         with image_lock:
+            asset = self.store.get_asset(project_id, version_id, asset_id)
             return self._process_asset(project_id, version_id, asset_id, asset, retry)
 
     def _process_asset(self, project_id, version_id, asset_id, asset, retry=False):
         if asset['status']=='ignored': return dict(status='ignored',blocks=[])
         if asset['kind'] in {'external','unsafe'}: return dict(status=asset['status'],blocks=[])
         if not asset.get('storage_key'): raise OCRError('source_asset_missing','本地图片缺失')
+        models = self.model_profiles if self.adapter is None else None
+        with use_media_adapter(project_id, 'ocr', models, self.adapter_for) as adapter:
+            return self._recognize_asset(project_id, version_id, asset_id, asset, adapter, retry)
+
+    def _recognize_asset(self, project_id, version_id, asset_id, asset, adapter, retry):
         # Include quality policy in reuse identity, so changed gates cannot reuse unchecked output.
         configuration_error=None
         try:
-            configuration=self.adapter.configuration_fingerprint
+            configuration=adapter.configuration_fingerprint
         except OCRError as exc:
             configuration='unavailable'
             configuration_error=exc
         except Exception as exc:
             configuration='unavailable'
             configuration_error=OCRError('ocr_engine_unavailable','OCR configuration is unavailable')
-        fingerprint = self.fingerprint(configuration, grounded_unscored=getattr(self.adapter, 'grounded_unscored', False))
+        fingerprint = self.fingerprint(configuration, grounded_unscored=getattr(adapter, 'grounded_unscored', False))
         previous=self.store.reusable_ocr(project_id,asset['sha256'],fingerprint)
         if previous and not retry:
             if previous['asset_id']==asset_id and previous['document_version_id']==version_id:
@@ -118,13 +137,16 @@ class ImageOCRService:
             result.update(id=str(uuid4()),asset_id=asset_id,document_version_id=version_id,started_at=utc_now(),completed_at=utc_now(),attempt=len(self.store.ocr_runs(project_id,version_id,asset_id))+1)
             blocks=[dict(b,id=str(uuid4()),document_version_id=version_id,ocr_run_id=result['id']) for b in blocks]
             receipt=self.store.save_ocr(result,blocks)
-            self.store.update_asset_ocr(project_id,version_id,asset_id,'completed')
+            if receipt['status'] == 'ignored':
+                return receipt
+            status = 'available' if receipt['status'] == 'skipped' else 'completed'
+            self.store.update_asset_ocr(project_id,version_id,asset_id,status)
             return receipt
         prior_runs = self.store.ocr_runs(project_id, version_id, asset_id)
-        run=dict(id=str(uuid4()),project_id=project_id,document_version_id=version_id,asset_id=asset_id,asset_sha256=asset['sha256'],status='failed',attempt=len(prior_runs)+1,engine=self.adapter.engine,engine_version='unknown',language_config=getattr(self.adapter,'languages','ch,en'),preprocess_fingerprint='pending',configuration_fingerprint=fingerprint,average_confidence=None,text_sha256=None,normalized_text='',error_code=None,public_error=None,started_at=utc_now(),completed_at=None)
+        run=dict(id=str(uuid4()),project_id=project_id,document_version_id=version_id,asset_id=asset_id,asset_sha256=asset['sha256'],status='failed',attempt=len(prior_runs)+1,engine=adapter.engine,engine_version='unknown',language_config=getattr(adapter,'languages','ch,en'),preprocess_fingerprint='pending',configuration_fingerprint=fingerprint,average_confidence=None,text_sha256=None,normalized_text='',error_code=None,public_error=None,started_at=utc_now(),completed_at=None)
         run['processing_details']={}
         blocks=[]
-        fallback = self.adapter.fallback_adapter if isinstance(self.adapter, ExternalOCRAdapter) else None
+        fallback = adapter.fallback_adapter if isinstance(adapter, ExternalOCRAdapter) else None
         fallback_details = {}
 
         def details(output):
@@ -147,8 +169,9 @@ class ImageOCRService:
                     run.update(status='processing', processing_details=details(dict(
                         tiles=tiles, tiles_total=tile.get('tiles_total', len(tiles)),
                         tiles_completed=sum(item['status'] == 'completed' for item in tiles))))
-                    self.store.save_ocr(run, [])
-                    self.store.update_asset_ocr(project_id, version_id, asset_id, 'processing')
+                    receipt = self.store.save_ocr(run, [])
+                    if receipt['status'] != 'ignored':
+                        self.store.update_asset_ocr(project_id, version_id, asset_id, 'processing')
 
                 with _LOCAL_SLOT:
                     output = adapter.recognize_with_progress(raw, resume_tiles=resume, on_tile=progress)
@@ -172,7 +195,7 @@ class ImageOCRService:
             try:
                 if configuration_error:
                     raise configuration_error
-                output, (accepted, average, quality) = recognize(self.adapter, raw)
+                output, (accepted, average, quality) = recognize(adapter, raw)
             except OCRError as error:
                 if fallback is None or not (
                     isinstance(error, ExternalOCRError) or error.code in {'ocr_engine_unavailable', 'ocr_low_confidence'}
@@ -180,7 +203,7 @@ class ImageOCRService:
                     raise
                 # Keep provider-fault receipts under the actual engine's identity so a
                 # later operation can attempt the external provider again.
-                fallback_details['fallback'] = {'engine': self.adapter.engine, 'error_code': error.code}
+                fallback_details['fallback'] = {'engine': adapter.engine, 'error_code': error.code}
                 run.update(engine=fallback.engine, engine_version='unknown', language_config=fallback.languages,
                            preprocess_fingerprint='pending', configuration_fingerprint=self.fingerprint('unavailable'),
                            average_confidence=None, processing_details=details({}))
@@ -194,27 +217,39 @@ class ImageOCRService:
         except OCRError as exc:
             if getattr(exc,'quality_details',None):run['processing_details']['quality']=exc.quality_details
             partial=getattr(exc,'partial_result',None)
-            if partial:
-                accepted=[OcrBlock.model_validate(b).model_dump() for b in partial.get('blocks',[]) if b['confidence'] is not None and b['confidence']>=self.min_confidence]
-                text='\n'.join(b['normalized_text'] for b in accepted)
-                run.update(status='partial',normalized_text=text,text_sha256=hashlib.sha256(text.encode()).hexdigest(),
-                           engine_version=partial.get('engine_version','unknown'),preprocess_fingerprint=partial.get('preprocess_fingerprint','pending'),
-                           processing_details=details(partial))
-                blocks=evidence(accepted)
-            else:run['status']='failed'
-            run.update(error_code=exc.code,public_error=str(exc),completed_at=utc_now())
-            receipt=self.store.save_ocr(run,blocks)
-            exc.partial_receipt=receipt if partial else None
-            self.store.update_asset_ocr(project_id,version_id,asset_id,'needs_attention')
-            raise
+            if exc.code == 'ocr_low_confidence' and not partial:
+                run.update(status='skipped', average_confidence=None)
+                run['processing_details']['skip_reason'] = str(exc)
+            else:
+                if partial:
+                    accepted=[OcrBlock.model_validate(b).model_dump() for b in partial.get('blocks',[]) if b['confidence'] is not None and b['confidence']>=self.min_confidence]
+                    text='\n'.join(b['normalized_text'] for b in accepted)
+                    run.update(status='partial',normalized_text=text,text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                               engine_version=partial.get('engine_version','unknown'),preprocess_fingerprint=partial.get('preprocess_fingerprint','pending'),
+                               processing_details=details(partial))
+                    blocks=evidence(accepted)
+                else:run['status']='failed'
+                run.update(error_code=exc.code,public_error=str(exc),completed_at=utc_now())
+                receipt=self.store.save_ocr(run,blocks)
+                if receipt['status'] == 'ignored':
+                    return receipt
+                exc.partial_receipt=receipt if partial else None
+                self.store.update_asset_ocr(project_id,version_id,asset_id,'needs_attention')
+                raise
         except Exception as exc:
             run.update(status='failed',error_code='ocr_failed',public_error='Image recognition failed',completed_at=utc_now())
-            self.store.save_ocr(run,[])
+            receipt = self.store.save_ocr(run, [])
+            if receipt['status'] == 'ignored':
+                return receipt
             self.store.update_asset_ocr(project_id,version_id,asset_id,'needs_attention')
             raise OCRError('ocr_failed','Image recognition failed') from exc
         run['completed_at']=utc_now()
         receipt=self.store.save_ocr(run,blocks)
-        self.store.update_asset_ocr(project_id,version_id,asset_id,'completed',output.get('width'),output.get('height'))
+        if receipt['status'] == 'ignored':
+            return receipt
+        status = 'available' if receipt['status'] == 'skipped' else 'completed'
+        media = run['processing_details']
+        self.store.update_asset_ocr(project_id,version_id,asset_id,status,media.get('width'),media.get('height'))
         return receipt
 
     def ignore(self,project_id,version_id,asset_id,actor,reason):

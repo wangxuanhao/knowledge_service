@@ -2,11 +2,13 @@
 /* Search and QA share one applied scope per project. Other pages own their scopes. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.WorkspaceContext=api;})(typeof window==='object'?window:globalThis,function(){
   const pages=new Set(['sources','qa','search','records']);
+  const scopeOwners=new Set([...pages,'sources-regulatory']);
   const clone=value=>JSON.parse(JSON.stringify(value));
   const empty=()=>({known_at:null,valid_at:null,filters:null,include_unknown:true});
   const scopePage=page=>page==='qa'?'search':page;
   const hasRestrictions=value=>value.known_at||value.valid_at||value.filters||value.include_unknown===false||
-    value.kinds?.length||value.ontology_ids?.length||Object.values(value.applicability||{}).some(dimension=>dimension.values.length||dimension.mode==='unknown_only');
+    value.kinds?.length||value.ontology_ids?.length||value.material?.category||
+    Object.values(value.applicability||{}).some(dimension=>dimension.values.length||dimension.mode==='unknown_only');
   function applicability(value){
     const dimensions=['platforms','businesses','audiences'];
     if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(key=>!dimensions.includes(key)))throw Error('适用范围必须为维度对象');
@@ -33,7 +35,7 @@
     try{
       for(const [id,value] of JSON.parse(storage?.getItem(storageKey)||'[]')){
         const [project,page]=JSON.parse(id);
-        if(!project||!pages.has(page))continue;
+        if(!project||!scopeOwners.has(page))continue;
         const owner=key(project,page),applied=normalize(value),previous=entries.get(owner);
         // Older sessions stored separate entries. Keep a configured search scope first.
         if(previous&&(!hasRestrictions(applied)||(page==='qa'&&hasRestrictions(previous.applied))))continue;
@@ -43,12 +45,12 @@
     const persist=()=>{try{storage?.setItem(storageKey,JSON.stringify([...entries].map(([id,row])=>[id,row.applied])));}catch{}};
     const entry=(project,page)=>{const id=key(project,page);if(!entries.has(id))entries.set(id,{applied:empty(),draft:empty(),revision:++generation});return entries.get(id);};
     const store={
-      read(project,page){return !project||!pages.has(page)?empty():clone(entry(project,page).applied);},
+      read(project,page){return !project||!scopeOwners.has(page)?empty():clone(entry(project,page).applied);},
       draft(project,page){return clone(entry(project,page).draft);},
-      edit(project,page,value){if(pages.has(page))entry(project,page).draft=clone(value);},
-      apply(project,page){if(!project||!pages.has(page))return empty();const row=entry(project,page),next=normalize(row.draft);row.applied=next;row.draft=clone(next);row.revision=++generation;persist();return clone(next);},
+      edit(project,page,value){if(scopeOwners.has(page))entry(project,page).draft=clone(value);},
+      apply(project,page){if(!project||!scopeOwners.has(page))return empty();const row=entry(project,page),next=normalize(row.draft);row.applied=next;row.draft=clone(next);row.revision=++generation;persist();return clone(next);},
       cancel(project,page){const row=entry(project,page);row.draft=clone(row.applied);},
-      reset(project,page){if(!pages.has(page))return;store.edit(project,page,empty());return store.apply(project,page);},
+      reset(project,page){if(!scopeOwners.has(page))return;store.edit(project,page,empty());return store.apply(project,page);},
       copy(project,from,to){store.edit(project,to,store.read(project,from));return store.apply(project,to);},
       ticket(project,page){return {project,page,revision:entry(project,page).revision};},
       accepts(ticket,project,page){return ticket.project===project&&ticket.page===page&&ticket.revision===entry(project,page).revision;},
@@ -57,7 +59,8 @@
     };return store;
   }
   let session=null;try{if(typeof sessionStorage!=='undefined')session=sessionStorage;}catch{}
-  const store=createStore(session);let page='search',bridge=null;
+  const store=createStore(session);let page='search',bridge=null,sourceCategory='platform_rule';
+  const owner=name=>name==='sources'&&sourceCategory==='regulatory'?'sources-regulatory':name;
   const scopeLookups=new Set();
   function createLookup(){
     let entry=null;
@@ -91,14 +94,23 @@
     if(result.degraded||active.some(mode=>mode!==requested))throw Error('Milvus 语义检索未按所选模式完成。请到「构建与任务」检查向量连接、模型维度和索引后重试。');
   }
   return {createStore,store,createLookup,invalidateLookups,projectPayload,accountPolicy,requireRetrievalMode,isContentPage:name=>pages.has(name),get page(){return page;},
-    read(project,name=page){return store.read(project,name);},
+    sourceCategory(){return sourceCategory;},
+    setSourceCategory(category){if(category!==sourceCategory){sourceCategory=category;if(page==='sources')bridge?.restore();}},
+    read(project,name=page){const {material,...scope}=store.read(project,owner(name));return scope;},
+    material(project,name=page){return store.read(project,owner(name)).material;},
+    graphMaterialScope(project){
+      const selected=store.read(project,'search').material;
+      return selected?.category?{source_material:selected}:{};
+    },
+    edit(project,value,name=page){store.edit(project,owner(name),value);return store.apply(project,owner(name));},
+    resetApplied(project,name=page){return store.reset(project,owner(name));},
     enter(name){page=name;bridge?.restore();},
     register(value){bridge=value;bridge.restore();},
     restore(){bridge?.restore();},
     apply(){return bridge?.apply();},
     reset(){return bridge?.reset();},
-    ticket(project,name=page){return store.ticket(project,name);},
-    accepts(ticket,project,name=page){return store.accepts(ticket,project,name);},
+    ticket(project,name=page){return store.ticket(project,owner(name));},
+    accepts(ticket,project,name=page){return store.accepts(ticket,project,owner(name));},
     clear(){store.clear();invalidateLookups();bridge?.restore();},
   };
 });

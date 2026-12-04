@@ -1,3 +1,5 @@
+import pytest
+
 from knowledge_service.integrations.markdown_parser import parse_markdown
 from knowledge_service.services.chunking import split_source_blocks, split_mapped_chunks
 
@@ -37,6 +39,59 @@ def test_table_chunks_keep_repeated_header_and_original_rows():
     for row in rows:
         for span in row['source_spans']:
             assert row['text'][span['chunk_start_char']:span['chunk_end_char']] == parsed['blocks'][0]['normalized_text'][span['block_start_char']:span['block_end_char']]
+
+
+def test_fixed_ingest_splits_a_10585_character_table_row():
+    header_text = 'H' * 114 + ' | Value'
+    body_text = 'line-41 | ' + '规则条文' * 2643 + '尾句。'
+    assert (len(header_text), len(body_text)) == (122, 10585)
+    markdown = '\n' * 38 + f'| {header_text} |\n| --- | --- |\n| {body_text} |'
+    parsed = parse_markdown(markdown, 'source')
+    chunks, canonical = split_source_blocks(
+        parsed['blocks'], dict(chunk_size=1800, chunk_overlap=200, chunk_strategy='fixed'), return_text=True,
+    )
+
+    assert canonical == header_text + '\n' + body_text
+    assert max(len(chunk['text']) for chunk in chunks) <= 1800
+    assert len(chunks) == 7
+    cursor = len(header_text) + 1
+    for chunk in chunks:
+        header, row = chunk['source_spans']
+        assert chunk['text'].startswith(header_text + '\n')
+        assert header['payload'] == {'table_header': True, 'repeated_header': True}
+        assert (header['block_start_char'], header['block_end_char']) == (0, len(header_text))
+        assert (header['chunk_start_char'], header['chunk_end_char']) == (0, len(header_text))
+        assert chunk['metadata']['table_start_row'] == row['payload']['table_start_row'] == 0
+        assert chunk['metadata']['table_end_row'] == row['payload']['table_end_row'] == 1
+        assert chunk['metadata']['table_source_lines'] == row['payload']['table_source_lines'] == [41]
+        assert chunk['start_char'] == row['block_start_char'] == cursor
+        cursor = chunk['end_char']
+        assert cursor == row['block_end_char']
+        assert chunk['text'][row['chunk_start_char']:row['chunk_end_char']] == canonical[row['block_start_char']:cursor]
+    assert cursor == len(canonical)
+
+
+@pytest.mark.parametrize('header_width, body_value', [(210, 'second'), (90, 'v' * 200)])
+def test_wide_table_header_stays_mapped_without_crowding_out_row_fragments(header_width, body_value):
+    header_text = 'H' * header_width + ' | Value'
+    body_text = 'first | ' + body_value
+    parsed = parse_markdown(f'| {header_text} |\n| --- | --- |\n| {body_text} |', 'source')
+    chunks, canonical = split_source_blocks(parsed['blocks'], dict(chunk_size=100, chunk_overlap=20), return_text=True)
+
+    assert canonical == header_text + '\n' + body_text
+    assert all(0 < len(chunk['text']) <= 100 for chunk in chunks)
+    header_chunks = [chunk for chunk in chunks if chunk['end_char'] <= len(header_text)]
+    body_chunks = [chunk for chunk in chunks if chunk['start_char'] > len(header_text)]
+    assert len(chunks) == len(header_chunks) + len(body_chunks)
+    assert ''.join(chunk['text'] for chunk in header_chunks) == header_text
+    assert ''.join(chunk['text'] for chunk in body_chunks) == body_text
+    for chunk in chunks:
+        span, = chunk['source_spans']
+        assert span['chunk_start_char'] == 0
+        assert span['chunk_end_char'] == len(chunk['text'])
+        assert chunk['text'] == canonical[span['block_start_char']:span['block_end_char']]
+        assert not span['payload'].get('repeated_header')
+    assert all(chunk['metadata']['table_source_lines'] == [3] for chunk in body_chunks)
 
 
 def test_ocr_overlap_retains_box_identity_and_clips_character_ranges():

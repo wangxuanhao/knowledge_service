@@ -7,7 +7,7 @@
     const D=root.document,P=root.DocumentPreparation;
     const node=(tag,text,css)=>{const e=D.createElement(tag);if(text!==undefined)e.textContent=text;if(css)e.className=css;return e;};
     const makeButton=(text,fn,css='secondary')=>{const e=node('button',text,css);e.type='button';e.onclick=async()=>{const ticket=generation;e.disabled=true;try{await fn();}catch(error){if(ticket===generation)showError(error);}finally{e.disabled=false;if(e===next||e===retryAll)updateFooter();}};return e;};
-    let session=null,viewData={items:[]},owner=null,step=0,active=false,timer=null,uploading=0,generation=0,editing=null,editorItemId=null,previewScope=null,busy=null,configurationVersion=0;
+    let session=null,viewData={items:[]},owner=null,step=0,active=false,timer=null,uploading=0,generation=0,editing=null,previewScope=null,busy=null,configurationVersion=0;
     let material='platform_rule',platformStrategy=null,platformMode=null;
     const selected=new Set(),independent=new Set(),locals=new Map(),uploads=new Map();
     let preparationRead=null;
@@ -44,13 +44,17 @@
     const drafts=node('details',undefined,'preparation-drafts');drafts.append(node('summary','未提交的文件与解析进度'));
     const draftList=node('div');drafts.append(node('p','查看提交前的解析进度，或继续配置文件。已提交的任务在「处理批次」。','subtle'),draftList);drafts.ontoggle=()=>{if(drafts.open&&active)loadDrafts().catch(error=>{if(active)showError(error);});};
     stages[0].append(drop,instruction,zipHelp,limits,uploadList,drafts);
+    const selectionPanel=node('div',undefined,'preparation-selection');
     const configTools=node('div',undefined,'preparation-toolbar');
     const all=makeButton('全选',()=>{items().filter(i=>i.status!=='published').forEach(i=>selected.add(i.id));render();});
     const none=makeButton('清除选择',()=>{selected.clear();render();});
-    const bulk=makeButton('批量设置所选文件',()=>openEditor(null));configTools.append(all,none,bulk);
-    const configList=node('div',undefined,'preparation-files'),configSummary=node('p',undefined,'subtle'),bulkEditorHost=node('div',undefined,'preparation-bulk-editor');
-    stages[1].append(node('p','同一批可以包含不同平台、不同业务。勾选文件可批量设置，也可逐份修改。','subtle'),configTools,configSummary,bulkEditorHost,configList);
+    const bulk=makeButton('批量设置所选文件',()=>openEditor(null),'secondary preparation-settings-toggle preparation-bulk-toggle');configTools.append(all,none,bulk);
+    const configList=node('div',undefined,'preparation-files'),configSummary=node('p',undefined,'preparation-selection-summary'),bulkEditorHost=node('div',undefined,'preparation-bulk-editor');
+    selectionPanel.append(configTools,configSummary);stages[1].append(selectionPanel,bulkEditorHost,configList);
     const editor=node('section',undefined,'preparation-editor');editor.id='preparation-settings-editor';editor.hidden=true;bulkEditorHost.append(editor);
+    const editorStatus=node('p',undefined,'preparation-editor-status preparation-error');editorStatus.setAttribute('role','status');editorStatus.tabIndex=-1;editorStatus.hidden=true;
+    const onEditorChange=()=>{editorStatus.hidden=true;updateFooter();};
+    editor.addEventListener('input',onEditorChange);editor.addEventListener('change',onEditorChange);
     const vocabularyRefreshers=new Map();
     const vocabularyObserver=new root.MutationObserver(changes=>{
       if(!editing)return;
@@ -60,19 +64,23 @@
     if(modeSlot)stages[1].prepend(modeSlot);
     if(advanced){
       stages[1].append(advanced);
-      advanced.append(makeButton('将切片设置应用到所选文件',()=>run(async(target,current)=>{
-        const ids=items().filter(i=>selected.has(i.id)&&i.status!=='published').map(i=>i.id);
-        if(!ids.length)throw Error('请先勾选文件。');
-        const values=root.readParseSettings();
-        await target.bulk(ids,{chunk_strategy:values.chunk_strategy,chunk_size:values.chunk_size,chunk_overlap:values.chunk_overlap},'overwrite');
-        if(!current())return;
-        message('所选文件的切片设置已更新；已有正文将复用，只需更新切片结果。');
-      })));
+      advanced.append(makeButton('将切片设置应用到所选文件',async()=>{
+        if(!finishEditor())return;
+        await run(async(target,current)=>{
+          const ids=items().filter(i=>selected.has(i.id)).map(i=>i.id);
+          if(!ids.length)throw Error('请先勾选文件。');
+          const values=root.readParseSettings();
+          await target.bulk(ids,{chunk_strategy:values.chunk_strategy,chunk_size:values.chunk_size,chunk_overlap:values.chunk_overlap},'overwrite');
+          if(!current())return;
+          message('所选文件的切片设置已更新；已有正文将复用，只需更新切片结果。');
+        });
+      }));
     }
-    const progressSummary=node('p',undefined,'preparation-counts');progressSummary.setAttribute('role','status');
+    const parseHeading=node('h3','文件解析','preparation-progress-heading');
+    const progressSummary=node('div',undefined,'batch-counts preparation-progress-summary');progressSummary.setAttribute('role','status');
     const resultList=node('div',undefined,'preparation-files');
     const retryAll=makeButton('重试失败或过期项',()=>reparse(items().filter(retryable).map(i=>i.id)));
-    stages[2].append(progressSummary,retryAll,resultList);
+    stages[2].append(parseHeading,progressSummary,retryAll,resultList);
     const publishList=node('div',undefined,'preparation-files'),publicationSummary=node('p',undefined,'preparation-counts');
     const confirmationIntro=node('p',undefined,'subtle');stages[3].append(confirmationIntro,publicationSummary,publishList);
     const footer=node('div',undefined,'library-wizard-navigation');
@@ -103,7 +111,8 @@
     previewHeader.append(previewTitle,previewActions);overlay.append(previewHeader,previewContent);
     overlay.addEventListener('cancel',event=>{event.preventDefault();closePreview();});
     const refreshTools=node('div',undefined,'preparation-toolbar');refreshTools.append(makeButton('刷新未完成文件',async()=>{
-      if(editing||busy||uploading)throw Error('请先完成当前上传或保存设置。');
+      if(busy||uploading)throw Error('请先完成当前上传或保存设置。');
+      if(!finishEditor())return;
       if(!session)return;const target=session,ticket=generation;await restorePreparation(target);if(ticket!==generation)return;const finished=clearSubmittedSession(target);if(!finished)restoreSettings();render();schedule();message(finished?'文件均已提交，可继续添加新文件；进度请到“处理批次”查看。':'已刷新未完成文件，请核对设置后继续。');
     }));
     container.append(nav,notice,...stages,refreshTools,footer,overlay);host.append(container);
@@ -161,7 +170,7 @@
       if(value>0&&!items().length){showError(Error('请先上传有效文件。'));return;}
       if(value>=2&&!items().some(i=>!['staged','cancelled'].includes(i.status))){showError(Error('请先完成配置并开始解析。'));return;}
       if(value===3&&!items().some(ready)){showError(Error('没有解析完整的资料，请先重试失败项。'));return;}
-      if(editing){showError(Error('请先保存或取消当前设置。'));return;}
+      if(!finishEditor())return;
       const ticket=generation;if(step===1&&value>1)await run(async(target,current)=>{await target.configureSettings(settings(),configurationVersion);if(current())configurationVersion=target.snapshot().settings_version||0;});if(ticket!==generation)return;
       if(value===1)configurationVersion=session.snapshot().settings_version||0;
       step=Math.max(0,Math.min(3,value));render();schedule();
@@ -178,9 +187,11 @@
       const row=node('article',undefined,'preparation-file');row.dataset.status=item.status;row.dataset.itemId=item.id;
       const heading=node('div',undefined,'preparation-file-heading');
       if(phase===1||phase===3){const label=node('label',undefined,'preparation-select'),check=node('input');check.type='checkbox';check.checked=selected.has(item.id);check.disabled=item.status==='published'||phase===3&&(!ready(item)||(requiresIndependent(item)&&!independent.has(item.id)));check.setAttribute('aria-label','选择 '+item.original_name);check.onchange=()=>{check.checked?selected.add(item.id):selected.delete(item.id);if(phase===3)render();else updateFooter();};label.append(check);heading.append(label);}
-      heading.append(node('strong',item.options?.title||item.original_name),node('span',P.progressLabel(item),'preparation-state'));row.append(heading);
+      const title=item.options?.title||item.original_name;
+      heading.append(node('strong',title),node('span',P.progressLabel(item),'preparation-state'));row.append(heading);
       const size=item.size_bytes<1024?item.size_bytes+' B':item.size_bytes<1048576?(item.size_bytes/1024).toFixed(1)+' KB':(item.size_bytes/1048576).toFixed(1)+' MB';
-      row.append(node('p',item.original_name+(item.size_bytes?' · '+size:''),'preparation-filename'));
+      const fileInfo=[item.original_name!==title?item.original_name:null,item.size_bytes?size:null].filter(Boolean);
+      if(fileInfo.length)row.append(node('p',fileInfo.join(' · '),'preparation-filename'));
       if(phase!==0)row.append(node('p',summary(item.options),'preparation-scope'));
       if(item.reusable||item.duplicate_of)row.append(node('p','检测到相同文件；兼容的解析结果或运行任务将复用。','subtle'));
       if(phase===3&&ready(item)&&(requiresIndependent(item)||item.duplicate_of||independent.has(item.id))){
@@ -189,9 +200,10 @@
         copy.onchange=()=>{if(copy.checked){independent.add(item.id);selected.add(item.id);}else{independent.delete(item.id);selected.delete(item.id);}render();};label.append(copy,node('span','作为独立资料入库'));row.append(label);
       }
       if(['running','queued','cancelling'].includes(item.status)){
-        const progress=node('progress');progress.setAttribute('aria-label',P.progressLabel(item));
+        const track=node('div',undefined,'batch-progress batch-progress--file'),progress=node('progress');
+        progress.setAttribute('aria-label',item.original_name+'解析进度');
         if(item.progress?.total>0){progress.max=item.progress.total;progress.value=item.progress.completed;}
-        row.append(progress);
+        track.append(progress);row.append(track);
         if(item.started_at){const seconds=Math.max(0,Math.floor((Date.now()-new Date(item.started_at))/1000));row.append(node('small',`已耗时 ${seconds} 秒`+(item.heartbeat_at?' · 最近活动 '+window.DisplayTime.format(item.heartbeat_at):'')));}
       }
       if(item.error)row.append(node('p',typeof item.error==='string'?item.error:item.error.message||JSON.stringify(item.error),'preparation-error'));
@@ -199,7 +211,7 @@
       actions.append(makeButton('原件预览',()=>previewOriginal(item)));
       if(phase===0)actions.append(makeButton('移除',()=>run(()=>session.remove(item.id))));
       if(phase===1&&item.status!=='published'){
-        const settingsButton=makeButton('设置',()=>openEditor(item));settingsButton.classList.add('preparation-settings-toggle');settingsButton.setAttribute('aria-controls',editor.id);settingsButton.setAttribute('aria-expanded',String(Boolean(editing&&editorItemId===item.id)));actions.append(settingsButton);
+        const settingsButton=makeButton('设置',()=>openEditor(item),'secondary preparation-settings-toggle');settingsButton.setAttribute('aria-controls',editor.id);settingsButton.setAttribute('aria-expanded','false');actions.append(settingsButton);
       }
       if(phase>=2&&ready(item))actions.append(makeButton('查看正文与切片',()=>previewResult(item)),makeButton('重新拆分',()=>rechunk([item.id])));
       if(phase===2&&['queued','running'].includes(item.status))actions.append(makeButton('取消解析',()=>run(()=>session.cancel([item.id]))));
@@ -213,7 +225,7 @@
       if(step===3)normalisePublication();
       editor.inert=Boolean(busy);configTools.inert=Boolean(busy);publishList.inert=busy==='publish';
       if(!editing){editor.hidden=true;bulkEditorHost.append(editor);}
-      bulk.setAttribute('aria-expanded',String(Boolean(editing&&editorItemId===null&&!editor.hidden)));
+      bulk.setAttribute('aria-expanded',String(editing?.itemId===null));
       stages.forEach((e,i)=>e.hidden=step!==i);tabs.forEach((e,i)=>e.setAttribute('aria-current',step===i?'step':'false'));
       for(const [phase,list] of [[0,uploadList],[1,configList],[2,resultList],[3,publishList]]){
         if(phase===1&&step===1&&editing)continue;
@@ -226,8 +238,15 @@
         if(entry.error)row.append(makeButton('重试上传',()=>uploadOne(file,entry)),makeButton('移除失败文件',()=>{uploads.delete(file);render();}));
         uploadList.append(row);
       }
-      const count=states=>items().filter(i=>states.includes(i.status)).length;
-      progressSummary.textContent=`已完成 ${count(['completed','reused','published'])} / ${items().length} · 正在解析 ${count(['running'])} · 排队 ${count(['queued'])} · 失败 ${count(['failed'])} · 需重新解析 ${count(['stale'])}`;
+      if(step===2){
+        const files=items(),count=states=>files.filter(i=>states.includes(i.status)).length;
+        const totals=[['completed','已完成 '+count(['completed','reused','published'])+' / '+files.length+' 份'],
+          ...[['running','解析中'],['queued','排队'],['failed','失败'],['stale','需重新解析']]
+            .flatMap(([state,label])=>{const n=count([state]);return n?[[state,label+' '+n]]:[];})];
+        progressSummary.replaceChildren(...totals.map(([state,label])=>{
+          const chip=node('span',label,'batch-count');chip.dataset.status=state;return chip;
+        }));
+      }
       const publication=viewData.publication_settings||{};
       confirmationIntro.textContent=processing().description+' 解析结果直接复用，提交后在“处理批次”查看进度。';
       publicationSummary.textContent='处理方式：'+processing().label+(publication.ontology_id?' · 本体版本：'+publication.ontology_id:'');
@@ -237,12 +256,16 @@
       const blocked=Boolean(busy),submitting=busy==='publish';
       tabs.forEach(e=>e.disabled=blocked);
       previous.hidden=step===0;previous.disabled=blocked;next.disabled=blocked||uploading>0;
-      submitStatus.hidden=!submitting;
-      submitStatus.textContent=submitting?'正在创建处理批次，提交成功后将自动打开进度。':'';
+      const unsaved=step===1&&editing?.hasChanges();
+      submitStatus.hidden=!submitting&&!unsaved;
+      submitStatus.textContent=submitting?'正在创建处理批次，提交成功后将自动打开进度。':unsaved?'有未保存的资料设置':'';
       next.setAttribute('aria-busy',String(submitting));
-      const parseCount=items().filter(i=>selected.has(i.id)&&i.status!=='published').length;
-      const chosen=items().filter(i=>selected.has(i.id)&&i.status!=='published'),reusable=chosen.filter(i=>i.reusable).length,
+      const chosen=items().filter(i=>selected.has(i.id)),parseCount=chosen.length,reusable=chosen.filter(i=>i.reusable).length,
         pending=chosen.filter(i=>!i.reusable&&['queued','running'].includes(i.existing_task_status||i.status)).length;
+      const bulkEditing=editing?.itemId===null;
+      all.disabled=none.disabled=bulkEditing;
+      bulk.disabled=blocked||!parseCount;
+      for(const check of configList.querySelectorAll('.preparation-select input'))check.disabled=bulkEditing;
       configSummary.textContent=`已选 ${parseCount} 份 · 需要解析 ${parseCount-reusable-pending} 份 · 可复用 ${reusable} 份 · 已有运行任务 ${pending} 份`;
       const retryCount=items().filter(retryable).length;
       retryAll.textContent=`重试失败或过期项（${retryCount}）`;retryAll.disabled=blocked||retryCount===0;
@@ -302,27 +325,41 @@
       const wrap=node('label',undefined,'preparation-field'),input=node(type==='select'?'select':'input');
       if(type!=='select')input.type=type;input.value=value??'';input.setAttribute('aria-label',label);wrap.append(node('span',label),input);return {wrap,input};
     }
+    function editorToggle(itemId){
+      if(itemId===null)return bulk;
+      return [...configList.children].find(row=>row.dataset.itemId===itemId)?.querySelector('.preparation-settings-toggle');
+    }
+    function clearEditor(){
+      editing=null;editor.hidden=true;editorStatus.hidden=true;
+      vocabularyObserver.disconnect();vocabularyRefreshers.clear();
+    }
+    function showEditorError(text){
+      editorStatus.textContent=text;editorStatus.hidden=false;editorStatus.focus();
+    }
+    function finishEditor(){
+      if(!editing)return true;
+      if(editing.hasChanges()){
+        showEditorError('请先保存或取消当前设置。');return false;
+      }
+      clearEditor();render();return true;
+    }
     function openEditor(item){
       if(busy)throw Error('正在保存设置，请稍候。');
+      const itemId=item?.id??null;
       if(editing){
-        if(editorItemId===(item?.id||null)){
-          editor.hidden=!editor.hidden;
-          const control=item?[...configList.children].find(e=>e.dataset.itemId===item.id)?.querySelector('.preparation-settings-toggle'):bulk;
-          control?.setAttribute('aria-expanded',String(!editor.hidden));
-          if(!editor.hidden)editor.scrollIntoView?.({block:'nearest'});return;
-        }
-        throw Error('请先展开当前设置，保存或取消后再设置其他文件。');
+        const same=editing.itemId===itemId;
+        if(!finishEditor())return;
+        if(same){editorToggle(itemId)?.focus();return;}
+        if(itemId!==null){item=items().find(entry=>entry.id===itemId);if(!item)return;}
       }
       const ids=item?[item.id]:items().filter(i=>selected.has(i.id)).map(i=>i.id);
       const editorVersions=Object.fromEntries(items().filter(i=>ids.includes(i.id)).map(i=>[i.id,i.metadata_version]));
       if(!ids.length)throw Error('请先勾选要批量设置的文件。');
-      if(items().some(i=>ids.includes(i.id)&&i.status==='published'))throw Error('已提交入库的资料请到资料库修订。');
-      editing=ids;editorItemId=item?.id||null;editor.replaceChildren();editor.hidden=false;
-      vocabularyObserver.disconnect();vocabularyRefreshers.clear();
-      if(item){
-        const row=[...configList.children].find(e=>e.dataset.itemId===item.id);row.append(editor);row.querySelector('.preparation-settings-toggle').setAttribute('aria-expanded','true');
-      }else{bulkEditorHost.append(editor);bulk.setAttribute('aria-expanded','true');}
+      editor.replaceChildren();editor.hidden=false;
+      (item?editorToggle(itemId).closest('.preparation-file'):bulkEditorHost).append(editor);
+      editorToggle(itemId).setAttribute('aria-expanded','true');
       editor.append(node('h3',item?'设置：'+item.original_name:`批量设置 ${ids.length} 份资料`));
+      if(!item)editor.append(node('p','勾选要修改的字段，再保存到所选文件。','preparation-editor-help'));
       const options=item?.options||{},controls=[],grid=node('div',undefined,'preparation-editor-grid');
       const more=node('details',undefined,'preparation-more'),moreGrid=node('div',undefined,'preparation-editor-grid');more.append(node('summary','时间与识别、切片设置'),moreGrid);
       const add=(key,label,control,read)=>{
@@ -396,22 +433,35 @@
       editor.append(grid,more);
       const bulkMode=field('应用方式',null,'select');
       for(const [value,label] of [['fill','只填未设置项'],['overwrite','覆盖所选文件的勾选字段']]){const o=node('option',label);o.value=value;bulkMode.input.append(o);}
-      if(!item)editor.append(bulkMode.wrap,node('p','只修改勾选字段；覆盖操作会更新以上所选文件。','subtle'));
-      const tools=node('div',undefined,'preparation-toolbar');tools.append(makeButton('取消设置',()=>{editing=null;editorItemId=null;editor.hidden=true;render();}),makeButton('保存设置',()=>run(async(target,current)=>{
-        const fields={};for(const control of controls)if(control.enable.checked){
-          const value=control.read();
-          if(control.key.includes('.')){const [group,name]=control.key.split('.');fields[group]??={};fields[group][name]=value;}
-          else fields[control.key]=value;
+      if(!item)editor.append(bulkMode.wrap);
+      const inputValue=input=>input.type==='checkbox'?input.checked:input.value;
+      const initial=[...editor.querySelectorAll('input, select')].map(input=>[input,inputValue(input)]);
+      const draft=editing={itemId,hasChanges:()=>initial.some(([input,value])=>inputValue(input)!==value)};
+      const tools=node('div',undefined,'preparation-toolbar preparation-editor-actions');
+      tools.append(editorStatus,makeButton('取消设置',()=>{clearEditor();render();editorToggle(itemId)?.focus();}),makeButton('保存设置',async()=>{
+        const ticket=generation;
+        try{
+          await run(async(target,current)=>{
+            const fields={};for(const control of controls)if(control.enable.checked){
+              const value=control.read();
+              if(control.key.includes('.')){const [group,name]=control.key.split('.');fields[group]??={};fields[group][name]=value;}
+              else fields[control.key]=value;
+            }
+            if(!Object.keys(fields).length)throw Error('请至少勾选一个要修改的字段。');
+            if(item)await target.configure(item.id,P.applyFields(options,fields),item.metadata_version);else await target.bulk(ids,fields,bulkMode.input.value,editorVersions);
+            if(!current())return;
+            clearEditor();message('设置已保存。修改平台或时间不会重新识别正文。');
+          });
+          if(ticket===generation)editorToggle(itemId)?.focus();
+        }catch(error){
+          if(editing===draft)showEditorError(error.message||String(error));
         }
-        if(!Object.keys(fields).length)throw Error('请至少勾选一个要修改的字段。');
-        if(item)await target.configure(item.id,P.applyFields(options,fields),item.metadata_version);else await target.bulk(ids,fields,bulkMode.input.value,editorVersions);
-        if(!current())return;
-        editing=null;editorItemId=null;editor.hidden=true;message('设置已保存。修改平台或时间不会重新识别正文。');
-      }),''));editor.append(tools);editor.scrollIntoView?.({block:'nearest'});
+      },''));
+      editor.append(tools);updateFooter();editor.scrollIntoView?.({block:'nearest'});
     }
     async function reparse(ids){
       if(!ids.length)throw Error('没有需要重新解析的文件。');
-      if(editing)throw Error('请先保存或取消当前设置。');
+      if(!finishEditor())return;
       await run(async(target,current)=>{
         await target.parse(ids);if(!current())return;
         if(overlay.open)closePreview();
@@ -421,7 +471,7 @@
     async function rechunk(ids){
       // 已解析文件按当前切片设置重新拆分：正文与识别结果复用，不重复 OCR/转写。
       if(!ids.length)throw Error('没有需要重新拆分的文件。');
-      if(editing)throw Error('请先保存或取消当前设置。');
+      if(!finishEditor())return;
       await run(async(target,current)=>{
         await target.configureSettings(settings(),configurationVersion);if(!current())return;
         configurationVersion=target.snapshot().settings_version||0;
@@ -431,7 +481,7 @@
       });
     }
     async function startParse(){
-      if(editing)throw Error('请先保存或取消当前设置。');
+      if(!finishEditor())return;
       await run(async(target,current)=>{
         const ids=items().filter(i=>selected.has(i.id)&&i.status!=='published').map(i=>i.id);if(!ids.length)throw Error('请勾选要解析的文件。');
         await target.configureSettings(settings(),configurationVersion);if(!current())return;configurationVersion=target.snapshot().settings_version||0;
@@ -599,13 +649,13 @@
     function clearSubmittedSession(target=session){
       if(!target||target!==session||!viewData.items?.length||items().length||uploading>0||uploads.size>0)return false;
       clearTimeout(timer);target.dispose();session=null;viewData={items:[]};step=0;configurationVersion=0;
-      selected.clear();independent.clear();locals.clear();uploads.clear();editing=null;editorItemId=null;editor.hidden=true;
+      selected.clear();independent.clear();locals.clear();uploads.clear();clearEditor();
       try{root.localStorage?.removeItem(key());}catch{}
       if(material==='regulatory')selectMode('documents');
       return true;
     }
     function reset(){
-      clearTimeout(timer);session?.dispose();session=null;viewData={items:[]};owner=null;generation++;step=0;selected.clear();independent.clear();locals.clear();uploads.clear();uploading=0;busy=null;editing=null;editorItemId=null;editor.hidden=true;hideNotice();previewScope?.dispose?.();previewScope=null;if(overlay.open)overlay.close();render();
+      clearTimeout(timer);session?.dispose();session=null;viewData={items:[]};owner=null;generation++;step=0;selected.clear();independent.clear();locals.clear();uploads.clear();uploading=0;busy=null;clearEditor();hideNotice();previewScope?.dispose?.();previewScope=null;if(overlay.open)overlay.close();render();
     }
     function selectMode(value){
       const mode=D.getElementById('extraction-mode');

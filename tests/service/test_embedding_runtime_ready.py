@@ -235,13 +235,13 @@ def test_warming_queries_fail_promptly_through_json_and_sse_while_keyword_stays_
         assert client.post(base + '/search', json={'query': '未成年', 'retrieval_mode': 'keyword'}).status_code == 200
 
 
-def remote_encoder(monkeypatch):
+def remote_encoder(monkeypatch, model='test-model'):
     monkeypatch.setenv('KG_EMBEDDING_BASE_URL', 'https://embedding.invalid/v1')
-    monkeypatch.setenv('KG_EMBEDDING_MODEL', 'test-model')
+    monkeypatch.setenv('KG_EMBEDDING_MODEL', model)
     monkeypatch.setenv('KG_EMBEDDING_API_KEY', 'test-only-key')
     monkeypatch.setenv('KG_EMBEDDING_DIMENSION', '2')
     response = {'data': [{'index': 0, 'embedding': [1.0, 0.0]}]}
-    state = {'response': response, 'error': None, 'calls': 0}
+    state = {'response': response, 'error': None, 'calls': 0, 'opened': 0, 'closed': 0}
     class Client:
         def post(self, *args, **kwargs):
             state['calls'] += 1
@@ -250,7 +250,11 @@ def remote_encoder(monkeypatch):
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: state['response'])
     @contextmanager
     def external_client(*args, **kwargs):
-        yield Client()
+        state['opened'] += 1
+        try:
+            yield Client()
+        finally:
+            state['closed'] += 1
     monkeypatch.setattr(embeddings, 'external_client', external_client)
     return embeddings.RemoteEncoder(), state
 
@@ -279,3 +283,189 @@ def test_remote_wrong_dimension_cannot_leave_a_previous_success_ready(monkeypatc
     with pytest.raises(embeddings.EmbeddingDimensionMismatch):
         encoder.encode(['wrong dimension'])
     assert encoder.runtime_ready is False
+
+
+def test_index_embedding_requests_reuse_and_close_the_scoped_client(monkeypatch):
+    encoder, state = remote_encoder(monkeypatch)
+    with pytest.raises(RuntimeError):
+        with encoder.reuse_http_client():
+            assert encoder.encode(['first']) == [[1.0, 0.0]]
+            assert encoder.encode(['second']) == [[1.0, 0.0]]
+            assert (state['calls'], state['opened'], state['closed']) == (2, 1, 0)
+            state['error'] = httpx.ConnectError('unavailable')
+            encoder.encode(['failed request'])
+    assert (state['opened'], state['closed']) == (1, 1)
+    state['error'] = None
+    assert encoder.encode(['query outside index job']) == [[1.0, 0.0]]
+    assert (state['opened'], state['closed']) == (2, 2)
+
+
+def test_bge_m3_recovers_a_long_frozen_chunk_without_changing_result_order(monkeypatch):
+    encoder, _ = remote_encoder(monkeypatch, model='BAAI/bge-m3')
+    long_text = '条' * 10585 + '末尾'
+    calls = []
+
+    def respond(request):
+        texts = json.loads(request.content)['input']
+        calls.append(texts)
+        if any(len(text.encode('utf-8')) > 8192 for text in texts):
+            return httpx.Response(400, json={'message': 'The parameter is invalid.'})
+        vectors = [[1.0, 0.0] if text == 'first' else [0.0, 1.0] for text in texts]
+        return httpx.Response(200, json={'data': [
+            {'index': index, 'embedding': vector} for index, vector in enumerate(vectors)
+        ]})
+
+    @contextmanager
+    def external_client(*args, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(embeddings, 'external_client', external_client)
+    assert encoder.encode(['first', long_text, 'last']) == [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]
+    assert encoder.runtime_ready
+    assert calls[0] == ['first', long_text, 'last']
+    sent = [text for batch in calls[1:] for text in batch]
+    assert sent[0] == 'first' and sent[-1] == 'last'
+    assert ''.join(sent[1:-1]) == long_text
+    assert len(sent[1:-1]) > 1
+    assert all(len(text.encode('utf-8')) <= 4096 for text in sent[1:-1])
+
+
+def test_short_bge_m3_request_with_http_400_is_not_retried(monkeypatch):
+    encoder, _ = remote_encoder(monkeypatch, model='BAAI/bge-m3')
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(400, json={'message': 'The parameter is invalid.'})
+
+    @contextmanager
+    def external_client(*args, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(embeddings, 'external_client', external_client)
+    with pytest.raises(RuntimeError, match='400'):
+        encoder.encode(['short'])
+    assert len(calls) == 1
+
+
+def test_http_400_uses_local_only_for_the_rejected_request(monkeypatch):
+    encoder, _ = remote_encoder(monkeypatch, model='BAAI/bge-m3')
+    local_calls, remote_calls = [], []
+
+    def local_encode(texts):
+        local_calls.append(texts)
+        if texts == ['double failure']:
+            raise RuntimeError('local encoding failed')
+        return [[0.0, 1.0] for _ in texts]
+
+    encoder._set_local_fallback(SimpleNamespace(dimension=2, encode=local_encode))
+
+    def respond(request):
+        texts = json.loads(request.content)['input']
+        remote_calls.append(texts)
+        if texts != ['healthy']:
+            return httpx.Response(400)
+        return httpx.Response(200, json={'data': [{'index': 0, 'embedding': [1.0, 0.0]}]})
+
+    @contextmanager
+    def external_client(*args, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(embeddings, 'external_client', external_client)
+    assert encoder.encode(['rejected']) == [[0.0, 1.0]]
+    with pytest.raises(RuntimeError, match='400.*local encoding failed'):
+        encoder.encode(['double failure'])
+    assert encoder.encode(['healthy']) == [[1.0, 0.0]]
+    assert local_calls == [['rejected'], ['double failure']]
+    assert remote_calls == [['rejected'], ['double failure'], ['healthy']]
+
+
+def test_siliconflow_bge_m3_bounds_requests_before_the_first_post(monkeypatch):
+    encoder, _ = remote_encoder(monkeypatch, model='BAAI/bge-m3')
+    encoder.url = 'https://api.siliconflow.cn/v1'
+    long_text = '中' * 8400
+    requests = []
+
+    class Tokenizer:
+        def encode_batch(self, texts):
+            return [SimpleNamespace(ids=range(len(text) + 2)) for text in texts]
+
+    def respond(request):
+        texts = json.loads(request.content)['input']
+        requests.append(texts)
+        assert len(texts) <= 32
+        assert all(len(text) + 2 <= 8192 for text in texts)
+        return httpx.Response(200, json={'data': [
+            {'index': index, 'embedding': [0.0, 1.0] if text.startswith('中') else [1.0, 0.0]}
+            for index, text in enumerate(texts)
+        ]})
+
+    @contextmanager
+    def external_client(*args, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(embeddings, '_bge_m3_tokenizer', lambda: Tokenizer(), raising=False)
+    monkeypatch.setattr(embeddings, 'external_client', external_client)
+
+    ordinary = [str(index) for index in range(33)]
+    assert encoder.encode(ordinary) == [[1.0, 0.0]] * 33
+    assert list(map(len, requests)) == [32, 1]
+    requests.clear()
+    assert encoder.encode(['first', long_text, 'last']) == [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]
+    sent = [text for group in requests for text in group]
+    assert sent[0] == 'first' and sent[-1] == 'last'
+    assert len(sent) > 3 and ''.join(sent[1:-1]) == long_text
+
+
+def test_bad_embedding_request_logs_identifiers_without_text(monkeypatch, caplog):
+    encoder, _ = remote_encoder(monkeypatch)
+    confidential = 'specific text submitted for embedding'
+
+    @contextmanager
+    def external_client(*args, **kwargs):
+        def respond(_):
+            return httpx.Response(400, json={'code': 20015, 'message': confidential},
+                                  headers={'x-request-id': 'probe-400'})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            yield client
+
+    monkeypatch.setattr(embeddings, 'external_client', external_client)
+    embeddings.LOG.addHandler(caplog.handler)
+    try:
+        with pytest.raises(RuntimeError, match='400'):
+            encoder.encode([confidential])
+    finally:
+        embeddings.LOG.removeHandler(caplog.handler)
+    assert '20015' in caplog.text and 'probe-400' in caplog.text
+    assert confidential not in caplog.text
+
+
+def test_embedding_cache_commits_successful_provider_groups(tmp_path):
+    from knowledge_service.integrations.embedding_cache import CachedDocumentEncoder
+
+    class Encoder:
+        identity = 'provider-with-request-limit'
+        dimension = 2
+        request_item_limit = 32
+
+        def __init__(self):
+            self.submitted = []
+
+        def encode(self, texts):
+            self.submitted.append(list(texts))
+            if len(self.submitted) == 2:
+                raise RuntimeError('second request rejected')
+            return [[1.0, 0.0] for _ in texts]
+
+    encoder = Encoder()
+    cached = CachedDocumentEncoder(encoder, tmp_path)
+    texts = [f'item {i}' for i in range(33)]
+    with pytest.raises(RuntimeError, match='second request rejected'):
+        cached.encode(texts)
+    assert cached.encode(texts) == [[1.0, 0.0]] * 33
+    assert encoder.submitted == [texts[:32], texts[32:], texts[32:]]

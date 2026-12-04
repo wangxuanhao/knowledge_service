@@ -5,10 +5,12 @@ from ..utils.filters import matches_filter
 
 
 MATERIAL_FIELD = 'metadata.material_category'
+REGULATORY_MATERIALS = {'field': MATERIAL_FIELD, 'op': 'eq', 'value': 'regulatory'}
 PLATFORM_MATERIALS = {'or': [
     {'field': MATERIAL_FIELD, 'op': 'eq', 'value': 'platform_rule'},
     {'field': MATERIAL_FIELD, 'op': 'exists', 'value': False},
 ]}
+MATERIALS = {'regulation': REGULATORY_MATERIALS, 'rule': PLATFORM_MATERIALS}
 
 
 class ComparisonConflict(ValueError):
@@ -22,27 +24,33 @@ class RegulatoryComparison:
         self.store = RegulatoryComparisonStore(self.repo)
 
     def articles(self, project, document_id):
+        return self.chunks(project, document_id, 'regulation')
+
+    def chunks(self, project, document_id, side):
         with self.repo.independent_read_view() as reader:
             doc = reader.get_record(project, document_id)
-            metadata = doc.get('metadata', {})
-            if doc['kind'] != 'document' or metadata.get('material_category') != 'regulatory':
-                raise KeyError(document_id)
-            if metadata.get('status') != 'ready':
-                raise ComparisonConflict('请等待资料入库完成后再匹配。')
+            self._check_document(doc, side)
             rows = reader.document_chunks(project, document_id)
         rows.sort(key=lambda row: (row.get('metadata', {}).get('start_char', 0), row['id']))
         return [self.evidence(row) for row in rows]
 
+    @staticmethod
+    def _check_document(document, side):
+        if document['kind'] != 'document' or not matches_filter(document, MATERIALS[side]):
+            raise KeyError(document['id'])
+        if document.get('metadata', {}).get('status') != 'ready':
+            raise ComparisonConflict('请等待资料入库完成后再关联。')
+
     def _regulation(self, project, version):
+        return self._chunk(project, version, 'regulation')
+
+    def _chunk(self, project, version, side):
         row = self.repo.get_record_version(project, version)
-        if row['kind'] != 'chunk' or row.get('metadata', {}).get('material_category') != 'regulatory':
+        if row['kind'] != 'chunk' or not row.get('source_id') or not matches_filter(row, MATERIALS[side]):
             raise KeyError(version)
         if row.get('superseded_at') or row.get('metadata', {}).get('_deleted'):
-            raise ComparisonConflict('法规切片已更新，请重新打开法规资料。')
-        document = self.repo.get_record(project, row['source_id'])
-        meta = document.get('metadata', {})
-        if meta.get('status') != 'ready' or meta.get('material_category') != 'regulatory':
-            raise ComparisonConflict('请等待法规入库完成后再匹配。')
+            raise ComparisonConflict('原文片段已更新，请重新打开资料并选择当前版本。')
+        self._check_document(self.repo.get_record(project, row['source_id']), side)
         return row
 
     @staticmethod
@@ -61,22 +69,37 @@ class RegulatoryComparison:
             'stale': bool(row.get('superseded_at') or meta.get('_deleted')),
         }
 
-    def match(self, project, version, platform, requirement):
-        regulation = self._regulation(project, version)
-        scope = {'platforms': {'mode': 'specific', 'values': [platform]}} if platform else None
+    def match(self, project, version, platform, requirement, side='regulation'):
+        anchor = self._chunk(project, version, side)
+        reverse = side == 'rule'
+        filters = REGULATORY_MATERIALS if reverse else PLATFORM_MATERIALS
+        scope = {'platforms': {'mode': 'specific', 'values': [platform]}} if platform and not reverse else None
         result = self.service.search(project, {
-            'query': (requirement or regulation['text'])[:10000],
+            'query': (requirement or anchor['text'])[:10000],
             'kinds': ['chunk'], 'k': 12, 'k_chunks': 12, 'k_per_platform': 12,
-            'applicability': scope, 'filters': PLATFORM_MATERIALS,
+            'applicability': scope, 'filters': filters,
             'retrieval_mode': 'hybrid', 'hybrid_strategy': 'fusion',
         })
-        rules = {row['version_id']: row for row in result['hits']
-                 if row.get('kind') == 'chunk' and row.get('source_id')
-                 and row['source_id'] != regulation['source_id']
-                 and matches_filter(row, PLATFORM_MATERIALS)}
+        candidates = {row['version_id']: row for row in result['hits']
+                      if row.get('kind') == 'chunk' and row.get('source_id')
+                      and row['source_id'] != anchor['source_id'] and matches_filter(row, filters)}
         complete = result.get('complete', True)
-        match_id = self.store.add(project, regulation, platform, requirement, list(rules.values()), complete)
-        return {'candidate_count': len(rules), 'complete': complete, 'match_id': match_id}
+        match_id = None
+        if reverse:
+            saved = self.store.add_reverse(project, anchor, platform, requirement, candidates.values(), complete)
+        else:
+            match_id = self.store.add(project, anchor, platform, requirement, list(candidates.values()), complete)
+            saved = match_id is not None
+        if not saved:
+            raise ComparisonConflict('原文片段已更新，请选择当前版本并重新匹配。')
+        return {'candidate_count': len(candidates), 'complete': complete, 'match_id': match_id}
+
+    def link(self, project, regulation_version, rule_version, platform, reason, actor):
+        regulation = self._regulation(project, regulation_version)
+        rule = self._chunk(project, rule_version, 'rule')
+        if not self.store.link(project, regulation, rule, platform, reason, actor):
+            raise ComparisonConflict('对应候选已拒绝或原文片段已更新，请重新核对。')
+        return {'status': 'confirmed'}
 
     def mark_not_found(self, project, version, platform, requirement, match_id, reason, actor):
         regulation = self._regulation(project, version)
@@ -85,12 +108,13 @@ class RegulatoryComparison:
         return {'status': 'not_found'}
 
     def listing(self, project, document=None, status=None, source_version=None, offset=0, *,
-                regulation_chunk_version=None, platform=None, requirement=None):
+                regulation_chunk_version=None, rule_chunk_version=None, platform=None, requirement=None):
         with self.repo.independent_read_view() as reader:
             reader.get_project(project)
             rows = RegulatoryComparisonStore(reader).listing(
                 project, document=document, status=status, source_version=source_version, offset=offset, limit=51,
-                regulation_chunk_version=regulation_chunk_version, platform=platform, requirement=requirement)
+                regulation_chunk_version=regulation_chunk_version, rule_chunk_version=rule_chunk_version,
+                platform=platform, requirement=requirement)
             items = rows[:50]
             versions = list(dict.fromkeys(version for row in items
                         for version in (row['regulation_chunk_version'], row['rule_chunk_version']) if version))
@@ -101,7 +125,17 @@ class RegulatoryComparison:
             row['rule'] = evidence.get(row['rule_chunk_version'])
             if status is None:
                 row.pop('reviewed_by', None)
+                if row.get('scope_review'):
+                    row['scope_review'].pop('actor', None)
+                    row['scope_review'].pop('reviewed_by', None)
         return {'items': items, 'next_offset': offset + 50 if len(rows) > 50 else None}
+
+    def finish_scope_review(self, project, identifier, expected_document_version_id, reason, actor):
+        result = self.store.finish_scope_review(project, identifier, expected_document_version_id,
+                                                reason, actor)
+        if result is None:
+            raise ComparisonConflict('本次范围复核已处理或依据的资料范围已更新，请刷新。')
+        return {'scope_review': result}
 
     def decide(self, project, identifier, status, reason, actor):
         if not self.store.decide(project, identifier, status, reason, actor):

@@ -30,14 +30,29 @@ def test_source_pagination_keeps_the_directory_bounded(redesign_page, width, hei
     next_page = page.locator('#source-page-next')
     next_page.wait_for()
     assert previous.is_disabled()
-    assert status.inner_text() == '第 1 / 50 页'
+    assert status.inner_text() == '第 1 / 50 页 · 每页 20 条'
     next_page.click()
     page.locator('#source-list [data-source="d-20"]').wait_for()
     assert rows.count() == 20
-    assert status.inner_text() == '第 2 / 50 页'
+    assert status.inner_text() == '第 2 / 50 页 · 每页 20 条'
     assert rows.first.locator('b').inner_text() == '资料 20'
-    assert page.locator('.source-results-toolbar').evaluate(
-        '(node) => node.scrollWidth <= node.clientWidth + 1')
+    for viewport_width in (1440, 1024, 800) if width == 1440 else (width,):
+        page.set_viewport_size({'width': viewport_width, 'height': height})
+        bounds = page.locator('.source-results-toolbar').evaluate('''node => {
+            const summary = node.querySelector('.source-summary');
+            const centers = ['#source-processing-mode', '#source-file-type', '.source-summary',
+                '#source-page-prev', '#source-page-next'].map(selector => {
+                const rect = node.querySelector(selector).getBoundingClientRect();
+                return rect.y + rect.height / 2;
+            });
+            return {width: node.clientWidth, scrollWidth: node.scrollWidth, centers,
+                summaryHeight: summary.getBoundingClientRect().height,
+                lineHeight: parseFloat(getComputedStyle(summary).lineHeight)};
+        }''')
+        assert bounds['scrollWidth'] <= bounds['width'] + 1, (viewport_width, bounds)
+        if viewport_width >= 1024:
+            assert max(bounds['centers']) - min(bounds['centers']) <= 1, (viewport_width, bounds)
+            assert bounds['summaryHeight'] <= bounds['lineHeight'] + 1, (viewport_width, bounds)
     previous.click()
     page.locator('#source-list [data-source="d-0"]').wait_for()
     assert rows.count() == 20

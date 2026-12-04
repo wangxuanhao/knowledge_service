@@ -11,7 +11,7 @@
     nav.append(group);
   }
   const management=document.createElement('section');management.className='nav-group nav-management';management.dataset.layer='system';
-  const title=document.createElement('h2');title.textContent='管理';management.append(title);
+  const title=document.createElement('h2');title.textContent='系统管理';management.append(title);
   for(const name of ['projects','useradmin','llm-models']){const button=buttons.get(name);if(button)management.append(button);}
   nav.after(management);
   // Internal destinations stay registered so their original loaders and deep links remain usable.

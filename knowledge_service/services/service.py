@@ -14,7 +14,7 @@ from copy import copy, deepcopy
 
 from ..core.logging import copy_log_context, log_context, project_operation
 from ..core.net import external_client
-from ..core.llm_config import current_llm
+from ..core.llm_config import completion_options, current_llm
 from .llm_runtime import llm_operation
 
 from ..models import IngestSettings, RecordWrite
@@ -102,6 +102,16 @@ def public(record):
     return {k: v for k, v in record.items() if k != 'embedding'}
 
 
+def _same_processing_receipt(prior, document):
+    if not prior or prior.get('kind') != 'document':
+        return False
+    if any(prior.get(key) != document.get(key) for key in ('text', 'valid_from', 'valid_until')):
+        return False
+    task_fields = {'active_stage', 'uploaded_at'}
+    return ({key: value for key, value in prior['metadata'].items() if key not in task_fields}
+            == {key: value for key, value in document['metadata'].items() if key not in task_fields})
+
+
 class KnowledgeService:
     def __init__(self, repository, encoder, milvus_store=None,
                  projection_drain=None):
@@ -137,18 +147,24 @@ class KnowledgeService:
         from ..integrations.semantica_adapter import snapshot
         return snapshot(rows, valid_at)
 
-    def entity_resolver(self):
+    def embedding_for(self, project_id, *, pending=False, document=False):
+        models = getattr(self, 'embedding_models', None)
+        if models is not None:
+            return models.encoder(project_id, pending=pending, document=document)
+        return getattr(self, 'document_encoder', None) if document else self.encoder
+
+    def entity_resolver(self, project_id=None):
         """Use the current Milvus connection for every entity matching request."""
         from .entity_resolution import EntityResolver
-        return EntityResolver(self.repository, self.encoder, self.milvus_store)
+        encoder = self.encoder if project_id is None else self.embedding_for(project_id)
+        return EntityResolver(self.repository, encoder, self.milvus_store)
 
     def ontology_drafts(self, *, publish=False):
         """Construct the governed ontology workflow inside the service layer."""
         from .ontology_drafts import OntologyDrafts
-        return OntologyDrafts(
-            self.repository,
-            publisher=self.repository if publish else None,
-        )
+        drafts = OntologyDrafts(self.repository, publisher=self.repository if publish else None)
+        drafts.llm_models = self.llm_models
+        return drafts
 
     def reconnect_vector_store(self, force=False):
         """Retry a failed startup connection through the composition boundary."""
@@ -309,7 +325,15 @@ class KnowledgeService:
                 self.annotate_structure_pending(project_id, scoped)
                 return scoped
             prepared = []
-            planning_snapshot = self.repository.formal_write_snapshot(project_id)
+            planning_snapshot = None
+            if (operation == 'extract' and completion and expected_versions is not None
+                    and not (revision or assertions or pending_assertions or assertion_decisions
+                             or resolution_reviews or resolution_decisions or ledger
+                             or conflict_actions or quarantine_conflicts)):
+                planning_snapshot = self.repository._document_completion_snapshot(
+                    project_id, completion[0], records)
+            if planning_snapshot is None:
+                planning_snapshot = self.repository.formal_write_snapshot(project_id)
             current = {r['id']: r for r in planning_snapshot['records']}
             ids = set()
             for raw in records:
@@ -724,7 +748,8 @@ class KnowledgeService:
             'relation': request.get('k_relations', 5),
             'attribute': request.get('k_attributes', 5),
         }
-        engine = RetrievalEngine(self.repository, self.encoder, self.milvus_store)
+        encoder = self.embedding_for(project_id)
+        engine = RetrievalEngine(self.repository, encoder, self.milvus_store)
         platform_filter = applicability['platforms']
         platforms = platform_filter['values']
         explicit_platform = bool(platforms)
@@ -935,7 +960,7 @@ class KnowledgeService:
             diagnostic['type_hits'] = (unrestricted.get('ontology_expansion', {}).get('type_hits', 0)
                 if unrestricted is not None else sum(
                     item[2].get('ontology_expansion', {}).get('type_hits', 0) for item in group_results))
-        result.update(embedding_model=self.encoder.identity, semantic=self.encoder.semantic)
+        result.update(embedding_model=encoder.identity, semantic=encoder.semantic)
         result['applicability'] = applicability
         LOG.info('检索完成：mode=%s 命中=%d 后端=%s', result.get('requested_mode', ''),
                  len(result['hits']), result.get('_backend', '本地'))
@@ -946,16 +971,14 @@ class KnowledgeService:
                              checkpoint_context=None, ordinal=0, settings=None):
         """Persist raw extraction before ID remapping, reconciliation and formal writes."""
         from .ingest_checkpoints import checkpoint_fingerprint
+        metadata = checkpoint_context.chunks[ordinal].get('metadata', {}) if checkpoint_context else {}
+        has_ocr = metadata.get('source_kind') == 'image_ocr' or metadata.get('ocr_block_ids')
         def extract():
             semaphore=getattr(self,'llm_semaphore',nullcontext())
             with semaphore:
                 if checkpoint_context:checkpoint_context.guard()
-                input_text=text
-                metadata=checkpoint_context.chunks[ordinal].get('metadata',{}) if checkpoint_context else {}
-                if metadata.get('source_kind')=='image_ocr' or metadata.get('ocr_block_ids'):
-                    input_text='以下内容包含图片 OCR 识别文字，可能存在识别错误；仅使用下方原文提供的证据。\n\n'+text
-                records=(extractor.discover(input_text,**discovery_options) if discovery_options is not None
-                         else extractor.extract(input_text,ontology))
+                records=(extractor.discover(text,**discovery_options) if discovery_options is not None
+                         else extractor.extract(text,ontology))
             return {'records':deepcopy(records),
                     'llm':current_llm().public_identity(),
                     'review_candidates':deepcopy(getattr(extractor,'review_candidates',[])),
@@ -967,7 +990,7 @@ class KnowledgeService:
                 text_hash=hashlib.sha256(text.encode()).hexdigest(),mode='discovery' if discovery_options is not None else 'ontology',
                 ontology=ontology.turtle if hasattr(ontology,'turtle') else checkpoint_context.ontology_fingerprint,
                 model=current_llm().model,base_url=current_llm().base_url,
-                prompt_version='semantica-v1',extractor_version=_source_file_fingerprint(
+                prompt_version='semantica-v2' if has_ocr else 'semantica-v1',extractor_version=_source_file_fingerprint(
                     __import__('pathlib').Path(__file__).resolve().parents[1]/'integrations/semantica_adapter.py'),
                 parser_version=_source_file_fingerprint(
                     __import__('pathlib').Path(__file__).resolve().parents[1]/'integrations/markdown_parser.py'),
@@ -1041,9 +1064,15 @@ class KnowledgeService:
         document = dict(id=doc_id, kind='document', text=request['text'], metadata=metadata,
                         valid_from=request.get('valid_from'), valid_until=request.get('valid_until'))
         with self.repository._formal_write_transaction() if checkpoint_context else nullcontext():
-            receipt = self.repository._put_record_for_operation(
-                project_id, document, expected_version=prior['version'] if prior else 0, operation=operation_context)
-        run=self.repository.create_ingest_run(project_id,doc_id,receipt['version_id'])
+            # The batch has a readable processing receipt. Keep it as the
+            # evidence anchor when OCR and time resolution leave its content unchanged.
+            if checkpoint_context and _same_processing_receipt(prior, document):
+                receipt = prior
+            else:
+                receipt = self.repository._put_record_for_operation(
+                    project_id, document, expected_version=prior['version'] if prior else 0,
+                    operation=operation_context)
+            run=self.repository.create_ingest_run(project_id,doc_id,receipt['version_id'])
         has_prepared_chunks='_prepared_chunks' in request
         chunk_stage='reusing_chunks' if has_prepared_chunks else 'chunking'
         run=self.repository.update_ingest_run(project_id,run['id'],run['version'],status='running',active_stage=chunk_stage)
@@ -1096,7 +1125,7 @@ class KnowledgeService:
                 if (getattr(extract_method, '__module__', '').endswith('.semantica_adapter')
                         and getattr(extract_method, '__name__', '') == 'extract'
                         and not current_llm().configured):
-                    raise RuntimeError('请在模型管理中设置默认 LLM，或配置 KG_LLM_API_KEY、KG_LLM_BASE_URL、KG_LLM_MODEL')
+                    raise RuntimeError('请在「项目管理 → 设置 → 模型配置」为本项目启用大模型')
                 version = selected_ontology_version or self.repository.get_ontology(project_id)
                 extractor = SemanticaExtractor(
                     attribute_extractor=extract_attributes)
@@ -1346,16 +1375,17 @@ class KnowledgeService:
                 existing_chunks={chunk['id']:0 for chunk in chunk_records}
                 retired_chunks=[]
                 if prior:
-                    for chunk in chunk_records:
-                        try:existing_chunks[chunk['id']]=self.repository.latest_record_revision(project_id,chunk['id'])['version']
-                        except KeyError:existing_chunks[chunk['id']]=0
                     current_ids={chunk['id'] for chunk in chunk_records}
+                    unseen_ids=current_ids.copy()
                     for old in self.repository.document_chunks(project_id,doc_id):
+                        existing_chunks[old['id']]=old['version']
+                        unseen_ids.discard(old['id'])
                         if old['id'] in current_ids:continue
                         tombstone={key:value for key,value in old.items() if key in RecordWrite.model_fields}
                         tombstone['metadata']={**tombstone.get('metadata',{}),'_deleted':True}
                         retired_chunks.append(tombstone)
-                        existing_chunks[old['id']]=old['version']
+                    # An ID absent from live chunks may have a historical tombstone.
+                    existing_chunks.update(self.repository.latest_record_revision_numbers(project_id, unseen_ids))
                 from ..domain.entity_identity import IdentityResolutionStale
                 original_derived=deepcopy(derived)
                 original_reviews=deepcopy(request.get('_resolution_reviews',[]))
@@ -1435,6 +1465,16 @@ class KnowledgeService:
                                 readiness_patch={key:value for key,value in final_readiness.items() if key!='search_ready'},
                                 counts_patch={'chunks_succeeded':len(saved_chunks),
                                     'assertions_pending':len(review_candidates),'records_accepted':len(saved)})
+                            summary = {'pending_reviews': len(review_candidates),
+                                       'discovery_candidates': sum(candidate.get('kind') in {'entity', 'relation', 'attribute'}
+                                                                   for candidate in discovery_candidates),
+                                       'discovery_exceptions': sum(candidate.get('kind') == 'exception'
+                                                                   for candidate in discovery_candidates),
+                                       'run_id': completed_run['id'], 'status': completed_run['status'],
+                                       'active_stage': completed_run['active_stage'],
+                                       'readiness': completed_run['readiness']}
+                            if checkpoint_context:
+                                checkpoint_context.record_publication(completed, saved, summary, public_settings)
                         run=completed_run
                         break
                     except IdentityResolutionStale:
@@ -1443,12 +1483,7 @@ class KnowledgeService:
             self._drain_projections(project_id)
             event(f'文档检索已就绪 · 切片 {len(saved_chunks)} 条',98)
             event(f'落库完成 · {len(saved)} 条派生记录 · 文档 {doc_id}',99)
-            return {'document': public(completed), 'records': [public(r) for r in saved],
-                    'pending_reviews':len(review_candidates),
-                    'discovery_candidates':sum(item.get('kind') in {'entity','relation','attribute'} for item in discovery_candidates),
-                    'discovery_exceptions':sum(item.get('kind')=='exception' for item in discovery_candidates),
-                    'run_id':run['id'],'status':run['status'],'active_stage':run['active_stage'],
-                    'readiness':run['readiness']}
+            return {'document': public(completed), 'records': [public(r) for r in saved], **summary}
         except Exception as exc:
             if checkpoint_context:checkpoint_context.guard()
             failure_details={}
@@ -1528,13 +1563,14 @@ class KnowledgeService:
                 config = current_llm()
                 url, key, model = config.base_url, config.api_key, config.model
                 if not all((url, key, model)):
-                    raise RuntimeError('请配置 KG_LLM_BASE_URL、KG_LLM_API_KEY、KG_LLM_MODEL 以生成回答')
+                    raise RuntimeError('请在「项目管理 → 设置 → 模型配置」为本项目启用大模型')
                 called = True
                 with external_client(120) as client:
                     response = client.post(url+'/chat/completions', headers={'Authorization': f'Bearer {key}'}, json={
                         'model': model, 'messages': answer_messages(request['query'], material,
                             as_of=retrieval.get('as_of'), known_at=retrieval.get('known_at'),
-                            answer_purpose=retrieval.get('answer_purpose'),attribute_conflicts=retrieval.get('attribute_conflicts'))})
+                            answer_purpose=retrieval.get('answer_purpose'),attribute_conflicts=retrieval.get('attribute_conflicts')),
+                        **completion_options(model)})
                     response.raise_for_status()
                     try:
                         answer = response.json()['choices'][0]['message']['content']

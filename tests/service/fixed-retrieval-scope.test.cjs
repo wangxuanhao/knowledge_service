@@ -57,7 +57,7 @@ test('a late save from an old selection cannot release or overwrite a newer pend
   pending[1].resolve();await second;assert.equal(environment.preparing,false);assert.equal(environment.streams,1);assert.equal(environment.qaHistory[0].text,'问题 B');
 });
 
-test('opened content filter rail discovers business metadata for current retrieval and graph',async()=>{
+test('expanding more fields discovers business metadata for current retrieval and graph',async()=>{
   const source=read('workspace.js');
   for(const sample of [{page:'search',purpose:'retrieval',mode:'hybrid',expected:1},
     {page:'qa',purpose:'retrieval',mode:'keyword',expected:1},
@@ -68,8 +68,10 @@ test('opened content filter rail discovers business metadata for current retriev
     const values={'scope-purpose':sample.purpose,'search-mode':sample.mode,'qa-mode':sample.mode,'scope-known-at':sample.knownAt||''};
     let requests=0;const original={filters:unsupported,known_at:sample.knownAt||null},before=JSON.stringify(original);
     const metadataLookup=require('../../knowledge_service/web/workspace-context.js').createLookup();
-    const environment={current:'p',get:id=>({value:values[id]||''}),details:{open:true},cb:{facets:[],conditions:[]},scope:()=>original,window:{ScopeFields:fields,WorkspaceContext:{page:sample.page,isContentPage:()=>true}},endpoint:value=>value,api:async()=>{requests++;return {fields:[{field:'metadata.region'}],records:1};},renderFacetChoices(){},renderCB(){},metadataLookup,displayedMetadataKey:null,JSON};
+    const environment={current:'p',get:id=>({value:values[id]||''}),details:{open:true},moreFields:{open:false},cb:{facets:[],conditions:[]},scope:()=>original,window:{ScopeFields:fields,WorkspaceContext:{page:sample.page,isContentPage:()=>true}},endpoint:value=>value,api:async()=>{requests++;return {fields:[{field:'metadata.region'}],records:1};},renderFacetChoices(){},renderCB(){},metadataLookup,displayedMetadataKey:null,JSON};
     vm.createContext(environment);vm.runInContext(declaration(source,'usesPostgresFields')+'\n'+declaration(source,'discoverMetadata')+';this.discover=discoverMetadata;',environment);
+    await environment.discover();assert.equal(requests,0);
+    environment.moreFields.open=true;
     await environment.discover();assert.equal(requests,sample.expected,JSON.stringify(sample));assert.equal(JSON.stringify(original),before);
   }
 });
@@ -91,7 +93,7 @@ test('UI keeps explicit graph purpose and loads versioned runtime resources once
 test('applying the shared editor preserves dedicated ontology/kind scope and original metadata AST',()=>{
   const applied={ontology_scope:'ids',ontology_ids:['o1'],kinds:['entity'],filters:unsupported,applicability:{platforms:{mode:'specific',values:['旧平台']}}},before=JSON.stringify(applied);
   const controls={'cb-raw-json':JSON.stringify(unsupported),'filters':JSON.stringify(unsupported)};
-  const environment={current:'p',context:{read:()=>applied},get:id=>({value:controls[id]||'',focus(){}}),window:{TemporalScope:require('../../knowledge_service/web/temporal-scope.js')},JSON,Date,Error};
+  const environment={current:'p',context:{read:()=>applied},materialValue:()=>undefined,get:id=>({value:controls[id]||'',focus(){}}),window:{TemporalScope:require('../../knowledge_service/web/temporal-scope.js')},JSON,Date,Error};
   vm.createContext(environment);vm.runInContext(declaration(read('workspace-context-ui.js'),'capture')+';this.captureScope=capture;',environment);
   const captured=environment.captureScope();
   assert.equal(captured.ontology_scope,'ids');assert.equal(JSON.stringify(captured.ontology_ids),'["o1"]');assert.equal(JSON.stringify(captured.kinds),'["entity"]');

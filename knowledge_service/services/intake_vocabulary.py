@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from rdflib import RDFS
 
+from ..core.llm_config import completion_options
 from ..core.net import external_client
 from ..domain.ontology_names import canonical_name
 from .hierarchy_suggestion import strip_code_fence
@@ -125,16 +126,16 @@ def _model_groups(config, keys, vocabulary):
                             ensure_ascii=False, separators=(',', ':'))
     if len(user_input) > 100_000:
         raise ValueError('本次参与类型比对的术语过多，请分批预览')
-    options = {}
+    options = completion_options(config.model)
     if urlsplit(config.base_url).hostname == 'api.deepseek.com':
-        options = {'thinking': {'type': 'disabled'}, 'response_format': {'type': 'json_object'}}
+        options.update(thinking={'type': 'disabled'}, response_format={'type': 'json_object'})
     with external_client(55, proxy=config.proxy) as client:
         response = client.post(config.base_url.rstrip('/') + '/chat/completions',
                                headers={'Authorization': f'Bearer {config.api_key}'},
-                               json={'model': config.model, 'temperature': 0,
+                               json={**options, 'model': config.model, 'temperature': 0,
                                      'max_tokens': min(config.max_tokens, 8192),
                                      'messages': [{'role': 'system', 'content': _PROMPT},
-                                                  {'role': 'user', 'content': user_input}], **options})
+                                                  {'role': 'user', 'content': user_input}]})
         response.raise_for_status()
         choice = response.json()['choices'][0]
     if not isinstance(choice, dict) or choice.get('finish_reason') == 'length':

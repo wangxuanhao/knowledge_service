@@ -5,6 +5,7 @@ Semantica 的图并不取代权威的双时态仓库。
 """
 from __future__ import annotations
 
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -14,7 +15,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel,Field,StrictBool,StrictFloat,StrictInt,StrictStr
 
 from ..core.time import normalize_time
-from ..core.llm_config import current_llm
+from ..core.llm_config import completion_options, current_llm
 from ..core.logging import log_operation
 from ..domain.ontology_names import canonical_name
 from ..utils.attributes import primitive_datatype
@@ -23,6 +24,37 @@ from ..utils.diagnostics import event, redact, stage
 LOG = logging.getLogger('knowledge_service.semantica_adapter')
 _snapshot_warmup_lock = Lock()
 _snapshot_warmup: Thread | None = None
+
+
+def _create_dsv4_provider(**kwargs):
+    from semantica.semantic_extract.providers import OpenAIProvider
+
+    provider = OpenAIProvider(**kwargs)
+    if provider.client is None:
+        return provider
+    create = provider.client.chat.completions.create
+
+    # Semantica filters generation kwargs before calling the SDK, including on retries.
+    @wraps(create)
+    def create_completion(**request):
+        options = completion_options(provider.model)
+        template = options.pop('chat_template_kwargs')
+        extra_body = request.get('extra_body') or {}
+        request.update(options, extra_body={**extra_body, 'chat_template_kwargs': {
+            **extra_body.get('chat_template_kwargs', {}), **template}})
+        return create(**request)
+
+    provider.client.chat.completions.create = create_completion
+    return provider
+
+
+def _semantica_provider(model):
+    if model != 'dsv4':
+        return 'openai'
+    from semantica.semantic_extract.registry import provider_registry
+
+    provider_registry.register('vllm-dsv4', _create_dsv4_provider)
+    return 'vllm-dsv4'
 
 
 def _load_snapshot_context_graph():
@@ -571,6 +603,10 @@ INPUT_JSON:\n'''+json.dumps(payload,ensure_ascii=False)
     return relations
 
 
+class ExtractionModelNotConfigured(RuntimeError):
+    code = 'llm_not_configured'
+
+
 class SemanticaExtractor:
     def __init__(self, *, attribute_extractor: Callable[..., Any] | None = None):
         self.attribute_extractor = attribute_extractor
@@ -580,12 +616,12 @@ class SemanticaExtractor:
         """按已发布术语优先归类，发现缺失的业务定义。"""
         llm = current_llm()
         if not llm.configured:
-            raise RuntimeError('Semantica LLM 需要默认模型，或环境变量 KG_LLM_API_KEY、KG_LLM_BASE_URL、KG_LLM_MODEL')
+            raise ExtractionModelNotConfigured('当前项目未配置抽取所需的语言模型')
         if not text.strip():
             raise ValueError('抽取文本不能为空')
         exceptions=[]
         try:
-            config = dict(provider='openai', llm_model=llm.model,
+            config = dict(provider=_semantica_provider(llm.model), llm_model=llm.model,
                           api_key=llm.api_key, base_url=llm.base_url,
                           silent_fail=False, max_tokens=_llm_max_tokens())
             guidance, aliases = _published_term_guidance(ontology_summary or {}, detailed_iris)
@@ -637,7 +673,7 @@ class SemanticaExtractor:
         }
         llm = current_llm()
         if not llm.configured:
-            raise RuntimeError('Semantica LLM 需要默认模型，或环境变量 KG_LLM_API_KEY、KG_LLM_BASE_URL、KG_LLM_MODEL')
+            raise ExtractionModelNotConfigured('当前项目未配置抽取所需的语言模型')
         if not text.strip():
             raise ValueError('抽取文本不能为空')
         if ontology is None:
@@ -679,7 +715,7 @@ class SemanticaExtractor:
             entity_types = [item['id'] for item in summary['classes']]
         if len(set(relation_types)) != len(relation_types):
             relation_types = [item['id'] for item in summary['relations']]
-        config = dict(provider='openai', llm_model=llm.model,
+        config = dict(provider=_semantica_provider(llm.model), llm_model=llm.model,
                       api_key=llm.api_key, base_url=llm.base_url,
                       silent_fail=False, max_tokens=_llm_max_tokens())
         try:

@@ -4,6 +4,8 @@ Automatic authority repair was replaced by explicit generation builds. Their
 captured inputs and confirmed receipts retain the same read-isolation contract.
 """
 import threading
+from dataclasses import replace
+from time import sleep
 
 import pytest
 
@@ -38,6 +40,33 @@ def capture_build(repo, project):
     return repo.projections.begin_rebuild(
         project, 'milvus', MILVUS_SCHEMA_VERSION, 'explicit-build', lease_guard=sync._rebuild_lease_guard,
         embedding_model='test', dim=1)
+
+
+def test_capture_read_view_survives_writer_delay_without_changing_normal_timeout(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'capture-delay')
+    try:
+        project = repo.create_project('capture delay')['id']
+        repo.put_record(project, {'id': 'chunk', 'kind': 'chunk', 'text': 'captured'})
+        configure = repo._db._configure_read_connection
+
+        def short_timeout(connection):
+            configure(connection)
+            connection.execute('SET idle_in_transaction_session_timeout = 200')
+
+        monkeypatch.setattr(repo._db, '_configure_read_connection', short_timeout)
+        persist = repo.projections._persist_rebuild_snapshot
+
+        def wait_for_writer(*args):
+            sleep(.4)
+            return persist(*args)
+
+        monkeypatch.setattr(repo.projections, '_persist_rebuild_snapshot', wait_for_writer)
+        build = capture_build(repo, project)
+        assert [row.record['id'] for row in build['records']] == ['chunk']
+        with repo.independent_read_view() as reader:
+            assert reader._db.execute('SHOW idle_in_transaction_session_timeout').fetchone()[0] == '200ms'
+    finally:
+        repo.close()
 
 
 def test_receipt_scan_uses_a_private_connection_and_does_not_block_business_reads_or_writes(tmp_path, monkeypatch):
@@ -124,7 +153,7 @@ def test_validation_reads_only_scanned_receipts_in_bounded_project_generation_ba
     if unexpected_row:
         rows.append(projection_row('unexpected-ghost'))
     store = MilvusStore(dim=1, encoder_identity='test')
-    store.check_collection = lambda **kwargs: store
+    store._load_if_needed = lambda **kwargs: None
 
     def scan(expression, params, fields):
         assert expression == 'project_id == {project} and index_version == {index}'
@@ -211,6 +240,100 @@ def test_captured_build_reads_exact_versions_and_aborts_if_a_captured_body_disap
     assert repo.projections.cursor(project, 'milvus')['active_destination'] is None
 
 
+def test_batched_snapshot_versions_keep_each_revision_source_contexts(tmp_path, monkeypatch):
+    from knowledge_service.repository import projection_inputs
+
+    repo = Repository(tmp_path / 'version-contexts')
+    try:
+        project = repo.create_project('version contexts')['id']
+        old = repo.put_record(project, {'id': 'a', 'kind': 'chunk', 'text': 'old'})
+        current = repo.put_record(project, {'id': 'a', 'kind': 'chunk', 'text': 'current'})
+        original_input = projection_inputs._input
+
+        def input_with_context(row):
+            value = original_input(row)
+            return replace(value, source_contexts=({'id': value.record['version_id']},))
+
+        monkeypatch.setattr(projection_inputs, '_input', input_with_context)
+        ids = [old['version_id'], current['version_id']]
+        values = ProjectionInputs(repo).snapshot_versions(project, ids)
+        assert {value.record['version_id']: value.source_contexts[0]['id'] for value in values} == {
+            version_id: version_id for version_id in ids}
+    finally:
+        repo.close()
+
+
+def test_catchup_bulk_prepares_versions_and_keeps_receipt_order(tmp_path, monkeypatch):
+    from test_projection_sync import Encoder, MemoryMilvus
+
+    repo = Repository(tmp_path / 'catchup-batch')
+    try:
+        project = repo.create_project('catchup batch')['id']
+        store = repo.projections
+        rebuild = capture_build(repo, project)
+        records = {
+            rid: repo.put_record(project, {'id': rid, 'kind': 'chunk', 'text': f'original {rid}'})
+            for rid in 'abcdef'}
+        records['a'] = repo.put_record(project, {'id': 'a', 'kind': 'chunk', 'text': 'revised a'})
+        state = dict(rebuild['state'], catalog=default_catalog().to_dict(), phase='catchup')
+        store.record_rebuild_progress(rebuild['claim'], MILVUS_SCHEMA_VERSION, state)
+        claim = store.claim_contiguous_batch(project, 'milvus', MILVUS_SCHEMA_VERSION,
+                                             build=rebuild['claim'])
+        version_reads, outbox_writes, receipt_inserts = [], [], []
+        interrupt_receipts = False
+        read_versions = ProjectionInputs.snapshot_versions
+        execute, executemany = repo._db.execute, repo._db.executemany
+
+        def track_versions(inputs, project_id, ids):
+            version_reads.append(tuple(ids))
+            return read_versions(inputs, project_id, ids)
+
+        def track_execute(sql, params=()):
+            if sql.lstrip().startswith('UPDATE projection_outbox'):
+                outbox_writes.append(1)
+            return execute(sql, params)
+
+        def track_executemany(sql, params):
+            if 'INSERT INTO milvus_vector_receipts' in sql:
+                receipt_inserts.append(1)
+                if interrupt_receipts and len(receipt_inserts) == 2:
+                    raise RuntimeError('interrupted receipt write')
+            return executemany(sql, params)
+
+        monkeypatch.setattr(ProjectionInputs, 'snapshot_versions', track_versions)
+        monkeypatch.setattr(repo._db, 'execute', track_execute)
+        monkeypatch.setattr(repo._db, 'executemany', track_executemany)
+        ids = tuple(dict.fromkeys(event['version_id'] for event in claim.events
+                                  if event['operation'] != 'tombstone'))
+        milvus = MemoryMilvus()
+        adapter = MilvusProjectionAdapter(milvus, encoder=Encoder())
+        sync = ProjectionSync(store, {'milvus': adapter}, schema_version=MILVUS_SCHEMA_VERSION)
+
+        sync._apply_milvus_claimed(adapter, project, claim)
+
+        assert version_reads == [ids]
+        assert len(outbox_writes) == 1
+        assert store.receipts.count(project, claim.index_version) == 0
+        assert store.cursor(project, 'milvus')['applied_seq'] == rebuild['snapshot_seq']
+        interrupt_receipts = True
+        with pytest.raises(RuntimeError, match='interrupted receipt write'):
+            store.ack_contiguous(claim, MILVUS_SCHEMA_VERSION)
+        assert store.receipts.count(project, claim.index_version) == 0
+        assert store.cursor(project, 'milvus')['applied_seq'] == rebuild['snapshot_seq']
+
+        interrupt_receipts = False
+        receipt_inserts.clear()
+        assert store.ack_contiguous(claim, MILVUS_SCHEMA_VERSION) == store.project_watermark(project)
+        assert len(receipt_inserts) == 2
+        expected = {rid: row['version_id'] for rid, row in records.items()}
+        assert {rid: row['version_id'] for (_, _, rid), row in milvus.rows.items()} == expected
+        assert {rid: row['version_id'] for rid, row in store.receipts.for_record_ids(
+            project, claim.index_version, list(records)).items()} == expected
+        assert store.receipts.count(project, claim.index_version) == len(records)
+    finally:
+        repo.close()
+
+
 @pytest.mark.parametrize('mismatch', ['version_id', 'fingerprint'])
 def test_receipt_validation_rejects_a_different_version_or_body_with_the_same_record_id(mismatch):
     row = projection_row(1)
@@ -220,7 +343,7 @@ def test_receipt_validation_rejects_a_different_version_or_body_with_the_same_re
     else:
         row['text'] = 'changed body'
     store = MilvusStore(dim=1, encoder_identity='test')
-    store.check_collection = lambda **kwargs: store
+    store._load_if_needed = lambda **kwargs: None
     store._query_pages = lambda *args: iter([row])
     result = MilvusProjectionAdapter(store).validate(
         'project', {'index_version': 2}, default_catalog(), expected=expected)

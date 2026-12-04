@@ -101,7 +101,23 @@ def row_scope(row, request):
 def classify(service, project, row, request):
     request = row_scope(row, request)
     contexts=None
-    if source_qualified(row) and hasattr(service.repository,'current_source_contexts'):
+    if request.get('source_material') and row.get('kind') in {'entity', 'relation', 'attribute'}:
+        from ..repository.material_contexts import MaterialContexts
+        material = MaterialContexts(service.repository)
+        existing = row.get('matched_source_context')
+        if existing:
+            key = (row['version_id'], existing['id'], existing['version'])
+            selected = material.confirm(project, request, [row['kind']], [key]).get(key)
+            if selected:
+                del selected['target_record_id']
+        else:
+            selected = material.representatives(project, request, [row['kind']], [row['version_id']]).get(row['version_id'])
+        if selected is None:
+            return None
+        contexts = [selected]
+        row = {**row, 'matched_source_context': selected,
+               'matched_source_contexts': row.get('matched_source_contexts') or {'authority': selected}}
+    elif source_qualified(row) and hasattr(service.repository,'current_source_contexts'):
         from ..repository.projection_contexts import ProjectionContexts
         from ..domain.applicability import build_scope_predicate
         cache=request.setdefault('_source_read_cache',{})
@@ -383,7 +399,7 @@ def apply_validity(service, project, context, request):
                    and request.get('_explicit_valid_at', request.get('valid_at') is not None))
     qualifications = {}
     # 先按实体批量读取同一时间视图下的来源上下文，后续按每条命中的范围确认支撑证据。
-    if hasattr(service.repository,'current_source_contexts'):
+    if not request.get('source_material') and hasattr(service.repository,'current_source_contexts'):
         from ..repository.projection_contexts import ProjectionContexts
         from ..domain.applicability import build_scope_predicate
         owners={row['id']:row for container in [context,*context.get('platform_groups',[])]

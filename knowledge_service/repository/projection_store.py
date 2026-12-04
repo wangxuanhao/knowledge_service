@@ -20,6 +20,13 @@ class ProjectionLeaseLost(RuntimeError):
     pass
 
 
+class ProjectionEncodingRetry(RuntimeError):
+    """Encoding failed before the remaining Milvus writes could be confirmed."""
+
+    completed_through: int | None = None
+    failed_through: int | None = None
+
+
 class ProjectionRebuildRequired(RuntimeError):
     """A normal delivery cannot cross a projection schema boundary."""
 
@@ -82,6 +89,24 @@ def claim_is_available(claim_token, claim_until, now):
     return (not claim_token or not claim_until
             or normalize_time(claim_until, allow_none=False)
             <= normalize_time(now, allow_none=False))
+
+
+def _expired_rebuild_checkpoint_is_resumable(cursor, now):
+    """Recover a frozen build when the old lease has no unconfirmed delta range."""
+    state = cursor.get('rebuild_state') or {}
+    applied = cursor.get('applied_seq')
+    snapshot = state.get('snapshot_seq')
+    return (
+        bool(cursor.get('claim_token') and cursor.get('claim_until'))
+        and claim_is_available(cursor['claim_token'], cursor['claim_until'], now)
+        and bool(state.get('build_id') and state.get('index_version'))
+        and state.get('phase') in {'snapshot_loading', 'catchup', 'validating'}
+        and not state.get('uncertain_write') and not state.get('requires_new_snapshot')
+        and type(snapshot) is int and type(applied) is int and 0 <= snapshot <= applied
+        and state.get('applied_seq') == applied
+        and cursor.get('claimed_from_seq') == applied + 1
+        and cursor.get('claimed_to_seq') == applied
+    )
 
 
 # 增量同步和搜索都依赖明确激活且可以继续维护的向量代际。
@@ -188,11 +213,11 @@ class ProjectionStore:
             AND COALESCE(payload::jsonb#>>'{metadata,_audit}','false')<>'true' LIMIT 1""",
             (project_id,)).fetchone() is not None
 
-    def _latest_index_job(self, project_id):
+    def _latest_index_job(self, project_id, kind='semantic_index'):
         row = self._db.execute("""SELECT payload FROM artifacts WHERE kind='job' AND project_id=?
-            AND payload::jsonb->>'kind'='semantic_index'
+            AND payload::jsonb->>'kind'=?
             ORDER BY CASE WHEN payload::jsonb->>'status' IN ('queued','running','retry_wait') THEN 0 ELSE 1 END,
-            payload::jsonb->>'created_at' DESC,id DESC LIMIT 1""", (project_id,)).fetchone()
+            payload::jsonb->>'created_at' DESC,id DESC LIMIT 1""", (project_id, kind)).fetchone()
         return json.loads(row['payload']) if row and isinstance(row['payload'], str) else row['payload'] if row else None
 
     def index_job(self, project_id):
@@ -203,6 +228,25 @@ class ProjectionStore:
             job = {key: job[key] for key in ('id','status','stage','progress','error','created_at','updated_at') if key in job}
             if job.get('error'):
                 job['error'] = redact(job['error'])
+        return job
+
+    def reconciliation_job(self, project_id):
+        with self.repository._lock:
+            job = self._latest_index_job(project_id, 'index_reconciliation')
+        if job:
+            return {key: job[key] for key in ('id', 'status', 'stage', 'progress', 'error',
+                                             'created_at', 'completed_at', 'result') if key in job}
+
+    def enqueue_reconciliation(self, job):
+        project = job['project_id']
+        with self.repository._transaction():
+            self.repository.get_project(project)
+            self._db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))',
+                             ('search-index-check:' + project,))
+            previous = self._latest_index_job(project, job['kind']) or {}
+            if previous.get('status') in {'queued', 'running', 'retry_wait'}:
+                return previous
+            self.repository.save_artifact('job', job)
         return job
 
     def index_summary(self, project_id, index_version):
@@ -255,6 +299,11 @@ class ProjectionStore:
     def receipts(self):
         from .projection_receipts import ProjectionReceipts
         return ProjectionReceipts(self)
+
+    @property
+    def encoding_failures(self):
+        from .projection_encoding_failures import ProjectionEncodingFailures
+        return ProjectionEncodingFailures(self)
 
     @property
     def generation_cleanups(self):
@@ -354,7 +403,7 @@ class ProjectionStore:
     # 处理者重放时可核对原事件的输入。生成新投影行校验失败会标记需要重建，避免继续写入不匹配的代际。
     def _milvus_envelope(self, project_id, operation, version_id, payload):
         from ..domain.search_filter_catalog import FilterCatalog
-        from ..domain.search_projection import build_projections
+        from ..domain.search_projection import build_generation_projections, supports_material_incident_contexts
         from .projection_inputs import ProjectionInputs
         cursor = self.cursor(project_id, 'milvus')
         if cursor is None or cursor.get('status') in {'failed', 'requires_rebuild'}:
@@ -373,10 +422,12 @@ class ProjectionStore:
             return {**envelope, 'record_id': payload['record_id']}
         try:
             catalog = FilterCatalog.from_dict(state['catalog'])
-            inputs = ProjectionInputs(self.repository).collect(project_id, version_ids=[version_id])
+            collector = ProjectionInputs(self.repository,
+                material_incident_contexts=supports_material_incident_contexts(state))
+            inputs = collector.collect(project_id, version_ids=[version_id])
             if not inputs:
                 return {**envelope, 'row': None}
-            rows = list(build_projections(inputs[0], catalog, index_version=state['index_version']))
+            rows = list(build_generation_projections(inputs[0], catalog, state))
             return {**envelope, 'rows': rows, 'row': rows[0] if rows else None,
                     'record_id': inputs[0].record['id']}
         except ValueError as exc:
@@ -519,6 +570,53 @@ class ProjectionStore:
                WHERE project_id=?''', (project_id,)).fetchone()
         return 0 if row is None else int(row['projection_seq'])
 
+    def reconciliation_record_ids(self, project_id, scope, identifier, watermark):
+        with self.repository._lock:
+            if scope == 'recent':
+                rows = self._db.execute('''
+                    SELECT DISTINCT COALESCE(payload->>'record_id',payload->>'id') AS id
+                    FROM projection_outbox WHERE project_id=? AND seq>? AND seq<=?
+                    ORDER BY id''', (project_id, max(0, watermark - 512), watermark)).fetchall()
+            else:
+                documents = [identifier]
+                if scope == 'batch':
+                    if not self._db.execute('SELECT 1 FROM ingest_batches WHERE project_id=? AND id=?',
+                                            (project_id, identifier)).fetchone():
+                        raise KeyError('未找到该上传批次')
+                    items = self._db.execute('''
+                        SELECT document_id,source_document_id FROM ingest_batch_items
+                        WHERE project_id=? AND batch_id=?''', (project_id, identifier)).fetchall()
+                    documents = list({value for item in items
+                                      for value in (item['document_id'], item['source_document_id']) if value})
+                rows = self._db.execute('''
+                    SELECT DISTINCT id FROM record_versions WHERE project_id=? AND read_kind='chunk'
+                    AND payload::jsonb->>'source_id'=ANY(?::text[]) ORDER BY id LIMIT 4097''',
+                    (project_id, documents)).fetchall()
+                if not rows and scope == 'document' and not self._db.execute('''
+                    SELECT 1 FROM record_versions WHERE project_id=? AND id=? AND read_kind='document'
+                    LIMIT 1''', (project_id, identifier)).fetchone():
+                    raise KeyError('未找到该项目的文档')
+        if len(rows) > 4096:
+            raise ValueError('该范围超过 4096 条记录，请按文档校验')
+        return [row['id'] for row in rows if row['id']]
+
+    def enqueue_milvus_repairs(self, project_id, schema_version, index_version, watermark, events):
+        """Submit confirmed discrepancies as ordinary fenced projection writes."""
+        with self.repository._transaction():
+            sequence = self._db.execute('''
+                SELECT projection_seq FROM project_projection_sequences WHERE project_id=? FOR UPDATE''',
+                (project_id,)).fetchone()
+            row = self._db.execute('''
+                SELECT * FROM projection_cursors WHERE project_id=? AND target='milvus' FOR UPDATE''',
+                (project_id,)).fetchone()
+            cursor = _decode_row(row) if row is not None else None
+            state = (cursor or {}).get('rebuild_state') or {}
+            if (sequence is None or int(sequence['projection_seq']) != watermark
+                    or not projection_is_ready(watermark, cursor, schema_version)
+                    or state.get('index_version') != index_version or state.get('phase') != 'ready'):
+                raise RuntimeError('项目索引已经变化，请重新校验后补齐')
+            return self._enqueue_batch(project_id, events)[-1]
+
     def _ensure_cursor(self, project_id, target, schema_version):
         self._db.execute(
             '''INSERT INTO projection_cursors
@@ -579,6 +677,11 @@ class ProjectionStore:
                         cursor.get('claim_token'), cursor.get('claim_until'), now):
                     return None
                 base = int(cursor['applied_seq'])
+                retry = rebuild_state.get('delivery_retry') if target == 'milvus' else None
+                if retry and base < retry['through']:
+                    if normalize_time(retry['retry_at']) > normalize_time(now):
+                        return None
+                    limit = min(limit, retry['limit'], retry['through'] - base)
             else:
                 if not rebuild_matches(cursor, build, schema_version, now):
                     raise ProjectionLeaseLost('projection rebuild lease was lost')
@@ -628,6 +731,26 @@ class ProjectionStore:
             claimed.expires_at = expires
             return claimed
 
+    def renew_milvus_catchup_claim(self, claimed):
+        """Validate and renew the entire unpublished Milvus claim in one statement."""
+        if claimed.target != 'milvus' or not claimed.build_id or claimed.index_version is None:
+            raise ValueError('Milvus catch-up requires a claimed index generation')
+        row = self._db.execute(
+            '''UPDATE projection_cursors
+               SET claim_until=clock_timestamp() + (? * interval '1 second'), updated_at=clock_timestamp()
+               WHERE project_id=? AND target='milvus' AND claim_owner=? AND claim_token=?
+                 AND claimed_from_seq=? AND claimed_to_seq=? AND claim_until>clock_timestamp()
+                 AND schema_version=? AND status='rebuilding' AND rebuild_state->>'phase'='catchup'
+                 AND rebuild_state->>'build_id'=? AND rebuild_state->>'index_version'=?
+               RETURNING claim_until''',
+            (self.delivery_lease_seconds, claimed.project_id, claimed.owner, claimed.token,
+             claimed.from_seq, claimed.to_seq, claimed.schema_version, claimed.build_id,
+             str(claimed.index_version))).fetchone()
+        if row is None:
+            raise ProjectionLeaseLost('Milvus catch-up claim lease was lost')
+        claimed.expires_at = row['claim_until']
+        return claimed
+
     def _locked_claim(self, claimed):
         cursor = _decode_row(self._db.execute(
             '''SELECT * FROM projection_cursors
@@ -644,27 +767,40 @@ class ProjectionStore:
     # 确认处理结果时重新核对在库的事件范围与本次领取列表，Milvus 同时记录已投递清单。
     # 一般消费确认后归还租约。重建保留控制权，清空本批范围后可以继续追下一批。
     # 持久化游标只能推进到连续完成的序号，暂时失败的事件仍保留重投机会。
-    def ack_contiguous(self, claimed, schema_version):
+    def ack_contiguous(self, claimed, schema_version, *, validation_records=None, through=None,
+                       rejected_vectors=None):
         with self.repository._transaction():
             cursor = self._locked_claim(claimed)
             if int(cursor['schema_version']) != int(schema_version):
                 raise ProjectionGap('projection schema changed while acknowledging')
+            end_seq = claimed.to_seq if through is None else through
+            if not claimed.from_seq <= end_seq <= claimed.to_seq or through is not None and claimed.build_id:
+                raise ProjectionGap('projection acknowledgement is outside the owned claim')
+            events = tuple(event for event in claimed.events if int(event['seq']) <= end_seq)
             rows = self._db.execute(
                 '''SELECT seq AS outbox_seq FROM projection_outbox
                    WHERE project_id=? AND seq BETWEEN ? AND ? ORDER BY seq''',
-                (claimed.project_id, claimed.from_seq, claimed.to_seq)).fetchall()
+                (claimed.project_id, claimed.from_seq, end_seq)).fetchall()
             actual = [int(row['outbox_seq']) for row in rows]
-            expected = [int(event['seq']) for event in claimed.events]
+            expected = [int(event['seq']) for event in events]
             if actual != expected:
                 raise ProjectionGap('claimed events no longer match authoritative outbox')
             if claimed.target == 'milvus':
                 state = dict(cursor.get('rebuild_state') or {})
-                self.receipts.apply_events(claimed, claimed.events, cursor=cursor)
+                if validation_records is not None:
+                    if (not claimed.build_id or state.get('verified_seq') != cursor['applied_seq']
+                            or 'validation_records' in state):
+                        raise ProjectionGap('Milvus delta validation checkpoint is not contiguous')
+                    state['validation_records'] = list(validation_records)
+                self.receipts.apply_events(claimed, events, cursor=cursor, rejected_vectors=rejected_vectors)
                 state.pop('expected_projection', None)
-                state.update(applied_seq=claimed.to_seq)
+                retry = state.get('delivery_retry')
+                if retry and (end_seq >= retry['through'] or rejected_vectors):
+                    state.pop('delivery_retry')
+                state.update(applied_seq=end_seq)
                 self._db.execute('UPDATE projection_cursors SET rebuild_state=? WHERE project_id=? AND target=? AND claim_token=?',
                                  (_json(state), claimed.project_id, claimed.target, claimed.token))
-            end = contiguous_end(int(cursor['applied_seq']), claimed.events)
+            end = contiguous_end(int(cursor['applied_seq']), events)
             watermark = self.project_watermark(claimed.project_id)
             rebuilding = claimed.build_id is not None
             status = ('rebuilding' if rebuilding else
@@ -691,11 +827,55 @@ class ProjectionStore:
                      claimed.target, claimed.token))
             return end
 
+    def mark_encoding_retry(self, claimed, schema_version, error):
+        """Confirm the successful prefix and narrow the next claim to the failed group."""
+        from ..utils.diagnostics import redact
+
+        with self.repository._transaction():
+            cursor = self._locked_claim(claimed)
+            if (claimed.target != 'milvus' or claimed.build_id
+                    or cursor['schema_version'] != schema_version):
+                raise ProjectionLeaseLost('projection encoding retry scope changed')
+            base = int(cursor['applied_seq'])
+            applied = base
+            failed_through = error.failed_through or claimed.to_seq
+            if not base < failed_through <= claimed.to_seq:
+                raise ProjectionGap('failed encoding scope is outside the owned claim')
+            if error.completed_through is not None:
+                if not base < error.completed_through < failed_through:
+                    raise ProjectionGap('completed prefix overlaps failed encoding')
+                applied = self.ack_contiguous(claimed, schema_version, through=error.completed_through)
+                cursor = self.cursor(claimed.project_id, 'milvus')
+            state = dict(cursor.get('rebuild_state') or {})
+            previous = state.get('delivery_retry') or {}
+            attempt = previous.get('attempts', 0) + 1 if previous.get('from_seq') == applied + 1 else 1
+            delay = min(60, 2 ** min(attempt, 6)) if failed_through - applied == 1 else 2
+            state['delivery_retry'] = {
+                'from_seq': applied + 1, 'through': max(failed_through, previous.get('through', 0)),
+                'limit': max(1, (failed_through - applied) // 2), 'attempts': attempt,
+                'retry_at': self._expiry(delay),
+            }
+            self._db.execute("""
+                UPDATE projection_cursors SET status='pending',last_error=?,rebuild_state=?,
+                    claim_owner=NULL,claim_token=NULL,claim_until=NULL,
+                    claimed_from_seq=NULL,claimed_to_seq=NULL,updated_at=?
+                WHERE project_id=? AND target='milvus'
+            """, (redact(error), _json(state), utc_now(), claimed.project_id))
+            return applied - base
+
     def mark_failed(self, claimed, error, schema_version=None):
         with self.repository._transaction():
+            if claimed.target == 'milvus' and claimed.build_id:
+                self._db.execute('SELECT projection_seq FROM project_projection_sequences WHERE project_id=? FOR UPDATE',
+                                 (claimed.project_id,)).fetchone()
             cursor = self._locked_claim(claimed)
             if schema_version is not None and int(cursor['schema_version']) != int(schema_version):
                 raise ProjectionLeaseLost('projection failure schema CAS failed')
+            build = cursor.get('rebuild_state') or {}
+            serving = build.get('serving_index') if claimed.build_id else None
+            if serving is not None:
+                self._restore_serving_index(claimed, build, serving, error)
+                return
             if claimed.target == 'milvus' and claimed.build_id and getattr(error, 'requires_rebuild', False):
                 state = dict(cursor.get('rebuild_state') or {})
                 state['requires_new_snapshot'] = True
@@ -717,6 +897,25 @@ class ProjectionStore:
             if result.rowcount != 1:
                 raise ProjectionLeaseLost('projection failure lost CAS')
 
+    def _restore_serving_index(self, claimed, build, serving, error):
+        applied = int(serving['applied_seq'])
+        watermark = self.project_watermark(claimed.project_id)
+        # Events created during the abandoned build can carry its envelope.
+        # Replay them against the restored generation before resuming new writes.
+        state = {**serving, 'index_version_floor': build['index_version'],
+                 'replay_projection_through': watermark}
+        result = self._db.execute("""UPDATE projection_cursors SET status=?,applied_seq=?,
+            rebuild_state=?,last_error=?,claim_owner=NULL,claim_token=NULL,claim_until=NULL,
+            claimed_from_seq=NULL,claimed_to_seq=NULL,updated_at=?
+            WHERE project_id=? AND target='milvus' AND claim_token=?""",
+            ('ready' if applied == watermark else 'pending', applied, _json(state),
+             str(error), utc_now(), claimed.project_id, claimed.token))
+        if result.rowcount != 1:
+            raise ProjectionLeaseLost('project index rollback lost CAS')
+        self._db.execute('''DELETE FROM projection_rebuild_snapshots
+            WHERE project_id=? AND target='milvus' AND build_id=?''', (claimed.project_id, claimed.build_id))
+        self.generation_cleanups.enqueue(claimed.project_id, build['index_version'])
+
     def projection_ready(self, project_id, target, schema_version):
         cursor = self.cursor(project_id, target)
         if (target == 'milvus'
@@ -730,7 +929,8 @@ class ProjectionStore:
                                       schema_version, now):
         state = milvus_delivery_state(cursor, schema_version, now)
         if state == 'requires_rebuild' and cursor.get('status') != state:
-            if cursor.get('claim_token'):
+            resumable = _expired_rebuild_checkpoint_is_resumable(cursor, now)
+            if cursor.get('claim_token') and not resumable:
                 frozen = dict(cursor.get('rebuild_state') or {})
                 frozen['uncertain_write'] = True
                 self._db.execute('UPDATE projection_cursors SET rebuild_state=? WHERE project_id=? AND target=?',
@@ -740,7 +940,8 @@ class ProjectionStore:
                        claim_owner=NULL,claim_token=NULL,claim_until=NULL,
                        claimed_from_seq=NULL,claimed_to_seq=NULL,updated_at=?
                    WHERE project_id=? AND target=?''',
-                ('Milvus generation is incomplete, incompatible, or has an unconfirmed write; '
+                ('索引任务中断，等待从当前代际的已确认断点恢复' if resumable else
+                 'Milvus generation is incomplete, incompatible, or has an unconfirmed write; '
                  'rebuild this project explicitly', now, project_id, target))
         return state
 
@@ -756,28 +957,90 @@ class ProjectionStore:
             return 'leased'
         return 'empty'
 
-    # 搜索在同一只读快照内读取游标及主库水位，只有可用且已追平的代际才能对外承接向量查询。
-    # 返回索引版本、筛选目录和模型维度，调用方可用同一套参数构造查询并核对结果是否仍属当前视图。
-    def search_index(self, project_id, schema_version):
+    # 在同一只读快照中选择已发布的代际。审计和冻结读取要求水位追平，普通检索可以逐条核验候选。
+    def search_index(self, project_id, schema_version, *, allow_pending=False):
         from ..domain.search_filter_catalog import FilterCatalog
         with self.repository.independent_read_view() as reader:
             store = reader.projections
             cursor = store.cursor(project_id, 'milvus')
             state = milvus_delivery_state(cursor, schema_version)
-            if state != 'available':
+            frozen = (cursor or {}).get('rebuild_state') or {}
+            serving = frozen.get('serving_index') if state != 'available' else None
+            if serving is not None and cursor['schema_version'] != schema_version:
+                serving = None
+            published_lease = state == 'leased' and frozen.get('phase') == 'ready'
+            if state != 'available' and serving is None and not (allow_pending and published_lease):
                 error = RuntimeError('项目向量索引不可用: ' + state + '；请在项目页面向量化或等待同步')
                 error.state = state
                 raise error
             watermark = store.project_watermark(project_id)
-            if not projection_is_ready(watermark, cursor, schema_version):
+            ready = (serving['applied_seq'] == watermark if serving is not None
+                     else projection_is_ready(watermark, cursor, schema_version))
+            if not ready and not allow_pending:
                 error = RuntimeError('项目向量索引正在追平，请稍后重试')
                 error.state = 'catching_up'
                 raise error
-            frozen = cursor.get('rebuild_state') or {}
+            applied = int(serving['applied_seq'] if serving is not None else cursor['applied_seq'])
+            if serving is not None:
+                frozen = serving
             catalog = FilterCatalog.from_dict(frozen['catalog'])
-            return {'index_version': int(frozen['index_version']), 'catalog': catalog.to_dict(),
+            result = {'index_version': int(frozen['index_version']), 'catalog': catalog.to_dict(),
                     'embedding_model': frozen['embedding_model'], 'dim': int(frozen['dim']),
                     'watermark': watermark,'search_capabilities':list(frozen.get('search_capabilities') or [])}
+            if allow_pending:
+                result.update(applied_seq=applied, index_pending=not ready)
+            return result
+
+    def published_search_index(self, project_id, schema_version):
+        return self.search_index(project_id, schema_version, allow_pending=True)
+
+    def confirm_published_search_rows(self, project_id, schema_version, index, rows, *, require_vector=False):
+        """Fence results against the published generation and each record's changes."""
+        with self.repository.independent_read_view() as reader:
+            store = reader.projections
+            current = store.published_search_index(project_id, schema_version)
+            applied = index['applied_seq']
+            if (current['index_version'] != index['index_version']
+                    or current['embedding_model'] != index['embedding_model']
+                    or current['applied_seq'] < applied):
+                raise RuntimeError('检索期间项目索引已变化，请稍后重试')
+            same_ready_snapshot = (not index['index_pending'] and not current['index_pending']
+                                   and current['watermark'] == applied)
+            if not rows or same_ready_snapshot:
+                return rows
+            keys = [(row.get('record_id') or row.get('id'), row.get('version_id'), row.get('vector_id'))
+                    for row in rows]
+            candidates = [dict(record_id=record, version_id=version, vector_id=vector)
+                          for record, version, vector in dict.fromkeys(keys)
+                          if record and version and (vector or not require_vector)]
+            confirmed = store._db.execute("""
+                WITH pending AS MATERIALIZED (
+                    SELECT version_id,payload,payload->'_milvus_projection' AS envelope
+                    FROM projection_outbox WHERE project_id=? AND seq>? AND seq<=?
+                ), dirty AS MATERIALIZED (
+                    SELECT DISTINCT id FROM pending p
+                    CROSS JOIN LATERAL (
+                        VALUES (p.payload->>'id'), (p.payload->>'record_id'),
+                               (p.envelope->>'record_id'), (p.envelope#>>'{row,record_id}')
+                        UNION
+                        SELECT value->>'record_id' FROM jsonb_array_elements(
+                            CASE WHEN jsonb_typeof(p.envelope->'rows')='array'
+                            THEN p.envelope->'rows' ELSE '[]'::jsonb END)
+                    ) affected(id) WHERE id IS NOT NULL
+                )
+                SELECT c.record_id,c.version_id,c.vector_id
+                FROM jsonb_to_recordset(?::jsonb) c(record_id text,version_id text,vector_id text)
+                WHERE NOT EXISTS (SELECT 1 FROM dirty d WHERE d.id=c.record_id)
+                  AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.version_id=c.version_id)
+                  AND EXISTS (
+                      SELECT 1 FROM milvus_vector_receipts r
+                      WHERE r.project_id=? AND r.index_version=? AND r.record_id=c.record_id
+                        AND r.version_id=c.version_id AND (c.vector_id IS NULL OR r.vector_id=c.vector_id)
+                  )
+            """, (project_id, applied, current['watermark'], _json(candidates),
+                  project_id, index['index_version'])).fetchall()
+        allowed = {(row['record_id'], row['version_id'], row['vector_id']) for row in confirmed}
+        return [row for row, key in zip(rows, keys) if key in allowed]
 
     def search_index_is_current(self, project_id, index_version, schema_version, watermark):
         try:
@@ -862,7 +1125,7 @@ class ProjectionStore:
     # 向量重建首先检查活动来源上下文能否用于索引。模型、维度变化或旧外部操作结果不明时创建新代际。
     # 能安全延续未完成构建时复用原 build_id。原租约释放或过期后，新的执行者才能接手。
     def begin_rebuild(self, project_id, target, schema_version, owner, *, lease_guard,
-                      embedding_model=None, dim=None):
+                      embedding_model=None, dim=None, keep_serving=False):
         if target=='milvus':
             support=self.repository.source_context_diagnostics(project_id)
             if support.get('missing_active',support.get('missing')) or support.get('invalid_active',support.get('invalid')):
@@ -879,6 +1142,9 @@ class ProjectionStore:
             now, expires = utc_now(), self._delivery_expiry()
             state = existing.get('rebuild_state') or {}
             unfinished = state.get('build_id') and state.get('phase') != 'ready'
+            available = claim_is_available(existing.get('claim_token'), existing.get('claim_until'), now)
+            expired_unconfirmed = (existing.get('claim_token') and available
+                                   and not _expired_rebuild_checkpoint_is_resumable(existing, now))
             if target == 'milvus' and ((state.get('catalog') or {}).get('fields') or
                     # An explicit schema upgrade needs a new frozen snapshot
                     # and generation; the lease check below still fences owners.
@@ -886,27 +1152,33 @@ class ProjectionStore:
                     state.get('uncertain_write') or state.get('requires_new_snapshot') or
                     (embedding_model is not None and state.get('embedding_model') != embedding_model) or
                     (dim is not None and state.get('dim') != dim) or
-                    (existing.get('claim_token') and claim_is_available(existing.get('claim_token'), existing.get('claim_until'), now))):
+                    expired_unconfirmed):
                 unfinished = False
-            if (not unfinished and not claim_is_available(
-                    existing.get('claim_token'), existing.get('claim_until'), now)):
+            if not unfinished and not available:
                 raise ProjectionLeaseLost(
                     'projection delivery or maintenance is already leased')
             if unfinished and int(existing['schema_version']) != int(schema_version):
                 raise ProjectionLeaseLost('projection rebuild schema CAS failed')
-            if unfinished and not claim_is_available(
-                    existing.get('claim_token'), existing.get('claim_until'), now):
+            if unfinished and not available:
                 raise ProjectionLeaseLost('projection rebuild is already leased')
             build_id = state['build_id'] if unfinished else str(uuid4())
             if not unfinished:
                 previous_state = state
                 state = {'build_id': build_id, 'phase': 'capturing'}
                 if target == 'milvus':
-                    version = int(previous_state.get('index_version') or 0) + 1
+                    version = max(previous_state.get('index_version') or 0,
+                                  previous_state.get('index_version_floor') or 0) + 1
+                    serving = previous_state.get('serving_index')
+                    delivery = milvus_delivery_state(existing, schema_version, now)
+                    if keep_serving and serving is None and delivery == 'available':
+                        serving = {**previous_state, 'applied_seq': int(existing['applied_seq'])}
+                    previous = serving['index_version'] if serving else previous_state.get('index_version')
                     for obsolete in {previous_state.get('index_version'), previous_state.get('previous_index_version')}:
-                        if obsolete and obsolete < version:
+                        if obsolete and obsolete < version and (serving is None or obsolete != previous):
                             self.generation_cleanups.enqueue(project_id, obsolete)
-                    state.update(index_version=version, previous_index_version=previous_state.get('index_version'))
+                    if serving is not None:
+                        state['serving_index'] = serving
+                    state.update(index_version=version, previous_index_version=previous)
                     if embedding_model is not None and dim is not None:
                         state.update(embedding_model=embedding_model, dim=dim)
             self._db.execute(
@@ -937,10 +1209,16 @@ class ProjectionStore:
                 # this claim and to serve other projects while we read.
                 with self.repository.independent_read_view() as reader:
                     if needs_capture:
+                        # 分页写入快照回执时，读连接需要保留同一视图并等待写锁。
+                        # 超时仅作用于这次捕获事务，普通读连接仍沿用默认值。
+                        reader._db.execute("SET LOCAL idle_in_transaction_session_timeout = '5min'")
                         snapshot_seq = reader.projections.project_watermark(project_id)
                         if target == 'milvus':
+                            from ..domain.search_projection import supports_material_incident_contexts
                             from .projection_inputs import ProjectionInputs
-                            records = (value for batch in ProjectionInputs(reader).batches(project_id) for value in batch)
+                            collector = ProjectionInputs(reader, material_incident_contexts=(
+                                'search_capabilities' not in state or supports_material_incident_contexts(state)))
+                            records = (value for batch in collector.batches(project_id) for value in batch)
                         else:
                             records = reader.current_records(project_id)
                         self._persist_rebuild_snapshot(
@@ -989,6 +1267,10 @@ class ProjectionStore:
             page = list(islice(iterator, 500))
             if not page:
                 break
+            values = [(project_id, target, build_id, index,
+                       (row.record if hasattr(row, 'record') else row)['version_id'],
+                       _frozen_projection_input(row) if hasattr(row, 'record') else None)
+                      for index, row in enumerate(page, offset)]
             lease_is_current()
             with self.repository._transaction():
                 self._locked_claim(claimed)
@@ -996,9 +1278,7 @@ class ProjectionStore:
                     '''INSERT INTO projection_rebuild_snapshots
                        (project_id,target,build_id,ordinal,version_id,projection_input)
                        VALUES (?,?,?,?,?,?)''',
-                    [(project_id, target, build_id, index, (row.record if hasattr(row, 'record') else row)['version_id'],
-                        _frozen_projection_input(row) if hasattr(row,'record') else None)
-                     for index, row in enumerate(page, offset)])
+                    values)
                 lease_is_current()
             offset += len(page)
         with self.repository._transaction():
@@ -1024,19 +1304,26 @@ class ProjectionStore:
                 raise ProjectionLeaseLost('project preflight capture lost CAS')
             previous = cursor.get('rebuild_state') or {}
             state = {key: previous[key] for key in
-                     ('build_id', 'index_version', 'previous_index_version', 'embedding_model', 'dim') if key in previous}
+                     ('build_id', 'index_version', 'previous_index_version',
+                      'embedding_model', 'dim', 'serving_index') if key in previous}
             state['phase'] = 'capturing'
             self._db.execute('UPDATE projection_cursors SET rebuild_state=? WHERE project_id=? AND target=? AND claim_token=?',
                              (_json(state), claimed.project_id, claimed.target, claimed.token))
 
-    def freeze_milvus_event(self, claimed, event, envelope):
+    def freeze_milvus_events(self, claimed, events_and_envelopes):
+        sequences = [event['seq'] for event, _ in events_and_envelopes]
+        envelopes = [_json(envelope) for _, envelope in events_and_envelopes]
         with self.repository._transaction():
             self._locked_claim(claimed)
-            self._db.execute("""UPDATE projection_outbox SET payload=
-                (payload::jsonb || jsonb_build_object('_milvus_projection', ?::jsonb))
-                WHERE project_id=? AND seq=?""",
-                (_json(envelope), claimed.project_id, event['seq']))
-            event['payload'] = {**event['payload'], '_milvus_projection': envelope}
+            result = self._db.execute("""UPDATE projection_outbox AS e SET payload=
+                (e.payload || jsonb_build_object('_milvus_projection', input.envelope::jsonb))
+                FROM unnest(?::bigint[], ?::text[]) AS input(seq, envelope)
+                WHERE e.project_id=? AND e.seq=input.seq AND e.seq BETWEEN ? AND ?""",
+                (sequences, envelopes, claimed.project_id, claimed.from_seq, claimed.to_seq))
+            if result.rowcount != len(sequences):
+                raise ProjectionGap('frozen events do not match the claimed range')
+        for event, envelope in events_and_envelopes:
+            event['payload'] = {**(event.get('payload') or {}), '_milvus_projection': envelope}
 
     def record_rebuild_progress(self, claimed, schema_version, state):
         with self.repository._transaction():
@@ -1112,7 +1399,13 @@ class ProjectionStore:
             raise ProjectionLeaseLost('project index activation CAS failed')
         if int(applied_seq) != self.project_watermark(claimed.project_id):
             raise ProjectionGap('project index activation is stale')
+        checkpoint = cursor.get('rebuild_state') or {}
+        if ('verified_seq' in checkpoint and
+                (checkpoint['verified_seq'] != applied_seq or cursor['applied_seq'] != applied_seq
+                 or 'validation_records' in checkpoint)):
+            raise ProjectionGap('project index still has unverified writes')
         state = {**state, 'phase': 'ready'}
+        state.pop('serving_index', None)
         previous = state.get('previous_index_version')
         if previous and previous < state['index_version']:
             self.generation_cleanups.enqueue(claimed.project_id, previous)

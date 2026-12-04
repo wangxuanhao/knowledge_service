@@ -6,6 +6,7 @@ from ..core.logging import log_context, log_operation
 from ..integrations.image_ocr import OCRError
 from ..integrations.video_asr import ASRError
 from .chunking import split_source_blocks,split_mapped_chunks
+from .source_media import media_scope
 
 LOG = logging.getLogger(__name__)
 
@@ -36,12 +37,33 @@ def _block_fragment(block,start,end,*,heading=False,inline=False):
             heading_path=block['heading_path']))]
 
 
+def contains_partial_image_ocr(chunks):
+    for chunk in chunks:
+        metadata = chunk.get('metadata') or {}
+        if metadata.get('source_incomplete') and (
+            metadata.get('ocr_block_ids') or metadata.get('source_kind') == 'image_ocr'
+        ):
+            return True
+    return False
+
+
 # 组织供检索使用的正文流与位置映射，原件和阅读媒体则沿用固定的来源版本。
-def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None,progress=None,cached_only=False,strict_media=False,skip_small_icons=False):
+def prepare_source_ingest(sources, project_id, source, options, *, ocr_semaphore=None, progress=None,
+                          cached_only=False, strict_media=False, skip_small_icons=False, media_profile_ids=None):
+    if media_profile_ids is None and not cached_only and hasattr(sources, 'media_profile_ids'):
+        media_profile_ids = sources.media_profile_ids(project_id)
+    with media_scope(project_id, media_profile_ids) if media_profile_ids else nullcontext():
+        return _prepare_source_ingest(sources, project_id, source, options, ocr_semaphore=ocr_semaphore,
+            progress=progress, cached_only=cached_only, strict_media=strict_media, skip_small_icons=skip_small_icons)
+
+
+def _prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore,progress,cached_only,strict_media,skip_small_icons):
     chunks,text=[],''
     warnings=list(source.get('parser_metadata',{}).get('warnings',[]))
     has_body=skip_small_icons and any(block['normalized_text'].strip() for block in source['blocks'])
     skipped_icons=0
+    extraction_preparation = strict_media or options.get('extraction_mode') != 'documents'
+    skipped_ocr_error = None
     def append(rows,body):
         nonlocal text
         if not body:return
@@ -62,6 +84,12 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
                 and not w.get('asset_id'))]
             warning.update(path=path, message=f'本地图片缺失，已跳过「{path[:300]}」。')
         warnings.append(warning)
+
+    def skip_failed_ocr(asset, error):
+        nonlocal skipped_ocr_error
+        skipped_ocr_error = skipped_ocr_error or error
+        warnings.append(dict(code=error.code, severity='warning',
+                             asset_id=asset['id'], message=str(error)))
 
     def media(asset,heading_path=None):
         nonlocal skipped_icons
@@ -97,6 +125,9 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
             if not is_video and exc.code == 'source_asset_missing':
                 warn_missing_image(asset)
                 return
+            if not is_video and extraction_preparation:
+                skip_failed_ocr(asset, exc)
+                return
             if (options.get('extraction_mode')!='documents' or
                     strict_media and exc.code not in {'asr_no_audio','asr_no_speech'}):raise
             warnings.append(dict(code=exc.code,asset_id=asset['id'],message=str(exc)))
@@ -104,6 +135,10 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
             if not run or run.get('status')!='partial':return
         if not is_video and run.get('error_code') == 'source_asset_missing':
             warn_missing_image(asset)
+            return
+        if not is_video and extraction_preparation and run.get('status') in {'failed', 'partial'}:
+            skip_failed_ocr(asset, OCRError(run.get('error_code') or 'ocr_failed',
+                run.get('public_error') or '图片识别未完成'))
             return
         if run.get('status') not in {'completed','partial'} or (small_icon and not run.get('blocks')):
             if small_icon:skipped_icons+=1
@@ -177,12 +212,13 @@ def prepare_source_ingest(sources,project_id,source,options,*,ocr_semaphore=None
             if block and span['payload'].get('inline_media_fragment'):
                 span['payload'].update(_table_fragment_payload(block,span['block_start_char'],span['block_end_char']))
     if not chunks:
+        if skipped_ocr_error is not None:
+            raise skipped_ocr_error
         if options.get('extraction_mode')!='documents' or not source['assets']:
             raise ValueError('document contains no text')
-        # A media-only receipt remains readable; zero chunks means zero invented
-        # searchable body text. The document can still show its actual Markdown.
-        text=source['source_text']
-        warnings.append(dict(code='no_searchable_text',message='媒体正文尚无可检索文字'))
+        # Reading uses the stored source HTML. An image without usable OCR
+        # contributes neither extracted body text nor searchable chunks.
+        warnings.append(dict(code='no_searchable_text',severity='warning',message='媒体正文尚无可检索文字'))
     if skipped_icons:
         warnings.append(dict(code='ocr_skipped_small_icons',severity='info',count=skipped_icons,
                              message=f'已跳过 {skipped_icons} 张小图标的文字识别，原图保留。'))

@@ -2,6 +2,21 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fields=require('../../knowledge_service/web/scope-fields.js');
 
+test('regulatory display labels translate stored codes without changing their values',()=>{
+  assert.equal(fields.label('metadata.regulatory_issuer'),'发布机关');
+  assert.equal(fields.displayValue('metadata.regulatory_type','standard'),'标准');
+  assert.equal(fields.describeFilter({field:'metadata.regulatory_type',op:'in',value:['law','policy']}),
+    '文件类型 属于集合 [法律法规、政策与规范性文件]');
+});
+
+test('library material selections are exact alternatives within each dimension',()=>{
+  assert.deepEqual(fields.materialConditions({category:'regulatory',types:['law','standard'],issuers:['国家市场监督管理总局']}),[
+    {field:'metadata.regulatory_type',op:'in',value:['law','standard']},
+    {field:'metadata.regulatory_issuer',op:'in',value:['国家市场监督管理总局']},
+  ]);
+  assert.deepEqual(fields.materialConditions({category:'platform_rule',types:['law'],issuers:['机关']}),[]);
+});
+
 test('business metadata is discoverable without exposing ingestion plumbing',()=>{
   const facets=['metadata.region.city','metadata.title','metadata.batch_id',
     'metadata.readiness.semantic_ready','metadata.source_document_version_id',

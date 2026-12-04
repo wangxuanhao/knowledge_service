@@ -10,11 +10,12 @@ from ..domain.entity_identity import source_qualified
 class ProjectionContexts:
     def __init__(self,repository):self.repo=repository
 
-    def collect(self,project,records,*,known_at=None,direct=None):
+    def collect(self,project,records,*,known_at=None,direct=None,material_incident_contexts=True):
         if len(records)>1000:raise ValueError('来源投影上下文批次最多 1000 条记录')
         ids=[row['id'] for row in records]
         result=(self.repo.current_source_contexts(project,ids,known_at=known_at) if direct is None else direct)
-        entities=[row['id'] for row in records if row.get('kind')=='entity' and source_qualified(row) and result.get(row['id'])]
+        entities=[row['id'] for row in records if row.get('kind')=='entity' and
+                  (material_incident_contexts or (source_qualified(row) and result.get(row['id'])))]
         if not entities:return result
         reads=ScopedReads(self.repo);scope={'known_at':known_at,'_qualifying_fact':True}
         sql,params=reads._qualified(project,scope,kinds=['relation','attribute'])

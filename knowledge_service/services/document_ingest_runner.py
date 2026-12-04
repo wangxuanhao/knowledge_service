@@ -9,12 +9,27 @@ import tempfile
 from ..models import Ingest, UploadOptions
 from ..integrations.document_parser import DocumentParser
 from .chunking import split_source_blocks, split_mapped_chunks
-from .ingest_checkpoints import IngestCheckpoints
+from .ingest_checkpoints import checkpoint_fingerprint
 from ..core.llm_config import current_llm
 from ..core.logging import log_operation
+from ..core.time import utc_now
+from ..utils.ingest_runs import readiness
 from .llm_runtime import llm_operation
 
 LOG = logging.getLogger(__name__)
+_PUBLICATION_STAGE = 'document_publication'
+
+
+def _publication_identity(item):
+    return dict(project_id=item['project_id'], document_id=item['document_id'],
+                batch_item_id=item['id'], document_generation=item.get('document_generation', 0),
+                source_version_id=item['source_version_id'])
+
+
+def _published_generation(document, item):
+    metadata = (document or {}).get('metadata', {})
+    return metadata.get('status') == 'ready' and metadata.get('document_generation', 0) == item.get('document_generation', 0)
+
 
 class DocumentCheckpointContext:
     def __init__(self, store, checkpoints, item, owner, sources, chunks, halt=None, mode=None):
@@ -127,6 +142,21 @@ class DocumentCheckpointContext:
                 self.sources.store.add_spans(project_id, self.item['source_version_id'],
                     row['version_id'], chunk['source_spans'])
 
+    def record_publication(self, document, records, summary, settings):
+        # The formal transaction owns the receipt. Retries need only immutable
+        # output IDs, even if the original process did not finish its batch item.
+        identity = _publication_identity(self.item)
+        configuration = checkpoint_fingerprint(settings=settings, runtime=self.runtime_identity,
+                                                active_ontology=self.expected_active_ontology)
+        self.store.repo.store_ingest_stage_output(
+            self.item['project_id'], document['version_id'], self.item['document_id'], _PUBLICATION_STAGE,
+            checkpoint_fingerprint(**identity), {
+                **identity, 'configuration_fingerprint': configuration,
+                'document_version_id': document['version_id'],
+                'output_version_ids': [row['version_id'] for row in records],
+                'summary': summary,
+            })
+
 
 class DocumentIngestRunner:
     def __init__(self, service, store, checkpoints, sources, ocr_semaphore=None, halt=None, file_limit=25_000_000):
@@ -135,13 +165,28 @@ class DocumentIngestRunner:
         self.halt=halt
         self.file_limit=file_limit
 
+    def run(self, item, settings, owner):
+        if self.halt is not None and self.halt.is_set():
+            raise InterruptedError('ingest worker shutdown')
+        if item.get('source_version_id'):
+            # A published retry can complete even when the provider used for
+            # extraction is unavailable or the immutable original needs repair.
+            try:
+                document = self.store.repo.get_record(item['project_id'], item['document_id'])
+            except KeyError:
+                document = None
+            if _published_generation(document, item):
+                if not self.store.lease_valid(item['id'], owner, item['lease_token']):
+                    raise ValueError('stale ingest lease')
+                return self._replay_publication(item, document)
+        return self._run(item, settings, owner)
+
     @llm_operation(
         task_key=lambda self, item, settings, owner:
             'document:' + item['id'] + ':' + str(item.get('document_generation', 0)),
         uses_llm=lambda self, item, settings, owner:
             (item.get('options') or {}).get('extraction_mode', settings.get('extraction_mode', 'ontology')) != 'documents')
-    def run(self, item, settings, owner):
-        if self.halt is not None and self.halt.is_set():raise InterruptedError('ingest worker shutdown')
+    def _run(self, item, settings, owner):
         prepared=item.get('prepared_result')
         if isinstance(prepared,str):
             import json
@@ -157,10 +202,13 @@ class DocumentIngestRunner:
             source = self.sources.get(item['project_id'], item['source_version_id'])
         else:
             with log_operation(LOG, '解析并保存批次原始资料'):
-                source=self._parse_source(item)
+                source = self._parse_source(item)
             item['source_version_id'] = source['id']
-            self.store.update_progress(item['id'], owner, item['lease_token'],
-                source_version_id=source['id'], source_document_id=item['document_id'])
+        metadata = {**options.get('metadata', {}),
+                    **{k: v for k, v in source.get('parser_metadata', {}).items() if k != 'provenance'},
+                    'source_document_version_id': source['id'], 'batch_id': item['batch_id'],
+                    'batch_item_id': item['id'], 'file_sha256': item['file_sha256'],
+                    'document_generation': item.get('document_generation', 0)}
         # A failed OCR still has a document receipt and a source-reader entry point.
         from ..core.ingest_context import ingest_commit_guard
         # 先在本次租约保护下建立资料回执。即使随后 OCR 或抽取失败，用户仍能在资料详情打开原件并重试。
@@ -168,30 +216,30 @@ class DocumentIngestRunner:
         guard_token=ingest_commit_guard.set(provisional.formal_guard)
         try:
             with self.service.repository._formal_write_transaction():
-                existing=self._ensure_receipt(item,source,options,title,prepared=bool(prepared))
+                existing=self._ensure_receipt(item,source,options,title,metadata,prepared=bool(prepared))
         finally:
             ingest_commit_guard.reset(guard_token)
         # 同一代际已写入就直接复用回执，可处理正式写入成功后进程在保存任务状态之前中断的情况。
-        if (existing and existing.get('metadata',{}).get('status')=='ready'
-                and existing.get('metadata',{}).get('document_generation',0)==item.get('document_generation',0)):
-            return {'document':existing,'records':[],'replayed':True}
-        if prepared:
+        if _published_generation(existing, item):
+            return self._replay_publication(item, existing)
+        from .source_ingest import contains_partial_image_ocr, prepare_source_ingest
+        partial_ocr = bool(prepared and options.get('extraction_mode') != 'documents'
+                           and contains_partial_image_ocr(prepared['chunks']))
+        if prepared and prepared['source_version_id']!=source['id']:
+            raise ValueError('Prepared source version mismatch')
+        if prepared and not partial_ocr:
             # 预览结果包含用户确认过的正文、切片和警告。复用时核对固定来源版本，防止把一份文件的结果用于另一份资料。
-            if prepared['source_version_id']!=source['id']:
-                raise ValueError('Prepared source version mismatch')
             chunks,text,warnings=prepared['chunks'],prepared['text'],prepared['warnings']
         else:
-            from .source_ingest import prepare_source_ingest
             with log_operation(LOG, '准备可检索正文和切片'):
                 chunks,text,warnings=prepare_source_ingest(self.sources,item['project_id'],source,options,
                     ocr_semaphore=self.ocr_semaphore, skip_small_icons=options.get('extraction_mode')=='documents',
+                    cached_only=partial_ocr,
                     progress=lambda:self.store.update_progress(
                         item['id'], owner, item['lease_token'], stage='ocr', progress=max(item.get('progress') or 0, 8)))
         LOG.debug('摄取资料就绪 · 切片数=%d 字符数=%d 警告数=%d 复用准备结果=%s',
                   len(chunks or ()), len(text or ''), len(warnings or ()), bool(prepared))
-        metadata = {**options.pop('metadata', {}),**{k:v for k,v in source.get('parser_metadata',{}).items() if k!='provenance'},'warnings':warnings,'source_document_version_id':source['id'],
-                    'batch_id':item['batch_id'], 'batch_item_id':item['id'], 'file_sha256':item['file_sha256'],
-                    'document_generation':item.get('document_generation',0)}
+        metadata['warnings'] = warnings
         if not text and options.get('extraction_mode')=='documents':
             # Media-only reading receipts can complete without inventing indexable text.
             payload = UploadOptions.model_validate(dict(options,title=title,metadata=metadata)).model_dump()
@@ -209,25 +257,50 @@ class DocumentIngestRunner:
         finally:
             ingest_commit_guard.reset(token)
 
+    def _replay_publication(self, item, document):
+        from .service import public
+
+        identity = _publication_identity(item)
+        receipt = self.store.repo.get_ingest_stage_output(
+            document['version_id'], item['document_id'], _PUBLICATION_STAGE, checkpoint_fingerprint(**identity))
+        if receipt is None:
+            # Old authoritative documents used ready status and generation as their receipt.
+            return {'document': public(document), 'records': [], 'replayed': True}
+        records = self.store.repo.records_by_version_ids(item['project_id'], receipt['output_version_ids'])
+        return {'document': public(document), 'records': [public(row) for row in records],
+                **receipt['summary'], 'replayed': True}
+
     # 先固定本次处理所依据的文档回执，让失败状态与后续重试都有对应的来源版本。
-    def _ensure_receipt(self,item,source,options,title,*,prepared):
+    def _ensure_receipt(self,item,source,options,title,metadata,*,prepared):
         # Formal table locks precede the lease lock; keep one order across document workers.
         try:document=self.service.repository.get_record(item['project_id'],item['document_id'])
         except KeyError:document=None
-        generation=item.get('document_generation',0)
-        if (document and document.get('metadata',{}).get('status')=='ready'
-                and document.get('metadata',{}).get('document_generation',0)==generation):
+        if _published_generation(document, item):
             return document
         if document is None or document.get('metadata',{}).get('source_document_version_id')!=source['id']:
-            return self.service.repository.put_record(item['project_id'],dict(id=item['document_id'],
-                kind='document',text=source['source_text'],metadata={
-                    **options.get('metadata',{}),'title':title,'status':'processing',
-                    'active_stage':'reusing_chunks' if prepared else 'ocr',
-                    'document_generation':generation,'source_document_version_id':source['id'],
-                    'batch_id':item['batch_id'],'batch_item_id':item['id']}),expected_version=document['version'] if document else 0)
+            extraction_mode = options.get('extraction_mode', 'ontology')
+            processing_metadata = {**metadata, 'title': title, 'status': 'processing', 'uploaded_at': utc_now(),
+                                   'readiness': readiness(document_ready=True), 'extraction_mode': extraction_mode,
+                                   'active_stage': 'reusing_chunks' if prepared else 'ocr'}
+            if extraction_mode in ('ontology', 'discovery'):
+                processing_metadata['llm'] = current_llm().public_identity()
+            record = dict(id=item['document_id'], kind='document', text=source['source_text'],
+                          metadata=processing_metadata)
+            return self.service.repository.put_record(item['project_id'], record,
+                expected_version=document['version'] if document else 0)
         return document
 
-    def _parse_source(self,item):
+    def _parse_source(self, item):
+        prepared, original_object = self._prepare_source(item)
+
+        def bind_source(version_id):
+            self.store.update_progress(item['id'], item['lease_owner'], item['lease_token'],
+                source_version_id=version_id, source_document_id=item['document_id'])
+
+        return self.sources.publish(item['project_id'], item['document_id'], prepared,
+            original_object=original_object, bind_source=bind_source)
+
+    def _prepare_source(self,item):
         if item.get('source_restart_of'):
             previous=self.sources.source(item['project_id'],item['source_restart_of'])
             if previous.get('package_data'):
@@ -236,38 +309,43 @@ class DocumentIngestRunner:
                     from ..integrations.document_package import SingleDocumentPackageReader
                     package=SingleDocumentPackageReader().read(previous['package_data'],item['original_name'])
                     prepared=self.sources.prepare_package(previous['package_data'],item['original_name'],package['documents'][0],package.get('root_prefix',''))
-                    return self.sources.publish(item['project_id'],item['document_id'],prepared)
+                    return prepared, None
                 from ..integrations.markdown_package import MarkdownPackageReader
                 package=MarkdownPackageReader().read(previous['package_data'])
                 entry=next(row for row in package['documents'] if row['path']==item['original_name'])
-                return self.sources.persist(item['project_id'],item['document_id'],previous['package_data'],
-                    item['original_name'],text=entry['text'],assets=entry['assets'])
+                prepared=self.sources.prepare(previous['package_data'],item['original_name'],
+                    text=entry['text'],assets=entry['assets'])
+                return prepared, None
         data=item.get('content')
+        obj=None
         if data is None:
             obj=self.sources.store.get_upload_object(item['project_id'],item['id'])
             data=self.sources.object_store.read(obj['storage_key'])
-            if len(data)!=obj['size_bytes'] or hashlib.sha256(data).hexdigest()!=obj['sha256']:
+            if (len(data)!=obj['size_bytes'] or obj['sha256']!=item['file_sha256']
+                    or hashlib.sha256(data).hexdigest()!=obj['sha256']):
                 raise ValueError('Upload object checksum or size mismatch')
             if (item.get('options') or {}).get('metadata',{}).get('package_entry_path'):
                 if item['options']['metadata'].get('package_single_document'):
                     from ..integrations.document_package import SingleDocumentPackageReader
                     package=SingleDocumentPackageReader().read(data,item['original_name'])
                     prepared=self.sources.prepare_package(data,item['original_name'],package['documents'][0],package.get('root_prefix',''))
-                    return self.sources.publish(item['project_id'],item['document_id'],prepared)
+                    return prepared, obj
                 from ..integrations.markdown_package import MarkdownPackageReader
                 package=MarkdownPackageReader().read(data)
                 entry=next(row for row in package['documents'] if row['path']==item['original_name'])
-                return self.sources.persist(item['project_id'],item['document_id'],data,
-                    item['original_name'],text=entry['text'],assets=entry['assets'])
+                prepared=self.sources.prepare(data,item['original_name'],text=entry['text'],assets=entry['assets'])
+                return prepared, obj
         with tempfile.TemporaryDirectory(prefix='knowledge-batch-') as directory:
             path=Path(directory)/('document'+Path(item['original_name']).suffix)
             path.write_bytes(data)
             parser=DocumentParser(max_upload_bytes=self.file_limit)
             slot=self.ocr_semaphore if path.suffix.lower()=='.pdf' and parser.ocr_mode=='auto' and self.ocr_semaphore is not None else nullcontext()
             with slot:
-                parsed=parser.parse(path,item['original_name'])
-        return self.sources.persist(item['project_id'],item['document_id'],data,
-            item['original_name'],text=parsed.text,assets=parsed.assets,metadata=parsed.metadata,provenance=parsed.provenance)
+                verified={'size':obj['size_bytes'],'digest':obj['sha256']} if obj is not None else {}
+                parsed=parser.parse(path,item['original_name'],**verified)
+        prepared=self.sources.prepare(data,item['original_name'],text=parsed.text,assets=parsed.assets,
+            metadata=parsed.metadata,provenance=parsed.provenance)
+        return prepared, obj
 
     def mark_failure(self,item,owner,error):
         from ..core.ingest_context import ingest_commit_guard

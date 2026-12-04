@@ -52,7 +52,7 @@ class FlatMilvusStoreTests(unittest.TestCase):
         store = MilvusStore(dim=2)
         store._client = Mock()
         store._client.delete.return_value = {'delete_count': 1}
-        store.check_collection = Mock()
+        store.check_writable = Mock()
         store.delete_records(['r'], project_id='p', index_version=3, catalog=default_catalog())
         kwargs = store._client.delete.call_args.kwargs
         self.assertIn('project_id ==', kwargs['filter'])

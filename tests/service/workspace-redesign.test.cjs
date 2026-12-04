@@ -122,6 +122,7 @@ test('scope UI restores applied state without importing hidden form values',()=>
   };
   get('filters').value=JSON.stringify({field:'metadata.city',op:'eq',value:'旧输入'});
   const bridge={page:'search',store,createLookup:context.createLookup,isContentPage:()=>true,read:project=>store.read(project,'search'),
+    material:project=>store.read(project,'search').material,
     register(value){value.restore();}};
   vm.runInNewContext(fs.readFileSync('knowledge_service/web/workspace-context-ui.js','utf8'),{
     window:{

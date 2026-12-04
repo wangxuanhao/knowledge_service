@@ -24,7 +24,7 @@ class EntityResolver:
     def __init__(self, repository, encoder, milvus_store=None, *, retrieval=None):
         self.repository = repository
         self.encoder = encoder
-        self.retrieval = retrieval or RetrievalEngine(repository, encoder, milvus_store)
+        self.retrieval = retrieval or RetrievalEngine(repository, encoder, milvus_store, allow_pending_search=False)
 
     def semantic_candidates(self, project_id, text, rows, *, scope=None, limit=12):
         return semantic_candidates(self.retrieval, project_id, text, rows,

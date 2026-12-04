@@ -95,7 +95,7 @@ def test_health_probe_reads_actual_dimension_without_preparing_collection():
 def test_ordinary_upsert_does_not_force_segment_flush():
     store = MilvusStore(dim=2)
     store._client = Mock()
-    store.check_collection = Mock()
+    store.check_writable = Mock()
     row = build_projection(ProjectionInput(chunk()), default_catalog(), index_version=1)
     row['embedding'] = [1., 0.]
     assert store.upsert_rows([row], project_id='p', index_version=1,

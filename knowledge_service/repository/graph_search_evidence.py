@@ -29,7 +29,9 @@ class GraphSearchEvidence:
     def sources(self, project, scope, entities, steps):
         if not entities:
             return {}
-        authority, authority_params = self.reads._base(project, {**scope, '_read_kinds': ['document']}, 'authority')
+        authority_scope = {**scope, '_read_kinds': ['document']}
+        material = authority_scope.pop('source_material', None)
+        authority, authority_params = self.reads._base(project, authority_scope, 'authority')
         accepted, accepted_params = self.reads._support_known(scope)
         applicable, applicability_params = self.reads._scope_predicates(scope, 'support')
         known_at = normalize_time(scope.get('known_at'))
@@ -43,6 +45,10 @@ class GraphSearchEvidence:
             THEN CASE WHEN length({published})=10 THEN {published}::date
                 ELSE ({published}::timestamptz AT TIME ZONE 'Asia/Shanghai')::date END END"""
         predicates, params = [], []
+        if material:
+            predicate, values = self.reads._material_document_filter(material, 'source')
+            predicates.append(predicate)
+            params.extend(values)
         for step in steps:
             value = step['value']
             if step['field'] == 'source_platform':
@@ -62,6 +68,7 @@ class GraphSearchEvidence:
         # Use its frozen version, and independently require the document to
         # remain visible in the selected scope. Legacy-only source bindings
         # are allowed when no accepted occurrence has superseded that link.
+        legacy_source = 'FALSE' if material else 'candidate.direct_source_id IS NOT NULL'
         statement = f"""
             SELECT candidate.id AS entity_id, evidence.document_id, evidence.document_version_id,
                 evidence.version, evidence.assertion_id, evidence.published_at, evidence.platforms,
@@ -86,7 +93,7 @@ class GraphSearchEvidence:
                         AND {accepted} AND {applicable}
                     UNION ALL
                     SELECT candidate.direct_source_id, NULL::text, NULL::text
-                    WHERE candidate.direct_source_id IS NOT NULL
+                    WHERE {legacy_source}
                         AND NOT EXISTS (
                             SELECT 1 FROM record_version_assertions origin
                             WHERE origin.project_id=? AND origin.record_id=candidate.id{legacy_cutoff})

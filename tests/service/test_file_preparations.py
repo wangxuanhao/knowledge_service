@@ -1135,7 +1135,7 @@ def test_runtime_changed_result_is_stale_and_can_retry_directly(prep, monkeypatc
     item = ready(client, root, upload(client, root))
     client.app.state.preparation_runner.close()
     import knowledge_service.services.preparations as module
-    monkeypatch.setattr(module, 'fingerprint', lambda *args: 'updated-parser-runtime')
+    monkeypatch.setattr(module, 'fingerprint', lambda *args, **kwargs: 'updated-parser-runtime')
     value = client.get(root).json()['items'][0]
     assert value['status'] == 'stale', value
     assert not value['result_ready'] and not value['reusable']
@@ -1174,6 +1174,61 @@ def test_filtered_ocr_notice_allows_normal_publication(prep):
     response=client.post(root+'/publish',json={'item_ids':[item['id']],'versions':{item['id']:1},
         'result_versions':{item['id']:item['chunk_version']},'idempotency_key':'filtered-publish'})
     assert response.status_code==202,response.text
+
+
+def test_image_only_preparation_preserves_preview_without_search_text(prep):
+    import zipfile
+    from source_test_images import png
+
+    class Adapter:
+        engine = 'test'
+        configuration_fingerprint = 'image-only-no-text'
+
+        def recognize(self, data):
+            return dict(engine_version='test', preprocess_fingerprint='test', blocks=[])
+
+    client, root = prep
+    client.app.state.source_documents.image_ocr.adapter = Adapter()
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as archive:
+        archive.writestr('rule.md', '![Illustration](assets/photo.png)')
+        archive.writestr('assets/photo.png', png())
+    item = ready(client, root, upload(client, root, 'image-only.zip', stream.getvalue()))
+    api = root + '/items/' + item['id']
+    result = client.get(api + '/result').json()
+    assert result['text'] == '' and result['chunks'] == []
+    assert all(warning['code'] != 'ocr_low_confidence' for warning in result['warnings'])
+    preview = client.get(api + '/preview').json()['html']
+    assert 'data:image/png;base64,' in preview and '未提取文字' not in preview
+    response = client.post(root + '/publish', json={'item_ids': [item['id']],
+        'versions': {item['id']: 1}, 'result_versions': {item['id']: item['chunk_version']},
+        'idempotency_key': 'publish-image-only'})
+    assert response.status_code == 202, response.text
+
+
+def test_preparation_keeps_body_with_ocr_engine_error(prep):
+    import zipfile
+    from source_test_images import png
+    from knowledge_service.integrations.image_ocr import OCRError
+
+    class Adapter:
+        engine = 'test'
+        configuration_fingerprint = 'optional-attachment-ocr'
+
+        def recognize(self, data):
+            raise OCRError('ocr_engine_unavailable', 'OCR is unavailable')
+
+    client, root = prep
+    client.app.state.source_documents.image_ocr.adapter = Adapter()
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as archive:
+        archive.writestr('rule.md', 'before ![image](assets/photo.png) after')
+        archive.writestr('assets/photo.png', png())
+    item = ready(client, root, upload(client, root, 'optional-ocr.zip', stream.getvalue()))
+    result = client.get(root+'/items/'+item['id']+'/result').json()
+    assert result['text'].split() == ['before', 'after']
+    assert any(w['code'] == 'ocr_engine_unavailable' and w['severity'] == 'warning'
+               for w in result['warnings'])
 
 
 @pytest.mark.parametrize('packaged', [False, True])

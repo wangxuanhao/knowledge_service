@@ -1,6 +1,6 @@
 """Write-authorized document processing operations; execution uses the batch runner."""
 # 重处理请求先校验写权限，再交给批次执行器复用已经固定的资料版本。
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, field_validator
@@ -25,10 +25,24 @@ class ReprocessDocument(RequestModel):
         return value
 
 
+class ReprocessDocuments(ReprocessDocument):
+    document_ids: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(min_length=1, max_length=1000)
+
+
 def install(app, service):
     operations = DocumentReprocessing(service, app.state.ingest_batches, app.state.source_documents)
     app.state.document_reprocessing = operations
     router = APIRouter(prefix='/api/projects/{project_id}/documents')
+
+    @router.post('/reprocess', status_code=202)
+    def reprocess_documents(project_id: str, body: ReprocessDocuments, request: Request):
+        try:
+            result = operations.create_bulk(project_id, body.document_ids, body.extraction_mode,
+                body.idempotency_key, audit_actor(request))
+        except DocumentReprocessingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail={
+                'code': exc.code, 'message': str(exc), **exc.details}) from exc
+        return {**result, 'batch': public_batch(result['batch']) if result['batch'] else None}
 
     # 用户在资料详情中选择另一种处理方式，或希望按当前本体重新抽取时，使用已有的固定原件建立新的处理批次。
     # 服务层保留资料所属项目、适用范围和业务有效时间。按本体处理时同时固定本次所用的已发布本体版本。

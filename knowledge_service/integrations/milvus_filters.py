@@ -7,6 +7,7 @@ ordinary JSON values and preserves the original decimal meaning for PG rechecks.
 # 公开筛选字段先经目录确认，再映射到允许查询的原生列，避免把请求字段直接拼入过滤表达式。
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import re
@@ -24,6 +25,7 @@ from ..domain.search_filter_catalog import (
 _OPS = frozenset({'eq', 'ne', 'in', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains'})
 _PATH = re.compile(r'[^\W\d][\w-]*(?:\.[^\W\d][\w-]*)*')
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MAX_ELIGIBLE_SOURCE_CONTEXTS = 1000
 
 
 class CompiledFilter(NamedTuple):
@@ -254,6 +256,42 @@ def compile_filter(filters, catalog, *, prefix=''):
     compiler = _Compiler(catalog)
     expression, canonical = compiler.compile(filters, prefix)
     return CompiledFilter(expression, compiler.params, canonical)
+
+
+def _balanced_or(terms):
+    if len(terms) == 1:
+        return terms[0]
+    middle = len(terms) // 2
+    return f'({_balanced_or(terms[:middle])} or {_balanced_or(terms[middle:])})'
+
+
+def compile_eligible_source_contexts(contexts):
+    """Group exact triples by source context identity and keep the OR tree shallow."""
+    if (not isinstance(contexts, Sequence) or isinstance(contexts, (str, bytes, bytearray))
+            or len(contexts) > MAX_ELIGIBLE_SOURCE_CONTEXTS):
+        raise ValueError(f'PG 资格批次最多可以包含 {MAX_ELIGIBLE_SOURCE_CONTEXTS} 个来源上下文元组')
+    by_context = {}
+    for context in contexts:
+        if not isinstance(context, (list, tuple)) or len(context) != 3:
+            raise ValueError('来源上下文元组必须包含记录版本 ID、来源上下文 ID 和来源上下文版本')
+        version_id, context_id, context_version = context
+        if (any(not isinstance(value, str) or not value or len(value.encode('utf-8')) > 800
+                for value in (version_id, context_id))
+                or type(context_version) is not int or not 1 <= context_version <= INT64_MAX):
+            raise ValueError('来源上下文元组包含无效的 ID 或版本')
+        by_context.setdefault((context_id, context_version), []).append(version_id)
+
+    terms, params = [], {}
+    for index, ((context_id, context_version), versions) in enumerate(by_context.items()):
+        context_id_key = f'eligible_context_id_{index}'
+        context_version_key = f'eligible_context_version_{index}'
+        record_versions_key = f'eligible_record_versions_{index}'
+        params.update({context_id_key: context_id, context_version_key: context_version,
+                       record_versions_key: list(dict.fromkeys(versions))})
+        terms.append(f'(support_context_id == {{{context_id_key}}} and '
+                     f'support_context_version == {{{context_version_key}}} and '
+                     f'version_id in {{{record_versions_key}}})')
+    return (_balanced_or(terms) if terms else ''), params
 
 
 def compile_scope(project_id, scope, catalog, *, kinds=None, platform_match=None):

@@ -125,6 +125,67 @@ def test_matches_are_reviewed_once_and_readable_from_both_documents(tmp_path):
     }
 
 
+def test_reverse_candidates_and_manual_confirmation_use_both_current_versions(tmp_path):
+    from knowledge_service.api.regulatory_comparison import install
+    from knowledge_service.repository.core import Repository
+
+    repo = Repository(tmp_path / 'manual-regulatory-link')
+    project = repo.create_project('双向对照')['id']
+    evidence = {}
+    for side, category in [('law', 'regulatory'), ('rule', 'platform_rule')]:
+        metadata = {'status': 'ready', 'material_category': category, 'title': side}
+        repo.put_record(project, {'id': side, 'kind': 'document', 'text': side, 'metadata': metadata})
+        evidence[side] = repo.put_record(project, {
+            'id': side + '-chunk', 'kind': 'chunk', 'source_id': side, 'text': side, 'metadata': metadata,
+        })
+
+    def search(p, request):
+        assert p == project
+        assert request['query'] == 'rule'
+        assert request['filters']['value'] == 'regulatory'
+        return {'hits': [evidence['rule'], evidence['law']], 'complete': True}
+
+    app = FastAPI()
+    install(app, SimpleNamespace(repository=repo, search=search))
+    app.state.auth_disabled = True
+    law, rule = (evidence[side]['version_id'] for side in ('law', 'rule'))
+    root = f'/api/projects/{project}/regulatory-comparison'
+    with TestClient(app) as client:
+        assert client.get(root + '/rule-chunks/rule').json()['items'][0]['chunk_version_id'] == rule
+        assert client.post(root + '/match', json={'side': 'rule', 'chunk_version_id': rule}).json()['candidate_count'] == 1
+        pending = client.get(root + '/reviews', params={'rule_chunk_version': rule}).json()['items']
+        assert [(row['regulation_chunk_version'], row['rule_chunk_version']) for row in pending] == [(law, rule)]
+        assert client.post(root + '/reviews/' + pending[0]['id'], json={'status': 'rejected'}).status_code == 422
+        manual = {'regulation_chunk_version': law, 'rule_chunk_version': rule}
+        assert client.post(root + '/manual', json=manual).json()['status'] == 'confirmed'
+        assert client.post(root + '/manual', json=manual).json()['status'] == 'confirmed'
+        assert not client.get(root + '/reviews').json()['items']
+        for side in ('law', 'rule'):
+            linked = client.get(root + '/documents/' + side).json()['items']
+            assert [(row['id'], row['status'], row['reason']) for row in linked] == [
+                (pending[0]['id'], 'confirmed', ''),
+            ]
+        direct = {**manual, 'platform': '另一平台'}
+        assert client.post(root + '/manual', json=direct).json()['status'] == 'confirmed'
+        assert client.post(root + '/manual', json={**direct, 'reason': '重试不得改写原审核依据'}).status_code == 200
+        details = client.get(root + '/documents/law').json()['items']
+        assert {row['platform']: row['reason'] for row in details} == {'': '', '另一平台': ''}
+        assert client.post(root + '/match', json={
+            'side': 'rule', 'chunk_version_id': rule, 'platform': '候选确认测试',
+        }).status_code == 200
+        candidate = client.get(root + '/reviews', params={'platform': '候选确认测试'}).json()['items'][0]
+        assert client.post(root + '/reviews/' + candidate['id'], json={'status': 'confirmed'}).json() == {
+            'status': 'confirmed',
+        }
+        confirmed = client.get(root + '/reviews', params={'status': 'confirmed', 'platform': '候选确认测试'}).json()['items'][0]
+        assert confirmed['reviewed_by'] and confirmed['reviewed_at'] and confirmed['reason'] == ''
+        assert client.post(root + '/manual', json={**manual, 'rule_chunk_version': law}).status_code == 404
+        repo.put_record(project, {'id': 'rule-chunk', 'kind': 'chunk', 'source_id': 'rule',
+                                  'text': '新版平台规则', 'metadata': evidence['rule']['metadata']},
+                        expected_version=evidence['rule']['version'])
+        assert client.post(root + '/manual', json=manual).status_code == 409
+
+
 def test_uploaded_regulation_keeps_article_numbers_and_source_locations(tmp_path):
     from knowledge_service.api import create_app
     from knowledge_service.integrations.embeddings import HashingEncoder

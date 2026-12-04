@@ -95,11 +95,15 @@ test('completed OCR with discarded noise is a warning and has no incomplete erro
 });
 
 
-test('historical OCR quality failure has a Chinese actionable message',()=>{
+test('empty image OCR is informational for both current and historical runs',()=>{
  const ui=require('../../knowledge_service/web/source-reader.js');
- const result=ui.ocrProgress({status:'failed',error_code:'ocr_low_confidence',public_error:'Image text does not meet OCR quality threshold'});
- assert.match(result.error,/可靠文字/);
- assert.doesNotMatch(result.error,/Image text/);
+ for(const run of [{status:'skipped'}, {status:'failed',error_code:'ocr_low_confidence',
+   public_error:'Image text does not meet OCR quality threshold'}]){
+   const result=ui.ocrProgress(run);
+   assert.equal(result.label,'未提取文字');
+   assert.equal(result.error,'');
+   assert.equal(result.incomplete,false);
+ }
 });
 
 

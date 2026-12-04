@@ -39,6 +39,9 @@ class Database:
     def execute(self, statement, params=()):
         sql = ' '.join(statement.split())
         repo = self.repository
+        if sql.startswith('SET LOCAL idle_in_transaction_session_timeout'):
+            assert self.reader
+            return Result()
         if sql.startswith('INSERT INTO projection_cursors'):
             return Result()
         if sql.startswith('INSERT INTO project_projection_sequences'):

@@ -121,7 +121,7 @@ class RebuildLeaseTests(unittest.TestCase):
     def test_legacy_milvus_upsert_signature_never_drops_destination_or_fence(self):
         writes = []
         class LegacyStore:
-            def check_collection(self, *, catalog):
+            def check_writable(self, *, catalog):
                 return self
             def upsert_rows(self, records):
                 writes.extend(records)

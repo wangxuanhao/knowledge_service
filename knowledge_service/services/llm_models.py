@@ -10,7 +10,8 @@ import tempfile
 from cryptography.fernet import Fernet, InvalidToken
 import httpx
 
-from ..core.llm_config import LLMConfig, bound_llm_config, environment_llm, runtime_options, validate_base_url
+from ..core.llm_config import (LLMConfig, bound_llm_config, completion_options, environment_llm,
+                               runtime_options, validate_base_url)
 from ..core.net import external_client
 from ..repository.llm_models import LLMModelStore
 
@@ -106,6 +107,8 @@ def _local_key(path, *, allow_create):
 
 
 class LLMModels:
+    catalog = None
+
     def __init__(self, repository):
         self.repository = repository
         self.store = LLMModelStore(repository)
@@ -147,7 +150,11 @@ class LLMModels:
                          base_url=row['base_url'], model=row['model'], api_key=key,
                          **runtime_options())
 
-    def resolve(self):
+    def resolve(self, project_id=None):
+        if self.catalog is not None:
+            profile = self.catalog.resolve(project_id, 'llm') if project_id else None
+            return profile.llm_config() if profile else LLMConfig(
+                profile_id='unconfigured', name='未配置', **runtime_options())
         row = self.store.active()
         return self._config(row) if row else environment_llm()
 
@@ -210,25 +217,37 @@ class LLMModels:
         except (InvalidToken, ValueError, TypeError, UnicodeError):
             raise LLMKeyError(_KEY_ERROR) from None
 
-    def pin(self, task_id: str) -> LLMConfig:
+    def pin(self, task_id: str, *, project_id=None) -> LLMConfig:
         existing = self.store.snapshot(task_id)
         if existing:
             return self.unseal(existing)
-        config = bound_llm_config() or self.resolve()
-        sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
-        return self.unseal(sealed)
+        config = bound_llm_config() or (self.resolve(project_id) if project_id else self.resolve())
+        if self.catalog is None:
+            sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
+            return self.unseal(sealed)
+        with self.repository._transaction():
+            if self.store.revoked(task_id):
+                raise LLMKeyError('该任务使用的模型配置已删除，请重新创建任务')
+            if not config.configured:
+                return config
+            self.catalog.store.row(config.profile_id, lock=True)
+            sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
+            return self.unseal(sealed)
 
     def test_connection(self, ident):
         row = self.store.get(ident)
         if row is None:
             raise KeyError(ident)
-        config = self._config(row)
+        return self.probe(self._config(row))
+
+    @staticmethod
+    def probe(config):
         try:
             with external_client(timeout=20, proxy=config.proxy) as client:
                 response = client.post(config.base_url + '/chat/completions',
                     headers={'Authorization': 'Bearer ' + config.api_key}, json={
                         'model': config.model, 'messages': [{'role': 'user', 'content': 'Reply OK'}],
-                        'max_tokens': 16, 'stream': False})
+                        'max_tokens': 16, 'stream': False, **completion_options(config.model)})
                 if not response.is_success:
                     return {'ok': False, 'detail': f'模型服务连接失败（HTTP {response.status_code}）'}
                 data = response.json()

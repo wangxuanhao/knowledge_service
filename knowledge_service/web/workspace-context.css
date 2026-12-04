@@ -40,6 +40,14 @@ body main #scope>#cb-details .scope-choice>summary{margin:0;padding:8px 10px;gap
 #scope .scope-choice-options label:hover{background:var(--ui-surface-2)}
 #scope .scope-choice-options input{flex:none;width:14px;height:14px;padding:0;margin:0;accent-color:var(--ui-accent)}
 #scope .scope-choice-options small{display:block;padding:6px;color:var(--ui-ink-2)}
+#scope .scope-disclosure{margin:12px 0}
+#scope .scope-disclosure>summary{margin:0 0 8px;padding:6px 0;font-weight:650}
+#scope .scope-issuer-search{padding:6px 8px 2px}
+#scope .scope-issuer-search input{box-sizing:border-box;width:100%;min-width:0;margin:0}
+#scope-issuer-status:not(:empty){display:block;padding:4px 8px 8px}
+#scope #scope-material-source{display:block;margin:10px 0}
+#scope #scope-material-source select{width:100%}
+#scope #scope-material-fields{margin-top:8px;gap:6px}
 #scope .cb-value-editor{display:flex;flex:1 1 100%;min-width:0;align-items:center;flex-wrap:wrap;gap:6px}
 #scope .cb-value-editor input{flex:1 1 155px;min-width:0;width:0}
 #scope .cb-value-editor select{flex:1 1 100%;min-width:0;max-width:100%;width:100%}

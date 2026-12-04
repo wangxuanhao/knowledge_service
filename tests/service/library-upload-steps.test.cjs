@@ -101,7 +101,7 @@ test('returning to upload inside the drawer retains the regulatory entry',()=>{
   assert.equal(env.get('library-workspace-drawer-title').textContent,'上传监管依据');
   assert.equal(upload.textContent,'上传监管依据');
   env.context.SourcesView={materialCategory:()=> 'platform_rule'};
-  const batches=env.get('tab-sources').querySelectorAll('button').find(button=>button.textContent==='处理批次');
+  const batches=env.get('tab-sources').querySelectorAll('button').find(button=>button.textContent==='处理进度');
   batches.onclick();
   upload.onclick();
   assert.equal(env.get('library-workspace-drawer-title').textContent,'上传平台规则');

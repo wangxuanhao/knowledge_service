@@ -1,6 +1,6 @@
 # 这里定义跨层共享的请求和记录结构。接口参数或默认值变化时，要同时考虑 API 校验和服务层的调用者。
-from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from typing import Annotated, Any, Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .utils.attributes import primitive_datatype
 from .core.time import normalize_time
@@ -117,6 +117,18 @@ class ApplicabilityFilter(Applicability):
         return normalize_applicability(value, query=True)
 
 
+class SourceMaterialFilter(Request):
+    category: Literal['platform_rule', 'regulatory']
+    types: list[Literal['law', 'policy', 'standard', 'other']] = Field(default_factory=list, max_length=4)
+    issuers: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode='after')
+    def validate_category(self):
+        if self.category != 'regulatory' and (self.types or self.issuers):
+            raise ValueError('文件类型和发布机关仅适用于监管依据')
+        return self
+
+
 # Scope 是所有读操作共享的限定条件。除适用性外，还可限定附加字段、记录种类和已经发布的本体版本。
 # valid_at 回答某个业务时刻什么有效，known_at 回答系统在某个记录时刻知道什么。两者一起使用，可复核过去当时能看到的规则。
 # include_unknown 控制是否将未知起始时间等信息不足的记录纳入适用判断。只看有明确生效依据时可以关闭。
@@ -129,6 +141,14 @@ class Scope(Request):
     kinds: list[Literal['document', 'entity', 'relation', 'attribute', 'chunk']] | None = None
     ontology_scope: Literal['all', 'ids', 'unknown'] = 'all'
     ontology_ids: list[str] | None = None
+    source_material: SourceMaterialFilter | None = None
+
+    @model_serializer(mode='wrap')
+    def serialize_scope(self, handler):
+        result = handler(self)
+        if self.source_material is None:
+            result.pop('source_material', None)
+        return result
 
     @model_validator(mode='after')
     def check_ontology_scope(self):
@@ -247,8 +267,11 @@ class IngestSettings(Request):
             self.metadata['published_at'] = self.published_at
         # 先记下用户是否明确填写生效时间。手动模式用发布时间补缺时，需要把这个推定来源保留下来，供后续审核与证据资格判断。
         explicit = self.valid_from is not None
+        correction = self.metadata.get('scope_correction')
+        date_overrides = correction.get('date_overrides') if isinstance(correction, dict) else None
+        cleared_start = isinstance(date_overrides, dict) and 'valid_from' in date_overrides and date_overrides['valid_from'] is None
         self.valid_from = (normalize_time(self.valid_from) if explicit else
-                           self.published_at if self.document_time_mode == 'manual' else None)
+                           self.published_at if self.document_time_mode == 'manual' and not cleared_start else None)
         self.valid_until = normalize_time(self.valid_until)
         if self.valid_from and self.valid_until and self.valid_until <= self.valid_from:
             raise ValueError('失效时间必须晚于生效时间')
@@ -263,7 +286,7 @@ class IngestSettings(Request):
                 and temporal_start.get('value') == self.valid_from
                 and temporal_start.get('status') == 'extracted'):
             source = 'extracted'
-        elif (self.document_time_mode == 'manual' and previous_source == 'published_at'
+        elif (self.valid_from is not None and self.document_time_mode == 'manual' and previous_source == 'published_at'
               and self.valid_from == self.published_at):
             source = 'published_at'
         self.metadata['effective_time_source'] = source

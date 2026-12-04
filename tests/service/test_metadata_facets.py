@@ -26,3 +26,24 @@ def test_discovered_facets_are_project_scoped_and_typed(tmp_path):
         result=c.post(f'/api/projects/{p}/explore',json={'filters':{'field':'metadata.tags',**value}}).json()
         assert [n['id'] for n in result['nodes']]==['a']
         assert c.get('/').headers['cache-control']=='no-cache'
+
+
+def test_issuer_options_search_regulatory_documents_beyond_generic_facet_limit(tmp_path):
+    with TestClient(create_app(tmp_path/'issuers.sqlite', HashingEncoder())) as client:
+        project = client.post('/api/projects', json={'name': '监管台账'}).json()['id']
+        other = client.post('/api/projects', json={'name': '另一个项目'}).json()['id']
+        repo = client.app.state.service.repository
+        for index in range(55):
+            repo.put_record(project, {'id': f'd{index:03}', 'kind': 'document', 'text': '正文',
+                'metadata': {'material_category': 'regulatory', 'regulatory_issuer': f'发布机关{index:03}'}})
+        for target, category, issuer in [(project, 'platform_rule', '平台特别机关'),
+                                         (other, 'regulatory', '其他特别机关'),
+                                         (project, 'regulatory', '本地特别机关')]:
+            repo.put_record(target, {'id': issuer, 'kind': 'document', 'text': '正文',
+                'metadata': {'material_category': category, 'regulatory_issuer': issuer}})
+        url = f'/api/projects/{project}/metadata/facets'
+        result = client.post(url, params={'field': 'regulatory_issuer', 'q': '特别'}, json={})
+        assert result.status_code == 200, result.text
+        assert result.json() == {'values': ['本地特别机关'], 'has_more': False}
+        result = client.post(url, params={'field': 'regulatory_issuer'}, json={}).json()
+        assert len(result['values']) == 50 and result['has_more']

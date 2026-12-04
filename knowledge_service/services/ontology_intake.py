@@ -815,7 +815,8 @@ class OntologyIntake:
         compared_candidates = None
         draft_target = request.get('create_new_draft') or request.get('target_draft_id')
         if draft_target:
-            model = self.service.llm_models.resolve()
+            from .llm_runtime import project_llm, using_llm
+            model = project_llm(self.service.llm_models, p)
             if model.configured:
                 with self.repository.read_snapshot():
                     selection = self._selection(p, request)
@@ -823,7 +824,7 @@ class OntologyIntake:
                     vocabulary = IntakeVocabulary(selection.candidates, Ontology(selection.overlay).graph,
                                                   request.get('confirmed_mappings'))
                 try:
-                    with log_operation(LOG, '候选术语模型归并'):
+                    with using_llm(self, model), log_operation(LOG, '候选术语模型归并'):
                         equivalences = suggest_type_equivalences(model, vocabulary)
                 except (HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
                     LOG.warning('草案候选类型语义归并失败 · %s', type(exc).__name__)

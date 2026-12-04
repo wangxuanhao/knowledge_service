@@ -197,8 +197,10 @@ def test_intake_consolidates_types_before_draft_and_reuses_alias_on_next_batch(t
         content = json.dumps({'groups': [{'primary': ids[primary], 'aliases': [ids[alias]]}]})
         return httpx.Response(200, json={'choices': [{'message': {'content': content}}]})
 
-    monkeypatch.setattr(app.state.service.llm_models, 'resolve', lambda: LLMConfig(
-        base_url='https://example.invalid', api_key='test', model='test'))
+    catalog = app.state.service.model_profiles
+    model = catalog.create(kind='llm', name='Intake model', base_url='https://example.invalid',
+                           api_key='test', model='test')
+    catalog.bind(project, 'llm', model['id'])
     monkeypatch.setattr(intake_vocabulary, 'external_client', lambda *args, **kwargs:
                         httpx.Client(transport=httpx.MockTransport(model_reply)))
     client = TestClient(app)

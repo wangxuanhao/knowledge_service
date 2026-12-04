@@ -5,7 +5,7 @@ import logging
 from time import perf_counter
 
 from ..core.net import external_client
-from ..core.llm_config import current_llm
+from ..core.llm_config import completion_options, current_llm
 from .llm_runtime import llm_stream
 from . import structure_pending
 from .provenance import ProvenanceService
@@ -309,6 +309,7 @@ def _retrieved_question_context(service, p, request):
     def preserve_retrieval_metadata(items, retrieved):
         fields = ('retrieval_channel', 'retrieval_match', 'score', 'keyword_score', 'rrf_score', 'backend_ranks',
                   'matched_value','value_truncated','value_length','window_start','window_end','matched_source_context',
+                  'matched_source_contexts',
                   'owner_id','owner_label','property_id','property_label')
         metadata = {(row['id'], row['version_id']): {key: row[key] for key in fields if key in row}
                     for row in retrieved if row.get('id') and row.get('version_id')}
@@ -361,8 +362,8 @@ def _retrieved_question_context(service, p, request):
             'reasoning_paths': reasoning_paths,
             'graph_truncated': graph_truncated,
             'filter_stage': 'before_ranking',
-            'embedding_model': service.encoder.identity,
-            'semantic': service.encoder.semantic,
+            'embedding_model': result.get('embedding_model', service.encoder.identity),
+            'semantic': result.get('semantic', service.encoder.semantic),
             'requested_mode': request.get('retrieval_mode', 'hybrid'),
             'active_modes': sorted({
                 group.get('active_mode') for group in grouped_context
@@ -432,8 +433,8 @@ def _retrieved_question_context(service, p, request):
         'unknown_scope_rows': [*unknown_formal, *unknown_pending],
         'candidate_count': result.get('candidate_count', 0),
         'reasoning_paths': reasoning_paths, 'filter_stage': 'before_ranking',
-        'embedding_model': service.encoder.identity,
-        'semantic': service.encoder.semantic,
+        'embedding_model': result.get('embedding_model', service.encoder.identity),
+        'semantic': result.get('semantic', service.encoder.semantic),
         'requested_mode': request.get('retrieval_mode', 'hybrid'),
         'active_modes': [result.get('active_mode', 'hybrid')],
         'degraded': result.get('degraded', False),
@@ -638,13 +639,15 @@ def stream_events(service,p,request):
             llm_started = perf_counter()
             config = current_llm()
             url, key, model = config.base_url, config.api_key, config.model
-            if not all((url,key,model)):raise RuntimeError('请配置 KG_LLM_BASE_URL、KG_LLM_API_KEY、KG_LLM_MODEL')
+            if not all((url,key,model)):raise RuntimeError('请在「项目管理 → 设置 → 模型配置」为本项目启用大模型')
             messages=answer_messages(request['query'], material,
                                      as_of=context.get('as_of'), known_at=context.get('known_at'),
                                      answer_purpose=context.get('answer_purpose'),attribute_conflicts=context.get('attribute_conflicts'))
             called=True
             with external_client(180) as client:
-                with client.stream('POST',url+'/chat/completions',headers={'Authorization':'Bearer '+key},json={'model':model,'messages':messages,'stream':True}) as response:
+                with client.stream('POST', url+'/chat/completions', headers={'Authorization': 'Bearer '+key},
+                                   json={'model': model, 'messages': messages, 'stream': True,
+                                         **completion_options(model)}) as response:
                     response.raise_for_status()
                     # 上游模型也以事件流输出。逐条读取增量文本并转成自己的 delta 事件，前端可以在整段答案生成结束前显示进度。
                     for line in response.iter_lines():

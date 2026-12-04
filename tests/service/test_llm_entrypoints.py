@@ -1,4 +1,4 @@
-"""Platform selections reach ordinary extraction and both answer entry points."""
+"""Project selections reach ordinary extraction and both answer entry points."""
 from contextlib import contextmanager
 import json
 
@@ -10,14 +10,14 @@ from test_rule_document_oag import qa, source  # noqa: F401
 @pytest.fixture
 def selections(qa):
     service, repo, project = qa
-    manager = service.llm_models
-    first = manager.create(name='first', base_url='https://first.example/v1', model='first', api_key='first-key')
-    second = manager.create(name='second', base_url='https://second.example/v1', model='second', api_key='second-key')
-    manager.activate(first['id'])
+    manager = service.model_profiles
+    first = manager.create(kind='llm', name='first', base_url='https://first.example/v1', model='first', api_key='first-key')
+    second = manager.create(kind='llm', name='second', base_url='https://second.example/v1', model='second', api_key='second-key')
+    manager.bind(project, 'llm', first['id'])
     return service, repo, project, manager, first, second
 
 
-def test_json_and_stream_use_platform_selection_and_frozen_identity(selections, monkeypatch):
+def test_json_and_stream_use_project_selection_and_frozen_identity(selections, monkeypatch):
     from knowledge_service.services import answers, service as facade
     from knowledge_service.core.llm_config import bound_llm_config
     service, repo, project, manager, first, second = selections
@@ -39,7 +39,7 @@ def test_json_and_stream_use_platform_selection_and_frozen_identity(selections, 
     class Client:
         def post(self, url, **kwargs):
             calls.append((url, kwargs['headers']['Authorization'], kwargs['json']['model']))
-            manager.activate(second['id'])
+            manager.bind(project, 'llm', second['id'])
             return Response()
 
         @contextmanager
@@ -55,20 +55,20 @@ def test_json_and_stream_use_platform_selection_and_frozen_identity(selections, 
     request = {'query': '退款条款是什么', 'generate': True, 'retrieval_mode': 'keyword', 'hops': 0}
     result = service.answer(project, request)
     assert result['generation']['llm']['profile_id'] == first['id']
-    manager.activate(first['id'])
+    manager.bind(project, 'llm', first['id'])
     stream = answers.stream_events(service, project, request)
     assert next(stream).startswith('event: evidence')
     assert bound_llm_config() is None
-    manager.activate(second['id'])
+    manager.bind(project, 'llm', second['id'])
     done = next(json.loads(item.split('\ndata: ', 1)[1]) for item in stream if item.startswith('event: done'))
     stream.close()
     assert done['generation']['llm']['profile_id'] == first['id']
     assert calls == [('https://first.example/v1/chat/completions', 'Bearer first-key', 'first')] * 2
-    assert manager.resolve().model == 'second'
+    assert manager.resolve(project, 'llm').model == 'second'
     assert bound_llm_config() is None
 
 
-def test_extraction_adapter_and_hierarchy_receive_bound_platform_profile(selections, monkeypatch):
+def test_extraction_adapter_and_hierarchy_receive_bound_project_profile(selections, monkeypatch):
     from knowledge_service.core.llm_config import bound_llm
     from knowledge_service.integrations import semantica_adapter
     from knowledge_service.services.hierarchy_suggestion import _llm_settings
@@ -77,11 +77,11 @@ def test_extraction_adapter_and_hierarchy_receive_bound_platform_profile(selecti
 
     def extract(text, config, exceptions=None, **_guidance):
         observed.append(config)
-        manager.activate(second['id'])
+        manager.bind(project, 'llm', second['id'])
         return []
 
     monkeypatch.setattr(semantica_adapter, '_extract_entities_open', extract)
-    with bound_llm(manager.resolve()):
+    with bound_llm(service.llm_models.resolve(project)):
         assert semantica_adapter.SemanticaExtractor().discover('设备说明') == []
         assert _llm_settings() == ('https://first.example/v1', 'first-key', 'first')
     assert observed[0]['llm_model'] == 'first'

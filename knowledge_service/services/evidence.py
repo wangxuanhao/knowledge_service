@@ -3,7 +3,7 @@
 import hashlib
 
 from ..core.time import normalize_time
-from ..repository.scoped_reads import ScopedReads
+from ..repository.scoped_reads import ScopedReads, business_scope_snapshot
 from .source_scope import document_effective_time_source
 
 
@@ -385,6 +385,7 @@ def _serialize_formal_document(resolution):
         'chunk': '片段已核验，断言未保存可核验的原文字符范围。',
         'unlocated': '固定来源无法完整核验，未提供推测定位。',
     }
+    metadata = document.get('metadata', {}) if document else {}
     return {
         'id': public['document']['id'],
         'version': public['document']['version'],
@@ -400,6 +401,8 @@ def _serialize_formal_document(resolution):
                     if document is not None else ''),
         'chunk': public['chunk'], 'integrity': public['integrity'],
         'source_location': public['source_location'],
+        **{key: metadata[key] for key in ('material_category', 'regulatory_type', 'regulatory_issuer')
+           if metadata.get(key)},
     }
 
 
@@ -446,11 +449,38 @@ def _legacy_effective_time_source(reads, record, known_at):
 
 def evidence(service, project_id, record_id, scope):
     repo = service.repository
-    rows = ScopedReads(repo).by_ids(project_id, scope, [record_id])
+    if scope.get('source_material'):
+        with repo.independent_read_view() as reader, business_scope_snapshot(reader, scope):
+            return _record_evidence(reader, project_id, record_id, scope)
+    return _record_evidence(repo, project_id, record_id, scope)
+
+
+def _record_evidence(repo, project_id, record_id, scope):
+    scoped_reads = ScopedReads(repo)
+    rows = scoped_reads.by_ids(project_id, scope, [record_id])
     row = next((record for record in rows if record['id'] == record_id), None)
     if row is None:
         raise KeyError(record_id)
-    assertions = repo.list_assertions(project_id, canonical_record_id=record_id)
+    if scope.get('source_material'):
+        decisions = scoped_reads.material_assertion_decisions(project_id, scope, row)
+        if not decisions and row['kind'] == 'entity':
+            from ..repository.material_contexts import MaterialContexts
+            proof = MaterialContexts(repo).representatives(project_id, scope, ['entity'],
+                                                           [row['version_id']]).get(row['version_id'])
+            if proof and proof['support_fact_id']:
+                event = next((item for item in repo.list_assertion_events(project_id, proof['assertion_id'])
+                              if item['id'] == proof['id']), None)
+                if event:
+                    decisions[proof['assertion_id']] = {
+                        'decision_version': event['decision_version'], 'decision_reason': event['reason'],
+                        'actor': event['actor'], 'decided_at': event['created_at'],
+                        'canonical_record_id': proof['support_fact_id'],
+                        'support_fact_version_id': proof['support_fact_version_id']}
+        records = repo.get_assertions(project_id, list(decisions)) if decisions else {}
+        assertions = [{**records[key], 'canonical_record_id': record_id, **decision, 'status': 'accepted'}
+                      for key, decision in decisions.items() if key in records]
+    else:
+        assertions = repo.list_assertions(project_id, canonical_record_id=record_id)
     reads = _AssertionEvidenceReads(repo, project_id)
     documents = []
     if assertions:
@@ -486,6 +516,7 @@ def evidence(service, project_id, record_id, scope):
             {key: value for key, value in item.items() if key != 'payload'}
             for item in assertions],
         'support_counts': counts,
-        'message': '' if documents else
-            '这条知识没有保存可解析的来源断言，无法定位来源文档。',
+        'message': '' if documents else (
+            '当前筛选下没有可定位的直接来源，关联关系可能有自己的证据。'
+            if scope.get('source_material') else '这条知识没有保存可解析的来源断言，无法定位来源文档。'),
     }

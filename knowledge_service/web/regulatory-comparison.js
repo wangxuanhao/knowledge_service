@@ -13,6 +13,7 @@
   const label=text=>el('p',text,'subtle');
   const statusLabels={pending:'待审核',confirmed:'已确认对应',rejected:'已拒绝',not_found:'已检索资料中未找到'};
   const typeLabels={law:'法律法规',policy:'政策与规范性文件',standard:'标准',other:'其他监管资料'};
+  const materialField='metadata.material_category';
   let recentMatch=null;
   let activeAutomaticMatch=null;
 
@@ -32,6 +33,14 @@
     const wrap=el('label',text);
     wrap.append(input);
     return wrap;
+  }
+
+  function compareSide(isRegulation){
+    return isRegulation?{}:{side:'rule'};
+  }
+
+  function chunkPath(id,isRegulation){
+    return (isRegulation?'/articles/':'/rule-chunks/')+encodeURIComponent(id);
   }
 
   function evidencePanel(title,evidence,project,message,articleOnly=false){
@@ -66,11 +75,15 @@
     const card=el('article',undefined,'regulatory-comparison');
     const header=el('header');
     const stale=row.regulation?.stale||row.rule?.stale;
+    const scopeReview=row.scope_review;
     header.append(el('strong',statusLabels[row.status]||row.status),label(row.platform||'全部可检索平台'));
     if(stale)header.append(label('来源版本已更新'));
+    if(scopeReview)header.append(label(scopeReview.status==='needs_review'?'范围待复核':'范围已复核'));
     card.append(header);
     if(row.requirement)card.append(el('p',row.requirement,'regulatory-requirement'));
-    if(compact)card.append(evidencePanel('平台规则原文',row.rule,project,message));
+    if(compact)card.append(compact==='rule'
+      ?evidencePanel('法规原文',row.regulation,project,message)
+      :evidencePanel('平台规则原文',row.rule,project,message));
     else{
       const pair=el('div',undefined,'regulatory-evidence-pair');
       pair.append(evidencePanel('法规原文',row.regulation,project,message),evidencePanel('平台规则原文',row.rule,project,message));
@@ -78,24 +91,47 @@
     }
     if(row.reason)card.append(el('p','审核说明　'+row.reason));
     if(row.reviewed_by)card.append(label('审核人 '+row.reviewed_by));
-    if(canDecide&&row.status==='pending'){
-      const reason=el('textarea');reason.rows=2;reason.maxLength=1000;
-      reason.placeholder='写明对应依据、适用条件或拒绝理由';
-      const actions=el('div',undefined,'regulatory-actions');
-      for(const [decision,text] of [['confirmed','确认关联'],['rejected','拒绝候选']]){
-        if(stale&&decision==='confirmed')continue;
-        actions.append(button(text,async()=>{
+    if(scopeReview?.review_reason)card.append(el('p','范围复核说明　'+scopeReview.review_reason));
+    if(scopeReview?.status==='needs_review'){
+      card.append(el('p','资料范围已更正。请用当前资料重新对照，并记录核对结果。'));
+      if(canDecide){
+        const reason=el('textarea');reason.rows=2;reason.maxLength=1000;
+        const submit=button('记录复核结果',async()=>{
           if(!accepts())return;
-          if(!reason.value.trim()){reason.focus();throw Error('请填写审核说明。');}
-          const controls=[...actions.querySelectorAll('button')];
-          controls.forEach(control=>{control.disabled=true;});
-          try{
-            await write(project,'/reviews/'+encodeURIComponent(row.id),{status:decision,reason:reason.value.trim()});
-            await after();
-          }finally{controls.forEach(control=>{control.disabled=false;});}
-        },message,decision==='confirmed'));
+          if(!reason.value.trim()){reason.focus();throw Error('请填写复核结果。');}
+          await write(project,'/reviews/'+encodeURIComponent(row.id)+'/scope-review',{
+            expected_document_version_id:scopeReview.document_version_id,reason:reason.value.trim(),
+          });
+          await after();
+        },message);
+        card.append(field('复核结果',reason),submit);
       }
-      card.append(field('审核说明',reason),actions);
+    }else if(canDecide&&row.status==='pending'&&!scopeReview){
+      const actions=el('div',undefined,'regulatory-actions');
+      const rejection=el('div',undefined,'regulatory-rejection');rejection.hidden=true;
+      const reason=el('textarea');reason.rows=2;reason.maxLength=1000;
+      async function decide(payload){
+        if(!accepts())return;
+        const controls=[...actions.querySelectorAll('button'),...rejection.querySelectorAll('button')];
+        controls.forEach(control=>{control.disabled=true;});
+        try{
+          await write(project,'/reviews/'+encodeURIComponent(row.id),payload);
+          await after();
+        }finally{controls.forEach(control=>{control.disabled=false;});}
+      }
+      if(!stale)actions.append(button('确认关联',()=>decide({status:'confirmed'}),message,true));
+      const reject=button('拒绝候选',()=>{
+        rejection.hidden=!rejection.hidden;
+        reject.setAttribute('aria-expanded',String(!rejection.hidden));
+        if(!rejection.hidden)reason.focus();
+      },message);
+      reject.setAttribute('aria-expanded','false');
+      actions.append(reject);
+      rejection.append(field('拒绝理由',reason),button('提交拒绝',()=>{
+        if(!reason.value.trim()){reason.focus();throw Error('请填写拒绝理由。');}
+        return decide({status:'rejected',reason:reason.value.trim()});
+      },message));
+      card.append(actions,rejection);
     }
     return card;
   }
@@ -126,23 +162,23 @@
     }catch(error){if(accepts())message.textContent='读取失败　'+error.message;}
   }
 
-  function automaticMatchPanel(items,doc,project,accepts,refresh){
+  function automaticMatchPanel(items,doc,project,accepts,refresh,isRegulation){
     const available=[...new Map(items.filter(item=>item.chunk_version_id&&item.text?.trim()).map(item=>[item.chunk_version_id,item])).values()];
-    const numbered=available.filter(item=>item.article_number);
+    const numbered=isRegulation?available.filter(item=>item.article_number):[];
     const articles=numbered.length?numbered:available;
     const revision=articles.map(item=>item.chunk_version_id).join('|');
     const key='regulatory-auto:'+JSON.stringify([project,doc.id]);
     const panel=el('section',undefined,'regulatory-auto-panel');
     const header=el('header',undefined,'regulatory-auto-heading');
-    header.append(el('h3','自动匹配平台规则'),el('span',articles.length+(numbered.length?' 个条款片段':' 个正文片段'),'regulatory-auto-count'));
+    header.append(el('h3',isRegulation?'自动匹配平台规则':'自动匹配监管依据'),el('span',articles.length+(numbered.length?' 个条款片段':' 个正文片段'),'regulatory-auto-count'));
     const platform=el('input',undefined,'regulatory-auto-platform');
     platform.placeholder='全部平台';platform.maxLength=200;platform.setAttribute('list','doc-platform-options');
     const status=el('p','','regulatory-auto-status');status.setAttribute('role','status');
     const meter=el('progress',undefined,'regulatory-auto-progress');meter.max=articles.length||1;meter.setAttribute('aria-label','自动匹配进度');
     const start=el('button','开始自动匹配','regulatory-auto-start');start.type='button';
     const stop=el('button','暂停','secondary');stop.type='button';stop.hidden=true;
-    const results=el('details',undefined,'regulatory-fold regulatory-auto-results');results.hidden=true;
-    const resultList=el('div');results.append(el('summary','待核对候选'),resultList);
+    const results=el('section',undefined,'regulatory-auto-results');results.hidden=true;
+    const resultList=el('div');results.append(el('h4','待核对候选'),resultList);
     let reviewRequest=0, run=null;
     if(activeAutomaticMatch?.key===key&&activeAutomaticMatch.revision===revision)run=activeAutomaticMatch;
     else try{
@@ -181,7 +217,9 @@
       try{
         while(batch.next<articles.length&&!batch.paused){
           if(typeof current!=='undefined'&&current!==project){batch.paused=true;break;}
-          const result=await write(project,'/match',{chunk_version_id:articles[batch.next].chunk_version_id,platform:selectedPlatform,requirement:''});
+          const result=await write(project,'/match',{
+            chunk_version_id:articles[batch.next].chunk_version_id,platform:selectedPlatform,requirement:'',...compareSide(isRegulation),
+          });
           if(result.complete===false)throw Error('当前片段的检索尚未完成，可从这里继续。');
           batch.next++;
           save(batch);
@@ -195,24 +233,24 @@
     const review=button('查看待核对候选',()=>{
       const ticket=++reviewRequest;
       const params=new URLSearchParams({status:'pending',document_id:doc.id,platform:platform.value.trim()});
-      results.hidden=false;results.open=true;
+      results.hidden=false;
       return renderList(resultList,{project,path:'/reviews?'+params,canDecide:true,foldRows:true,onDecision:refresh,
         accepts:()=>accepts()&&ticket===reviewRequest,empty:'这个平台范围内暂无待核对候选。'});
     },status);
     review.classList.add('regulatory-auto-review');
     const actions=el('div',undefined,'regulatory-auto-controls');
-    actions.append(field('平台范围',platform),start,stop);
+    actions.append(field(isRegulation?'平台范围':'关联适用平台（可选）',platform),start,stop);
     const footer=el('div',undefined,'regulatory-auto-footer');footer.append(status,review);
-    panel.append(header,el('p',numbered.length?'系统逐条查找对应的平台规则。':'系统按正文片段查找对应的平台规则。','regulatory-auto-intro'),actions,meter,footer,results);
+    panel.append(header,el('p','系统逐段查找候选，核对并确认后保存关联。','regulatory-auto-intro'),actions,meter,footer,results);
     if(run?.running)run.paint=paint;
     paint();
     return panel;
   }
 
-  function articleDirectory(items,selected,onSelect){
+  function articleDirectory(items,selected,onSelect,isRegulation){
     const directory=el('section',undefined,'regulatory-article-directory');
     const search=el('input',undefined,'regulatory-article-search');search.type='search';
-    search.placeholder='搜索条号或正文';
+    search.placeholder=isRegulation?'搜索条号或正文':'搜索规则片段';
     const list=el('div',undefined,'regulatory-article-list');
     const paging=el('div',undefined,'regulatory-article-pages');
     const count=el('span');count.setAttribute('aria-live','polite');
@@ -221,7 +259,7 @@
     previous.onclick=()=>{if(page>0){page--;render();}};
     next.onclick=()=>{if(page+1<pageCount){page++;render();}};
     paging.append(previous,count,next);
-    directory.append(field('条款目录',search),list,paging);
+    directory.append(field(isRegulation?'条款目录':'规则片段',search),list,paging);
     const totals=new Map(),parts=new Map(),pageSize=8;
     for(const item of items)if(item.article_number)totals.set(item.article_number,(totals.get(item.article_number)||0)+1);
     const entries=items.map((item,index)=>{
@@ -249,7 +287,7 @@
         };
         list.append(option);
       }
-      if(!matches.length)list.append(label('未找到匹配条款。'));
+      if(!matches.length)list.append(label('未找到匹配片段。'));
       count.textContent=(page+1)+' / '+pageCount;
       paging.hidden=pageCount<2;
       previous.disabled=page===0;next.disabled=page+1===pageCount;
@@ -259,14 +297,117 @@
     return directory;
   }
 
-  async function matchForm(host,doc,project,accepts,refresh,loadInitial,editable){
-    const message=el('p','正在读取法规条款…','subtle');message.setAttribute('role','status');
-    host.append(message);
-    try{
-      const {items}=await loadInitial('/articles/'+encodeURIComponent(doc.id));
-      if(!accepts())return;
-      if(!items.length){message.textContent='此资料暂无可匹配的正文切片。';return;}
+  function manualLinkPicker(project,isRegulation,selection,platform,accepts,refresh){
+    const panel=el('section',undefined,'regulatory-manual-link');
+    const targetName=isRegulation?'平台规则':'监管依据';
+    const search=el('input');search.type='search';search.maxLength=200;
+    const documents=el('div',undefined,'regulatory-document-options');
+    const target=el('div',undefined,'regulatory-target');
+    const message=el('p','','regulatory-message');message.setAttribute('role','status');
+    const form=el('form',undefined,'regulatory-picker-search');
+    const selectionTools=el('div',undefined,'regulatory-link-submit');selectionTools.hidden=true;
+    let targetChunk=null,documentRequest=0,selectionRequest=0,cursor=null,saving=false;
+    const confirm=el('button','确认手动关联');confirm.type='button';
+    confirm.onclick=async()=>{
+      if(!accepts()||!targetChunk||saving)return;
+      const original=selection().chunk_version_id,linked=targetChunk.chunk_version_id;
+      const request={
+        regulation_chunk_version:isRegulation?original:linked,
+        rule_chunk_version:isRegulation?linked:original,
+        platform:platform.value.trim(),
+      };
+      const revision=selectionRequest;
+      saving=true;updateConfirm();
+      try{
+        await write(project,'/manual',request);
+        if(!accepts())return;
+        if(revision===selectionRequest&&original===selection().chunk_version_id&&linked===targetChunk?.chunk_version_id&&
+            request.platform===platform.value.trim()){
+          message.textContent='已保存关联，可在「已关联结果」查看。';
+        }
+        await refresh();
+      }catch(error){
+        if(accepts()&&revision===selectionRequest)message.textContent=error.message;
+      }finally{saving=false;updateConfirm();}
+    };
+    function updateConfirm(){confirm.disabled=saving||!targetChunk;}
+    updateConfirm();
+    selectionTools.append(confirm);
+    const more=button('更多资料',()=>findDocuments(cursor),message);more.hidden=true;
+    const regulationFilter={field:materialField,op:'eq',value:'regulatory'};
+    const ruleFilter={or:[{field:materialField,op:'eq',value:'platform_rule'},{field:materialField,op:'exists',value:false}]};
+
+    async function chooseDocument(doc,option){
+      const request=++selectionRequest;
+      targetChunk=null;target.replaceChildren();selectionTools.hidden=true;updateConfirm();
+      documents.querySelectorAll('button').forEach(control=>control.setAttribute('aria-pressed',String(control===option)));
+      message.textContent='正在读取片段…';
+      const {items}=await read(project,chunkPath(doc.id,!isRegulation)).catch(error=>{
+        if(accepts()&&request===selectionRequest)message.textContent=error.message;
+        return {items:[]};
+      });
+      if(!accepts()||request!==selectionRequest)return;
+      if(!items.length){
+        if(message.textContent==='正在读取片段…')message.textContent='该资料暂无可关联的片段。';
+        return;
+      }
       message.textContent='';
+      const excerpt=el('div',undefined,'regulatory-selected-excerpt');
+      function select(index){
+        targetChunk=items[index];
+        message.textContent='';
+        excerpt.replaceChildren(evidencePanel(isRegulation?'平台规则原文':'法规原文',targetChunk,project,message));
+        selectionTools.hidden=false;updateConfirm();
+      }
+      const first=Math.max(0,items.findIndex(item=>item.article_number));
+      target.append(articleDirectory(items,first,select,!isRegulation),excerpt);
+      select(first);
+    }
+
+    async function findDocuments(next=null){
+      if(!accepts())return;
+      const request=++documentRequest,query=search.value.trim(),params=new URLSearchParams({state:'ready',summary_only:'true',limit:'12',query});
+      if(next)params.set('cursor',next);
+      else{
+        selectionRequest++;targetChunk=null;documents.replaceChildren();target.replaceChildren();
+        selectionTools.hidden=true;updateConfirm();
+      }
+      more.hidden=true;message.textContent='正在查找资料…';
+      try{
+        const result=await api('/api/projects/'+encodeURIComponent(project)+'/sources?'+params,{
+          filters:isRegulation?ruleFilter:regulationFilter,
+        });
+        if(!accepts()||request!==documentRequest||query!==search.value.trim())return;
+        cursor=result.next_cursor||null;
+        for(const doc of result.documents){
+          const option=button(doc.metadata?.title||doc.metadata?.source_file||doc.id,()=>chooseDocument(doc,option),message);
+          option.setAttribute('aria-pressed','false');
+          documents.append(option);
+        }
+        more.hidden=!cursor;
+        message.textContent=result.documents.length?'':'没有找到可关联的资料。';
+      }catch(error){
+        if(accepts()&&request===documentRequest){
+          more.hidden=!next;message.textContent=error.message;
+        }
+      }
+    }
+    const lookup=button('查找资料',()=>findDocuments(),message);
+    form.onsubmit=event=>{event.preventDefault();return findDocuments();};
+    form.append(field('资料名称或关键词',search),lookup);
+    panel.append(el('h3','选择'+targetName),form,documents,more,target,selectionTools,message);
+    return panel;
+  }
+
+  async function matchForm(host,manualPanel,autoPanel,doc,project,accepts,refresh,loadInitial,isRegulation,showManual){
+    const loading=el('p',isRegulation?'正在读取法规条款…':'正在读取规则片段…','subtle');
+    loading.setAttribute('role','status');host.append(loading);
+    try{
+      const {items}=await loadInitial(chunkPath(doc.id,isRegulation));
+      if(!accepts())return;
+      if(!items.length){loading.textContent='此资料暂无可关联的正文片段。';return;}
+      loading.remove();
+      const message=el('p','','regulatory-message');message.setAttribute('role','status');
       const preview=el('div',undefined,'regulatory-selected-excerpt');
       const platform=el('input',undefined,'regulatory-platform-input'),requirement=el('textarea');
       const candidates=el('div',undefined,'regulatory-candidates');candidates.hidden=true;
@@ -298,7 +439,7 @@
         candidateRevision++;candidates.hidden=true;candidateList.replaceChildren();
         matched=null;missing.hidden=true;missing.open=false;attestation.checked=false;message.textContent='';
       }
-      const showExcerpt=()=>preview.replaceChildren(evidencePanel('条款原文',selection(),project,message,true));
+      const showExcerpt=()=>preview.replaceChildren(evidencePanel(isRegulation?'条款原文':'规则原文',selection(),project,message,true));
       platform.oninput=changed;requirement.oninput=changed;
       let priorCount=0;
       if(recentMatch?.project===project&&recentMatch.document===doc.id){
@@ -310,33 +451,37 @@
       }
       showExcerpt();
       const picker=el('div',undefined,'regulatory-article-picker');
-      picker.append(articleDirectory(items,selectionIndex,index=>{selectionIndex=index;changed();showExcerpt();}),preview);
-      if(!editable){host.append(picker);return;}
+      picker.append(articleDirectory(items,selectionIndex,index=>{selectionIndex=index;changed();showExcerpt();},isRegulation),preview);
+      if(!autoPanel){manualPanel.append(picker,message);return;}
+      const chunkParameter=isRegulation?'regulation_chunk_version':'rule_chunk_version';
+      const opposite=isRegulation?'平台规则':'监管依据';
       function showCandidates(request){
         const revision=++candidateRevision;
         const params=new URLSearchParams({
-          status:'pending',document_id:doc.id,regulation_chunk_version:request.chunk_version_id,
+          status:'pending',document_id:doc.id,[chunkParameter]:request.chunk_version_id,
           platform:request.platform,requirement:request.requirement,
         });
         candidates.hidden=false;
         return renderList(candidateList,{
-          project,path:'/reviews?'+params,compact:true,canDecide:true,
+          project,path:'/reviews?'+params,compact:isRegulation?'regulation':'rule',canDecide:true,
           accepts:()=>accepts()&&revision===candidateRevision,
-          include:row=>(row.regulation_chunk_version||row.regulation?.chunk_version_id)===request.chunk_version_id&&
+          include:row=>(row[chunkParameter]||row[isRegulation?'regulation':'rule']?.chunk_version_id)===request.chunk_version_id&&
             (row.platform||'')===request.platform&&(row.requirement||'')===request.requirement,
           empty:'当前条件下暂无待确认候选，可查看已关联结果。',onDecision:refresh,
         });
       }
       const actions=el('div',undefined,'regulatory-actions');
-      actions.append(button('查找对应规则',async()=>{
+      actions.append(button(isRegulation?'查找对应规则':'查找对应法规',async()=>{
         if(!accepts())return;
         const request=inputs(),stamp=JSON.stringify(request);
-        changed();const revision=candidateRevision;message.textContent='正在查找对应的平台规则…';
-        const result=await write(project,'/match',request);
+        changed();const revision=candidateRevision;message.textContent='正在查找'+opposite+'…';
+        const result=await write(project,'/match',{...request,...compareSide(isRegulation)});
         if(!accepts()||revision!==candidateRevision||stamp!==JSON.stringify(inputs()))return;
-        matched=request.platform&&result.complete&&result.match_id?{scope:stamp,id:result.match_id}:null;
+        matched=isRegulation&&request.platform&&result.complete&&result.match_id?{scope:stamp,id:result.match_id}:null;
         recentMatch={project,document:doc.id,request,result:matched,candidateCount:result.candidate_count};
-        message.textContent=result.candidate_count?'找到 '+result.candidate_count+' 条候选，核对下方证据后确认关联。':'未找到候选，可换个条款或调整平台范围后再查。';
+        message.textContent=result.candidate_count
+          ?'找到 '+result.candidate_count+' 条候选，核对下方证据后确认关联。'
+          :'未找到候选，可选择其他片段、补充匹配要求或直接手动关联。';
         if(!result.complete)message.textContent+=' 部分范围尚未完成检索，请重试。';
         missing.hidden=!matched;
         if(result.candidate_count)await showCandidates(request);
@@ -344,23 +489,27 @@
       if(window.TaskReview)actions.append(button('查看审核记录',()=>window.TaskReview.open({view:'regulatory',documentId:doc.id}),message));
       const criteria=el('div',undefined,'regulatory-match-criteria');
       const advanced=el('details',undefined,'regulatory-match-options');advanced.append(el('summary','补充匹配要求（可选）'),field('匹配要求',requirement));
-      criteria.append(field('平台（可选）',platform),advanced);
+      criteria.append(advanced);
       if(requirement.value)advanced.open=true;
-      const manual=el('details',undefined,'regulatory-fold regulatory-manual');
-      const manualBody=el('div',undefined,'regulatory-match-form');
-      manual.append(el('summary','逐条查看与匹配'),manualBody);
-      manual.open=priorCount>0;
-      manualBody.append(picker,criteria,actions,message,candidates,missing);
-      host.append(automaticMatchPanel(items,doc,project,accepts,refresh),manual);
+      const assisted=el('details',undefined,'regulatory-fold regulatory-assisted');
+      const assistedBody=el('div',undefined,'regulatory-match-form');
+      assisted.append(el('summary','查找当前片段的候选'),assistedBody);
+      assisted.open=priorCount>0;
+      assistedBody.append(criteria,actions,message,candidates,missing);
+      const manual=manualLinkPicker(project,isRegulation,selection,platform,accepts,refresh);
+      manualPanel.append(picker,field('平台（可选）',platform),manual,assisted);
+      autoPanel.append(automaticMatchPanel(items,doc,project,accepts,refresh,isRegulation));
+      if(priorCount)showManual();
       if(priorCount)await showCandidates(inputs());
     }catch(error){
       if(!accepts())return;
-      message.textContent='条款读取失败。'+error.message;
-      const retry=button('重试加载条款',()=>{
+      if(!loading.isConnected)host.append(loading);
+      loading.textContent=(isRegulation?'条款读取失败。':'片段读取失败。')+error.message;
+      const retry=button(isRegulation?'重试加载条款':'重试加载片段',()=>{
         if(!accepts())return;
-        message.remove();retry.remove();
-        return matchForm(host,doc,project,accepts,refresh,loadInitial,editable);
-      },message);
+        loading.remove();retry.remove();
+        return matchForm(host,manualPanel,autoPanel,doc,project,accepts,refresh,loadInitial,isRegulation,showManual);
+      },loading);
       host.append(retry);
     }
   }
@@ -394,25 +543,38 @@
       }
       return initialReads.get(path);
     };
-    if(isRegulation&&!readOnly){
+    const editable=!readOnly&&Boolean(window.Auth?.isAdmin?.());
+    if(!readOnly&&(isRegulation||editable)){
       const setup=el('section',undefined,'regulatory-document-workflow');
-      const saved=el('details',undefined,'regulatory-saved regulatory-fold');
-      saved.append(el('summary','已关联结果'),results);
+      const nav=el('nav',undefined,'regulatory-workflow-nav');nav.setAttribute('aria-label','资料关联方式');
+      const auto=editable?el('div'):null;
+      const manual=el('section',undefined,'regulatory-manual');
+      const saved=el('section',undefined,'regulatory-saved');
+      saved.append(results);
+      const panels=new Map();
       let loaded=false;
       const refresh=()=>{
         if(!accepts())return;
-        loaded=true;saved.open=true;
+        loaded=true;
         return renderList(results,resultOptions);
       };
-      saved.ontoggle=()=>{if(saved.open&&!loaded)refresh();};
-      content.append(setup,saved);
-      await matchForm(setup,doc,project,accepts,refresh,loadInitial,Boolean(window.Auth?.isAdmin?.()));
+      function show(panel){
+        for(const [view,control] of panels){
+          view.hidden=view!==panel;control.setAttribute('aria-pressed',String(view===panel));
+        }
+        if(panel===saved&&!loaded)return refresh();
+      }
+      setup.append(nav);
+      for(const [panel,title] of [[auto,'自动匹配'],[manual,editable?'手动关联':'条款原文'],[saved,'已关联结果']]){
+        if(!panel)continue;
+        const control=el('button',title,'secondary');control.type='button';
+        control.onclick=()=>show(panel);
+        panels.set(panel,control);nav.append(control);setup.append(panel);
+      }
+      content.append(setup);
+      show(auto||manual);
+      await matchForm(setup,manual,auto,doc,project,accepts,refresh,loadInitial,isRegulation,()=>show(manual));
       return;
-    }
-    if(!isRegulation&&!readOnly&&window.Auth?.isAdmin?.()&&window.SourcesView?.openRegulatoryCatalog){
-      const actions=el('div',undefined,'regulatory-actions'),message=label('');
-      actions.append(button('去监管依据选择条款',()=>window.SourcesView.openRegulatoryCatalog(),message),message);
-      content.append(actions);
     }
     content.append(el('h3',readOnly?'对照结果':isRegulation?'关联平台规则':'关联监管依据'),results);
     await renderList(results,{...resultOptions,fetchPage:loadInitial});
@@ -456,15 +618,10 @@
     readingDrawer.body.scrollTop=0;
     return ++readingRequest;
   }
-  function openFromReader(project,documentId,sourceVersion){
-    const request=openReadingPanel('法规对照',document.activeElement);
-    return renderDocument(readingHost,{doc:{id:documentId},project,readOnly:true,sourceVersion,
-      accepts:()=>request===readingRequest&&readingDrawer.dialog.open&&project===current});
-  }
   function openRegulation(project,doc,trigger){
-    const request=openReadingPanel(doc.metadata?.title||'法规条款与关联',trigger);
+    const request=openReadingPanel(doc.metadata?.title||doc.metadata?.source_file||'资料关联',trigger);
     return renderDocument(readingHost,{doc,project,
       accepts:()=>request===readingRequest&&readingDrawer.dialog.open&&project===current});
   }
-  window.RegulatoryComparison={renderDocument,renderReviews,openFromReader,openRegulation};
+  window.RegulatoryComparison={renderDocument,renderReviews,openRegulation};
 })();

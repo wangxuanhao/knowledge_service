@@ -19,6 +19,7 @@ class LLMModelStore:
                 'SELECT key_check FROM llm_model_settings FOR UPDATE').fetchone()['key_check']
             has_unmarked_ciphertext = not marker and self._db.execute('''
                 SELECT EXISTS(SELECT 1 FROM llm_models)
+                    OR EXISTS(SELECT 1 FROM model_profiles WHERE api_key_encrypted <> '')
                     OR EXISTS(SELECT 1 FROM llm_task_snapshots)''').fetchone()[0]
             value, initial_marker = resolve_key(marker, has_unmarked_ciphertext)
             if not marker and initial_marker is not None:
@@ -78,6 +79,11 @@ class LLMModelStore:
             if current['active_id'] != ident:
                 self._db.execute('UPDATE llm_model_settings SET active_id=?', (ident,))
             return {**dict(row), 'is_active': True}
+
+    def revoked(self, task_id):
+        with self.repository._lock:
+            return bool(self._db.execute(
+                'SELECT 1 FROM model_profile_revoked_tasks WHERE task_id=?', (task_id,)).fetchone())
 
     def snapshot(self, task_id):
         with self.repository._lock:

@@ -5,21 +5,24 @@ Task 4/6 adapters must persist the highest sequence/fence and reject late writes
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import logging
-from time import perf_counter
+from itertools import islice
+from time import perf_counter, sleep
 from uuid import uuid4
 
-from ..core.logging import failure_location, log_context, project_operation
+from ..core.logging import failure_location, log_context, log_operation, project_operation
 from ..core.time import normalize_time
 from ..domain.applicability import normalize_applicability, scope_identity
+from ..domain.search_projection import projection_fingerprint
+from ..integrations.milvus_store import MilvusIndexesPending
 from ..repository.projection_store import (
-    ProjectionLeaseLost, ProjectionRebuildRequired,
+    ProjectionEncodingRetry, ProjectionLeaseLost, ProjectionRebuildRequired,
 )
 
 LOG = logging.getLogger(__name__)
@@ -48,8 +51,10 @@ class DrainResult:
 class ProjectionSync:
     REBUILD_HEARTBEAT_SECONDS = 10.0
 
-    def __init__(self, store, adapters, *, schema_version):
+    def __init__(self, store, adapters, *, schema_version, embedding_models=None, milvus_lease_store=None):
         self.store = store
+        self.embedding_models = embedding_models
+        self.milvus_lease_store = milvus_lease_store
         self.adapters = dict(adapters)
         self._schema_versions = dict(schema_version) if isinstance(schema_version, Mapping) else None
         # Keep the legacy Milvus-only audit interface while each delivery target
@@ -117,6 +122,8 @@ class ProjectionSync:
     def _advance_expected(expected, events):
         for event in events:
             payload = event.get('payload') or {}
+            if payload.get('_milvus_repair') is True:
+                continue
             record_id = payload.get('id') or payload.get('record_id')
             if not record_id:
                 continue
@@ -131,6 +138,8 @@ class ProjectionSync:
     def _advance_projection(cls, expected, events):
         for event in events:
             payload = event.get('payload') or {}
+            if payload.get('_milvus_repair') is True:
+                continue
             record_id = payload.get('id') or payload.get('record_id')
             if not record_id:
                 continue
@@ -161,6 +170,8 @@ class ProjectionSync:
                 project_id, claimed.target, claimed.previous_destination)
             claimed.previous_destination = None
         for event in claimed.events:
+            if (event.get('payload') or {}).get('_milvus_repair') is True:
+                continue
             for selected in destinations:
                 if renew_in_background:
                     applied = self._rebuild_external(claimed, adapter.apply,
@@ -200,6 +211,21 @@ class ProjectionSync:
             LOG.warning('外部投影投递失败 · 目标=%s 耗时=%.1f ms · %s',
                         target, (perf_counter()-started)*1000, failure_location(exc))
             try:
+                if claimed.target == 'milvus' and isinstance(exc, ProjectionEncodingRetry):
+                    if len(claimed.events) == 1:
+                        event = claimed.events[0]
+                        try:
+                            rejected = self._isolate_failed_encoding(adapter, claimed, event, exc)
+                        except Exception as cleanup_error:
+                            self.store.mark_failed(claimed, cleanup_error, schema_version)
+                            if getattr(cleanup_error, 'requires_rebuild', False):
+                                raise
+                            return DrainResult('requires_rebuild', 0, False)
+                        self.store.ack_contiguous(claimed, schema_version,
+                                                  rejected_vectors={int(event['seq']): rejected})
+                        return DrainResult('applied_with_failures' if rejected else 'applied', 1, False)
+                    confirmed = self.store.mark_encoding_retry(claimed, schema_version, exc)
+                    return DrainResult('retry_wait', confirmed, False)
                 self.store.mark_failed(claimed, exc, schema_version)
             except ProjectionLeaseLost:
                 pass
@@ -215,20 +241,22 @@ class ProjectionSync:
             pass
 
     @contextmanager
-    def _rebuild_lease_guard(self, claimed):
+    def _rebuild_lease_guard(self, claimed, *, catchup_lease_store=None):
         """Keep the owned claim alive across slow reads and external phases."""
         from .projection_runtime import LeaseHeartbeat
 
+        renew_claim = (catchup_lease_store.renew_milvus_catchup_claim
+                       if catchup_lease_store is not None else self.store.renew_claim)
+
         def renew():
-            self.store.renew_claim(claimed)
+            renew_claim(claimed)
             return True
 
         with LeaseHeartbeat(renew, interval_seconds=self.REBUILD_HEARTBEAT_SECONDS) as heartbeat:
             def current():
                 if not heartbeat.check():
                     raise ProjectionLeaseLost('projection rebuild lease was lost during external work')
-                self.store.renew_claim(claimed)
-                return True
+                return renew()
 
             yield current
             # A blocked/delayed heartbeat cannot authorize the next phase.
@@ -239,6 +267,38 @@ class ProjectionSync:
             if _with_lease_check:
                 kwargs['lease_is_current'] = current
             return operation(*args, **kwargs)
+
+    def _wait_for_milvus_readiness(self, claimed, operation, *args, progress, percent, **kwargs):
+        with self._rebuild_lease_guard(claimed) as current:
+            while True:
+                current()
+                try:
+                    return operation(*args, **kwargs)
+                except MilvusIndexesPending as pending:
+                    if progress:
+                        progress(f'等待 Milvus 完成索引构建（{", ".join(pending.names)}）', percent)
+                    sleep(5)
+
+    def _confirmed_snapshot_prefix(self, project_id, index_version, rows, *, lease_is_current):
+        manifest = self.store.receipts.manifest(project_id, index_version)
+        failures = self.store.encoding_failures
+        confirmed = len(manifest) + failures.vector_count(project_id, index_version)
+        if not 0 < confirmed <= len(rows):
+            return 0, None
+        remaining = iter(rows)
+        for start in range(0, confirmed, 512):
+            lease_is_current()
+            size = min(512, confirmed - start)
+            expected = {
+                row['vector_id']: {'version_id': row['version_id'],
+                                   'fingerprint': projection_fingerprint(row)}
+                for row in islice(remaining, size)
+            }
+            vectors = manifest.lookup_vectors(list(expected))
+            rejected = failures.versions(project_id, index_version, expected.keys() - vectors.keys())
+            if len(expected) != size or vectors | rejected != expected:
+                return 0, None
+        return confirmed, remaining
 
     @project_operation(LOG, '重建外部投影')
     def rebuild(self, project_id, target, *, progress=None):
@@ -389,25 +449,45 @@ class ProjectionSync:
                 self._fail_rebuild(claimed, exc)
             raise
 
-    def _freeze_build_event(self, project_id, claimed, event, state, catalog):
-        """Complete only the brief capture-window events before first delivery."""
-        from ..domain.search_projection import build_projections
+    def _prepare_milvus_events(self, project_id, claimed, state, catalog):
+        """Prepare unfrozen events from the exact versions named by the claim."""
+        replay_through = state.get('replay_projection_through', -1)
+
+        def needs_envelope(event):
+            envelope = (event.get('payload') or {}).get('_milvus_projection')
+            may_replay = claimed.build_id or int(event['seq']) <= replay_through
+            return (envelope is None or (may_replay and
+                    envelope.get('index_version') != state['index_version']))
+
+        missing = [event for event in claimed.events if needs_envelope(event)]
+        if not missing:
+            return
+        if not claimed.build_id and any(int(event['seq']) > replay_through for event in missing):
+            raise ProjectionRebuildRequired(project_id, 'milvus',
+                current_schema=claimed.schema_version, required_schema=self.schema_for('milvus'))
+
+        from ..domain.search_projection import build_generation_projections, supports_material_incident_contexts
         from ..repository.projection_inputs import ProjectionInputs
-        payload = event.get('payload') or {}
-        envelope = payload.get('_milvus_projection')
-        if envelope is not None:
-            return envelope
-        envelope = {'index_version': state['index_version'],
-                    'catalog_fingerprint': catalog.fingerprint,
-                    'embedding_model': state['embedding_model']}
-        if event['operation'] == 'tombstone':
-            envelope['record_id'] = payload['record_id']
-        else:
-            inputs = ProjectionInputs(self.store.repository).snapshot_versions(project_id, [event['version_id']])
-            rows=list(build_projections(inputs[0],catalog,index_version=state['index_version'])) if inputs else []
-            envelope.update(rows=rows,row=rows[0] if rows else None,record_id=payload.get('id'))
-        self.store.freeze_milvus_event(claimed, event, envelope)
-        return envelope
+        version_ids = list(dict.fromkeys(event['version_id'] for event in missing
+                                        if event['operation'] != 'tombstone'))
+        collector = ProjectionInputs(self.store.repository,
+                                     material_incident_contexts=supports_material_incident_contexts(state))
+        inputs = collector.snapshot_versions(project_id, version_ids)
+        by_version = {value.record['version_id']: value for value in inputs}
+        envelopes = []
+        for event in missing:
+            payload = event.get('payload') or {}
+            envelope = {'index_version': state['index_version'],
+                        'catalog_fingerprint': catalog.fingerprint,
+                        'embedding_model': state['embedding_model']}
+            if event['operation'] == 'tombstone':
+                envelope['record_id'] = payload['record_id']
+            else:
+                value = by_version.get(event['version_id'])
+                rows = list(build_generation_projections(value, catalog, state)) if value else []
+                envelope.update(rows=rows, row=rows[0] if rows else None, record_id=payload.get('id'))
+            envelopes.append((event, envelope))
+        self.store.freeze_milvus_events(claimed, envelopes)
 
     def _apply_milvus_claimed(self, adapter, project_id, claimed):
         from ..domain.search_filter_catalog import FilterCatalog
@@ -416,38 +496,89 @@ class ProjectionSync:
         if state['index_version'] != claimed.index_version:
             raise ProjectionLeaseLost('project index version changed during delivery')
 
-        def freeze(event):
-            envelope = (event.get('payload') or {}).get('_milvus_projection')
-            if envelope is None and claimed.build_id:
-                envelope = self._freeze_build_event(project_id, claimed, event, state, catalog)
-            if envelope is None:
-                raise ProjectionRebuildRequired(project_id, 'milvus',
-                    current_schema=claimed.schema_version, required_schema=self.schema_for('milvus'))
-
+        if not claimed.build_id and self.embedding_models is not None:
+            adapter = adapter.with_encoder(self.embedding_models.encoder(project_id, document=True))
         kwargs = {'fence': claimed.token, 'index_version': claimed.index_version, 'catalog': catalog}
         apply_batch = getattr(adapter, 'apply_batch', None)
-        # Only an unpublished generation can group writes across different records.
-        if claimed.build_id and len(claimed.events) > 1 and callable(apply_batch):
-            with self._rebuild_lease_guard(claimed) as current:
-                for event in claimed.events:
-                    freeze(event)
-                applied = apply_batch(project_id, claimed.events, lease_is_current=current, **kwargs)
+        if claimed.build_id:
+            lease_store = self.milvus_lease_store if state.get('phase') == 'catchup' else None
+            with self._rebuild_lease_guard(claimed, catchup_lease_store=lease_store) as current:
+                with log_operation(LOG, '批量准备索引变更', level=logging.INFO):
+                    self._prepare_milvus_events(project_id, claimed, state, catalog)
+                if len(claimed.events) > 1 and callable(apply_batch):
+                    if lease_store is not None:
+                        kwargs['claimed_range'] = (claimed.from_seq, claimed.to_seq)
+                    applied = apply_batch(project_id, claimed.events, lease_is_current=current, **kwargs)
+                    if applied is False:
+                        raise ProjectionLeaseLost('project index lease was lost during delivery')
+                    return
+        else:
+            self._prepare_milvus_events(project_id, claimed, state, catalog)
+            envelopes = [(event.get('payload') or {}).get('_milvus_projection') or {}
+                         for event in claimed.events]
+            modern_rows = all(envelope.get('row') is None or envelope.get('rows') is not None
+                              for envelope in envelopes)
+            if len(claimed.events) > 1 and callable(apply_batch) and modern_rows:
+                # Search already fences the full claim through acknowledgement.
+                # Batch distinct records and preserve write order for repeated IDs.
+                applied = self._rebuild_external(
+                    claimed, apply_batch, project_id, claimed.events, _with_lease_check=True, **kwargs)
                 if applied is False:
                     raise ProjectionLeaseLost('project index lease was lost during delivery')
-            return
+                return
 
+        completed_through = None
         for event in claimed.events:
-            freeze(event)
             # Cold encoding can outlive the claim even during ordinary delivery.
             # The same guard fences both incremental and explicit build writes.
-            applied = self._rebuild_external(claimed, adapter.apply, project_id, event,
-                                             _with_lease_check=True, **kwargs)
+            try:
+                applied = self._rebuild_external(claimed, adapter.apply, project_id, event,
+                                                 _with_lease_check=True, **kwargs)
+            except ProjectionEncodingRetry as exc:
+                exc.completed_through = completed_through
+                exc.failed_through = int(event['seq'])
+                raise
             if applied is False:
                 raise ProjectionLeaseLost('project index lease was lost during delivery')
+            completed_through = int(event['seq'])
+
+    def _isolate_failed_encoding(self, adapter, claimed, event, error):
+        from ..domain.search_filter_catalog import FilterCatalog
+
+        if not claimed.build_id and self.embedding_models is not None:
+            adapter = adapter.with_encoder(self.embedding_models.encoder(claimed.project_id, document=True))
+        return self._rebuild_external(claimed, adapter.isolate_failed_event, claimed.project_id,
+            event, error, fence=claimed.token, index_version=claimed.index_version,
+            catalog=FilterCatalog.from_dict(claimed.catalog), _with_lease_check=True)
+
+    def _apply_milvus_build_delta(self, adapter, claimed):
+        errors = {}
+
+        def deliver(events):
+            if not events:
+                return
+            try:
+                self._apply_milvus_claimed(adapter, claimed.project_id, replace(claimed, events=events))
+            except ProjectionEncodingRetry as exc:
+                completed = exc.completed_through or claimed.from_seq - 1
+                failed = exc.failed_through or int(events[-1]['seq'])
+                group = tuple(event for event in events if completed < int(event['seq']) <= failed)
+                if not group:
+                    raise
+                if len(group) == 1:
+                    rejected = self._isolate_failed_encoding(adapter, claimed, group[0], exc)
+                    errors[int(group[0]['seq'])] = rejected
+                else:
+                    middle = len(group) // 2
+                    deliver(group[:middle])
+                    deliver(group[middle:])
+                deliver(tuple(event for event in events if int(event['seq']) > failed))
+
+        deliver(claimed.events)
+        return errors
 
     @staticmethod
     def _milvus_manifest(rows):
-        from ..domain.search_projection import projection_fingerprint
         rows=list(rows)
         multiple=len({row['record_id'] for row in rows})!=len(rows)
         return {row['vector_id'] if multiple else row['record_id']: {'version_id': row['version_id'],
@@ -463,19 +594,45 @@ class ProjectionSync:
                 expected.update(cls._milvus_manifest([envelope['row']]))
 
     # 先在独立代际装载固定快照，再补齐快照之后的提交，核验通过后切换可见版本。
+    @staticmethod
+    def _milvus_validation_records(events):
+        records = set()
+        for event in events:
+            envelope = event['payload']['_milvus_projection']
+            if envelope.get('record_id'):
+                records.add(envelope['record_id'])
+            rows = envelope.get('rows')
+            if rows is None:
+                rows = [envelope['row']] if envelope.get('row') is not None else ()
+            records.update(row['record_id'] for row in rows)
+        return sorted(records)
+
     def _rebuild_milvus(self, project_id, *, progress=None):
         adapter = self._adapter('milvus')
+        models = self.embedding_models
+        current = self.store.cursor(project_id, 'milvus') or {}
+        keep_serving = bool(current.get('active_destination'))
+        if models is None:
+            return self._build_milvus_index(project_id, adapter, None, progress, keep_serving=keep_serving)
+        candidate, encoder = models.resolve(project_id, pending=True, document=True)
+        reuse_http_client = getattr(encoder, 'reuse_http_client', nullcontext)
+        with models.profiles.using(candidate), reuse_http_client():
+            return self._build_milvus_index(project_id, adapter.with_encoder(encoder), candidate,
+                                            progress, keep_serving=keep_serving)
+
+    def _build_milvus_index(self, project_id, adapter, candidate, progress, *, keep_serving=False):
         schema_version = self.schema_for('milvus')
         claimed = None
         preflight_finished = False
         try:
+            options = {'keep_serving': True} if keep_serving else {}
             rebuild = self.store.begin_rebuild(project_id, 'milvus', schema_version,
                          self.owner, lease_guard=self._rebuild_lease_guard,
-                         **adapter.index_configuration())
+                         **adapter.index_configuration(), **options)
             claimed, state = rebuild['claim'], dict(rebuild['state'])
             # Pure preflight checks every row before encoding any text.
-            catalog, rows = self._rebuild_external(claimed, adapter.preflight,
-                                                  project_id, state, rebuild['records'])
+            catalog, rows = self._wait_for_milvus_readiness(claimed, adapter.preflight,
+                    project_id, state, rebuild['records'], progress=progress, percent=10)
             preflight_finished = True
             claimed.index_version, claimed.catalog = state['index_version'], state['catalog']
             self.store.record_rebuild_progress(claimed, schema_version, state)
@@ -483,29 +640,72 @@ class ProjectionSync:
             if phase in {'snapshot', 'capturing', 'snapshot_loading'}:
                 state['phase'] = 'snapshot_loading'
                 self.store.record_rebuild_progress(claimed, schema_version, state)
-                # Clean explicit retries reuse this version; no collection drop.
-                self._rebuild_external(claimed, adapter._store().delete_records, None,
-                    project_id=project_id, index_version=state['index_version'], catalog=catalog)
-                self._rebuild_external(claimed, self.store.receipts.reset, claimed)
                 loaded = 0
-                def receipt_page(page):
-                    nonlocal loaded
-                    self.store.receipts.replace_page(claimed, page)
-                    loaded += len(page)
+                remaining_rows = None
+                if phase == 'snapshot_loading':
+                    loaded, remaining_rows = self._rebuild_external(
+                        claimed, self._confirmed_snapshot_prefix, project_id,
+                        state['index_version'], rows, _with_lease_check=True)
+                if remaining_rows is None:
+                    self._rebuild_external(claimed, adapter._store().delete_records, None,
+                        project_id=project_id, index_version=state['index_version'], catalog=catalog)
+                    self._rebuild_external(claimed, self.store.receipts.reset, claimed)
+                elif progress:
+                    progress(f'从已确认的快照断点续跑 {loaded}/{len(rows)} 条',
+                             15 + int(70 * loaded / max(1, len(rows))))
+                failure_count = self.store.encoding_failures.vector_count(project_id, state['index_version'])
+                retained = loaded - failure_count
+                resume_options = {'remaining_rows': remaining_rows} if remaining_rows is not None else {}
+
+                def receipt_page(page, failures=()):
+                    nonlocal loaded, failure_count
+                    self.store.receipts.replace_page(claimed, page, failures)
+                    loaded += len(page) + len(failures)
+                    failure_count += len(failures)
                     if progress:
-                        progress(f'编码与索引写入 {loaded}/{len(rows)} 条', 15 + int(70 * loaded / max(1, len(rows))))
+                        detail = f'编码与索引写入 {loaded - failure_count}/{len(rows)} 条'
+                        if failure_count:
+                            detail += f'（{failure_count} 条向量化失败）'
+                        progress(detail, 15 + int(70 * loaded / max(1, len(rows))))
                 indexed = self._rebuild_external(claimed, adapter.load_rows,
                     project_id, rows, state, catalog, _with_lease_check=True,
-                    receipt_page=receipt_page)
+                    receipt_page=receipt_page, isolate_encoding_failures=True, **resume_options)
                 state.update(phase='catchup', applied_seq=rebuild['snapshot_seq'],
-                             indexed=indexed)
+                             indexed=retained + indexed)
                 state.pop('expected_projection', None)
                 self.store.record_rebuild_progress(claimed, schema_version, state)
             applied = int(state.get('applied_seq', rebuild['snapshot_seq']))
+            verified = state.get('verified_seq')
+            pending_validation = 'validation_records' in state
+            if ((verified is None and pending_validation) or
+                    (verified is not None and (type(verified) is not int or
+                     not _validation_ok(state.get('validation')) or verified > applied or
+                     (verified < applied) != pending_validation))):
+                raise RuntimeError('Milvus 索引校验断点与写入水位不一致')
             progress_percent = 86
 
+            def validate_delta():
+                nonlocal verified
+                record_ids = state['validation_records']
+                if progress:
+                    progress(f'核对索引变更 {verified + 1}–{applied}（{len(record_ids)} 条记录）', progress_percent)
+                for start in range(0, len(record_ids), 128):
+                    ids = record_ids[start:start + 128]
+                    expected = self.store.receipts.vectors_for_records(project_id, state['index_version'], ids)
+                    result = self._wait_for_milvus_readiness(claimed, adapter.validate_records,
+                        project_id, state, catalog, record_ids=ids, expected=expected,
+                        progress=progress, percent=progress_percent)
+                    if not _validation_ok(result):
+                        raise RuntimeError('Milvus 增量对账不一致，已保留待核对断点')
+                state.pop('validation_records')
+                verified = state['verified_seq'] = applied
+                self.store.record_rebuild_progress(claimed, schema_version, state)
+
             def catch_up(watermark):
-                nonlocal claimed, applied, state
+                nonlocal claimed, applied
+                if applied < watermark and state['phase'] != 'catchup':
+                    state['phase'] = 'catchup'
+                    self.store.record_rebuild_progress(claimed, schema_version, state)
                 while applied < watermark:
                     if progress:
                         done = applied - rebuild['snapshot_seq']
@@ -516,38 +716,56 @@ class ProjectionSync:
                     if next_claim is None:
                         raise RuntimeError('project index cannot reach watermark')
                     claimed = next_claim
-                    self._apply_milvus_claimed(adapter, project_id, claimed)
-                    applied = self.store.ack_contiguous(claimed, schema_version)
-                    state.update(phase='catchup', applied_seq=applied)
-                    self.store.record_rebuild_progress(claimed, schema_version, state)
+                    errors = self._apply_milvus_build_delta(adapter, claimed)
+                    options = {}
+                    if verified is not None:
+                        options['validation_records'] = self._milvus_validation_records(claimed.events)
+                    with log_operation(LOG, '批量提交索引回执', level=logging.INFO):
+                        applied = self.store.ack_contiguous(claimed, schema_version,
+                                                           rejected_vectors=errors, **options)
+                    state.update(applied_seq=applied, **options)
+                    if verified is not None:
+                        validate_delta()
 
-            activated = False
-            for _attempt in range(3):
+            if pending_validation:
+                progress_percent = 94
+                validate_delta()
+            if verified is None:
                 catch_up(self.store.project_watermark(project_id))
                 progress_percent = 94
                 if progress:
                     progress('核对已写入的索引与投影回执', progress_percent)
                 state['phase'] = 'validating'
                 self.store.record_rebuild_progress(claimed, schema_version, state)
-                validation = self._rebuild_external(claimed, adapter.validate, project_id, state, catalog,
+                validation = self._wait_for_milvus_readiness(claimed, adapter.validate,
+                    project_id, state, catalog, progress=progress, percent=progress_percent,
                     expected=self.store.receipts.manifest(project_id, state['index_version']))
                 if not _validation_ok(validation):
                     raise RuntimeError('project index validation failed')
+                verified = state['verified_seq'] = applied
+                state['validation'] = validation
+                self.store.record_rebuild_progress(claimed, schema_version, state)
+
+            progress_percent = 94
+            watermark = applied
+            while True:
+                catch_up(watermark)
+                if verified != applied:
+                    raise RuntimeError('Milvus 索引仍有未核验的写入')
                 if progress:
                     progress('核对索引切换水位', progress_percent)
                 # The short PG guard contains only a watermark comparison and
                 # activation CAS. Encoding and Milvus RPCs always happen outside.
-                with self.store.activation_guard(project_id, claimed, schema_version) as watermark:
-                    if watermark == applied:
-                        state['validation'] = validation
+                with self.store.activation_guard(project_id, claimed, schema_version) as current_watermark:
+                    watermark = current_watermark
+                    if verified == applied == watermark:
+                        if candidate is not None:
+                            self.embedding_models.profiles.promote_embedding(project_id, candidate.id)
                         self.store.activate_index(claimed, schema_version, applied, state)
-                        activated = True
-                if activated:
-                    break
-            if not activated:
-                raise RuntimeError('项目持续变更，3轮追平后仍有新写入；请稍后重试向量化')
+                        break
             return {'ready': True, 'applied_seq': applied, 'destination': 'knowledge_vectors',
                     'index_version': state['index_version'],
+                    'embedding_model': state['embedding_model'],
                     'indexed': self.store.receipts.count(project_id, state['index_version'])}
         except Exception as exc:
             if claimed is not None:

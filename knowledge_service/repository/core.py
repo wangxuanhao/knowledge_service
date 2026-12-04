@@ -825,8 +825,15 @@ class Repository:
         """Project picker identities without scanning knowledge inventories."""
         with self._lock:
             rows = self._db.execute(
-                'SELECT id,name,metadata FROM projects ORDER BY created_at,id').fetchall()
+                'SELECT id,name,created_at,metadata FROM projects ORDER BY created_at,id').fetchall()
         return [{**dict(row), 'metadata': json.loads(row['metadata'])} for row in rows]
+
+    def project_has_documents(self, project_id):
+        with self._lock:
+            return self._db.execute("""SELECT EXISTS (
+                SELECT 1 FROM record_versions
+                WHERE project_id=? AND read_kind='document' AND superseded_at IS NULL
+            )""", (project_id,)).fetchone()[0]
 
     def list_projects(self):
         with self._lock:
@@ -1282,10 +1289,53 @@ class Repository:
         with self._formal_write_transaction():
             # 服务可在事务外根据快照准备正式动作。落库时再在锁内核对依赖，
             # 避免草拟期间变动的本体、事实或审核信息被过时计划覆盖。
-            snapshot = self._formal_write_snapshot_data(plan['project_id'])
-            if self._formal_write_dependencies(snapshot) != plan['dependencies']:
+            if plan.get('document_completion'):
+                actions = plan['actions']
+                if (plan['operation'] != 'extract' or not actions
+                        or any(action['kind'] != 'record_put' for action in actions)):
+                    raise ValueError('资料完成计划只能保存文档和切片')
+                snapshot = self._document_completion_snapshot(
+                    plan['project_id'], actions[0]['record'],
+                    [action['record'] for action in actions[1:]])
+            else:
+                snapshot = self._formal_write_snapshot_data(plan['project_id'])
+            if snapshot is None or self._formal_write_dependencies(snapshot) != plan['dependencies']:
                 raise ValueError('版本冲突：正式写入依赖已变更')
             return self._execute_formal_write_actions(plan)
+
+    def _document_completion_snapshot(self, project_id, document, chunks):
+        """Load the receipt and every chunk ID touched by a document-only write."""
+        document_id = document.get('id')
+        metadata = document.get('metadata') or {}
+        if (metadata.get('extraction_mode') != 'documents' or not document_id
+                or document.get('kind') != 'document' or document.get('source_id')
+                or document.get('ontology_id') or metadata.get('_deleted')
+                or any(chunk.get('kind') != 'chunk' or chunk.get('source_id') != document_id
+                       or not chunk.get('id') or chunk['id'] == document_id
+                       or chunk.get('ontology_id') for chunk in chunks)):
+            return None
+        with self._lock:
+            rows = self._db.execute(
+                '''SELECT project_id,id,version,version_id,recorded_at,superseded_at,payload
+                   FROM record_versions WHERE project_id=? AND superseded_at IS NULL
+                     AND id=ANY(?::text[]) ORDER BY id''',
+                (project_id, [document_id, *[chunk['id'] for chunk in chunks]])).fetchall()
+        records = [self._record(row) for row in rows]
+        # 历史 ID 冲突沿用完整校验，避免覆盖其他文档的切片或图谱事实。
+        for row in records:
+            if row['id'] == document_id:
+                if row['kind'] != 'document' or row.get('source_id') or row.get('ontology_id'):
+                    return None
+            elif row['kind'] != 'chunk' or row.get('source_id') != document_id or row.get('ontology_id'):
+                return None
+        snapshot = {
+            'project_id': project_id, 'storage_namespace': self.storage_namespace,
+            'document_completion': True, 'records': records, 'assertions': [],
+            'assertion_events': [], 'record_version_assertions': [], 'fact_keys': [],
+            'resolution_reviews': [], 'merge_operations': [],
+        }
+        snapshot['fingerprint'] = self._publish_fingerprint(snapshot)
+        return snapshot
 
     @contextmanager
     def entity_text_revision(self, project_id, record_id, expected_version):
@@ -1412,6 +1462,22 @@ class Repository:
             raise KeyError(record_id)
         return self._record(row)
 
+    def latest_record_revision_numbers(self, project_id, record_ids):
+        """Read revision numbers in one query, including retired records."""
+        ids = list(dict.fromkeys(record_ids))
+        if not ids:
+            return {}
+        with self._lock:
+            rows = self._db.execute(
+                '''SELECT requested.id, revision.version
+                   FROM unnest(?::text[]) AS requested(id)
+                   CROSS JOIN LATERAL (
+                       SELECT version FROM record_versions
+                       WHERE project_id=? AND id=requested.id
+                       ORDER BY version DESC LIMIT 1
+                   ) AS revision''', (ids, project_id)).fetchall()
+        return {row['id']: row['version'] for row in rows}
+
     def ontology_record_history(self, project_id, ontology_id, current_rows):
         """Aggregate revisions for one published ontology without reading full payloads."""
         self.get_project(project_id)
@@ -1527,22 +1593,26 @@ class Repository:
     def distinct_applicability_values(self, project_id):
         """Return canonical values from current, non-deleted record versions."""
         self.get_project(project_id)
-        values = {dimension: set() for dimension in DIMENSIONS}
-        columns = (
-            ('platforms', 'platform_mode', 'platform_values'),
-            ('businesses', 'business_mode', 'business_values'),
-            ('audiences', 'audience_mode', 'audience_values'),
-        )
+        # The visibility flag proves that ordinary rows are not deleted. Audit
+        # rows and legacy flags still use the directory's original deletion rule.
         with self._lock:
-            for dimension, mode_column, values_column in columns:
-                rows = self._db.execute(
-                    f'''SELECT DISTINCT unnest({values_column}) AS value
-                        FROM record_versions
-                        WHERE project_id=? AND superseded_at IS NULL
-                          AND {mode_column}='specific'
-                          AND payload::jsonb#>>'{{metadata,_deleted}}' IS DISTINCT FROM 'true'
-                        ORDER BY value''', (project_id,)).fetchall()
-                values[dimension].update(row['value'] for row in rows)
+            rows = self._db.execute("""
+                SELECT DISTINCT d.dimension, choice.value
+                FROM record_versions r
+                CROSS JOIN LATERAL (VALUES
+                    ('platforms', r.platform_mode, r.platform_values),
+                    ('businesses', r.business_mode, r.business_values),
+                    ('audiences', r.audience_mode, r.audience_values)
+                ) AS d(dimension, mode, choices)
+                CROSS JOIN LATERAL unnest(d.choices) AS choice(value)
+                WHERE r.project_id=? AND r.superseded_at IS NULL AND d.mode='specific'
+                  AND CASE WHEN r.read_visible THEN TRUE
+                           ELSE r.payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true'
+                      END
+            """, (project_id,)).fetchall()
+        values = {dimension: [] for dimension in DIMENSIONS}
+        for row in rows:
+            values[row['dimension']].append(row['value'])
         return {dimension: sorted(items) for dimension, items in values.items()}
 
     def document_chunks(self, project_id, document_id):

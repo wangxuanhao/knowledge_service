@@ -8,15 +8,44 @@
     'source_document_version_id','source_kind','source_version_id','start_char','status','uploaded_at']);
   const local=field=>String(field||'').replace(/^metadata\./,'');
   const isSystemField=field=>technical.has(local(field).split('.')[0])||local(field).startsWith('readiness.');
-  function visibleFacets(facets,{showSystem=false,selected=[]}={}){
+  function visibleFacets(facets,{showSystem=false,selected=[],excluded=[]}={}){
     const keep=new Set(selected);
-    return facets.filter(f=>keep.has(f.field)||(!local(f.field).startsWith('applicability.')&&
+    return facets.filter(f=>keep.has(f.field)||(!excluded.includes(f.field)&&!local(f.field).startsWith('applicability.')&&
       (showSystem||!isSystemField(f.field))));
   }
   const fixedFields=[['id','记录 ID'],['kind','记录种类'],['type','知识类型'],
     ['source_id','原文片段所属文档 ID'],['valid_from','生效时间'],['valid_until','失效时间']];
   const fixedLabels=new Map(fixedFields);
-  const label=field=>fixedLabels.get(field)||(local(field)==='title'?'文档标题':local(field));
+  const metadataLabels=new Map(Object.entries({
+    title:'文档标题',material_category:'资料类别',regulatory_type:'文件类型',regulatory_issuer:'发布机关',
+    regulatory_number:'文号',regulatory_edition:'版本说明',regulatory_source_url:'来源链接',
+    regulatory_source_classification:'效力层级',regulatory_catalog_number:'台账编号',
+    published_at:'发布日期',revised_at:'修订时间',source_file:'文件名',source_format:'文件格式',
+    source_size_bytes:'文件大小',source_published_url:'原文链接',source_kind:'来源类型',
+    source_corpus:'来源资料库',source_key:'来源标识',source_published_at:'来源发布日期',
+    source_relative_path:'原始文件路径',source_sha256:'来源 SHA-256',
+    source_status_observations:'来源状态记录',source_temporal_correction:'来源时间修正',
+    document_temporal:'文档时间信息',business_segment:'业务分类',
+    extraction_mode:'处理方式',status:'处理状态',uploaded_at:'上传时间',indexed_at:'入库时间',
+    effective_time_source:'生效时间依据',tags:'标签',aliases:'别名',language:'语言',
+    source_document_version_id:'原件版本 ID',source_version_id:'来源记录版本 ID',batch_id:'批次 ID',
+    chunk_strategy:'切片策略',chunk_size:'切片长度',chunk_overlap:'切片重叠',file_sha256:'文件 SHA-256',
+  }));
+  const materialCategories=Object.freeze({platform_rule:'平台规则',regulatory:'监管依据'});
+  const regulatoryTypes=Object.freeze({law:'法律法规',policy:'政策与规范性文件',standard:'标准',other:'其他'});
+  const valueLabels=new Map([
+    ['material_category',new Map(Object.entries(materialCategories))],
+    ['regulatory_type',new Map(Object.entries(regulatoryTypes))],
+    ['extraction_mode',new Map(Object.entries({documents:'仅文档检索',ontology:'按本体抽取',discovery:'开放发现'}))],
+    ['status',new Map(Object.entries({ready:'处理完成',processing:'处理中',failed:'失败'}))],
+  ]);
+  const label=field=>fixedLabels.get(field)||metadataLabels.get(local(field))||local(field);
+  function materialConditions({category,types=[],issuers=[]}={}){
+    if(category!=='regulatory')return [];
+    return [['regulatory_type',types],['regulatory_issuer',issuers]]
+      .filter(([,values])=>values.length)
+      .map(([field,value])=>({field:'metadata.'+field,op:'in',value}));
+  }
   const retrievalFields=()=>fixedFields.map(([v,l])=>({v,l}));
   const recordKinds=[['document','文档'],['chunk','原文片段'],['entity','实体'],['relation','关系'],['attribute','属性']];
   const kindLabels=new Map(recordKinds);
@@ -25,16 +54,16 @@
     eq:'等于',ne:'不等于',contains:'包含',in:'属于集合',gt:'大于',gte:'大于等于',
     lt:'小于',lte:'小于等于',exists:'存在',interval:'区间',
   }[op]||op);
+  function displayValue(field,value,{formatTime}={}){
+    if(Array.isArray(value))return '['+value.map(item=>displayValue(field,item,{formatTime})).join('、')+']';
+    if(value===null)return '空值';
+    if(value==='')return '空字符串';
+    if(typeof value==='boolean')return value?'是':'否';
+    if(field==='kind')return kindLabels.get(value)||String(value);
+    if(timeFields.has(field)&&typeof value==='string')return formatTime?.(value,value)||value;
+    return valueLabels.get(local(field))?.get(value)??(typeof value==='object'?JSON.stringify(value):String(value??'未提供值'));
+  }
   function describeFilter(filter,{formatTime}={}){
-    function displayValue(field,value){
-      if(Array.isArray(value))return '['+value.map(item=>displayValue(field,item)).join('、')+']';
-      if(value===null)return '空值';
-      if(value==='')return '空字符串';
-      if(typeof value==='boolean')return value?'是':'否';
-      if(field==='kind')return kindLabels.get(value)||String(value);
-      if(timeFields.has(field)&&typeof value==='string')return formatTime?.(value,value)||value;
-      return typeof value==='object'?JSON.stringify(value):String(value??'未提供值');
-    }
     function describe(condition){
       if(!condition||typeof condition!=='object')return '自定义条件';
       if(Array.isArray(condition.and)&&condition.and.length)return '（'+condition.and.map(describe).join(' 且 ')+'）';
@@ -43,7 +72,7 @@
       const {field,op,value}=condition;
       if(typeof field!=='string'||typeof op!=='string')return '自定义条件';
       if(op==='exists')return label(field)+(value===false?' 不存在':' 存在');
-      return [label(field),operatorLabel(op),displayValue(field,value)].join(' ');
+      return [label(field),operatorLabel(op),displayValue(field,value,{formatTime})].join(' ');
     }
     return describe(filter);
   }
@@ -82,7 +111,8 @@
     return ['and','or'].reduce((count,key)=>count+(Array.isArray(filter[key])?
       filter[key].reduce((sum,item)=>sum+countConditions(item),0):0),0)+countConditions(filter.not);
   }
-  const api={visibleFacets,isSystemField,label,operatorLabel,recordKinds,describeFilter,
+  const api={visibleFacets,isSystemField,label,operatorLabel,recordKinds,describeFilter,displayValue,
+    materialCategories,regulatoryTypes,materialConditions,
     countConditions,retrievalFields,usesPostgresFilters,requireRetrievalScope};
   if(typeof module!=='undefined')module.exports=api;
   if(typeof window!=='undefined')window.ScopeFields=api;

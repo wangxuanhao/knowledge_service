@@ -43,14 +43,22 @@ def _pdf_package_entry(version):
 class SourceDocumentService:
     @classmethod
     def for_service(cls, service):
-        return cls(service.repository, source_object_store_from_environment())
+        return cls(service.repository, source_object_store_from_environment(),
+                   model_profiles=getattr(service, 'model_profiles', None))
 
-    def __init__(self, repo, object_store, ocr_adapter=None, remote_image_importer=None, asr_adapter=None):
+    def __init__(self, repo, object_store, ocr_adapter=None, remote_image_importer=None, asr_adapter=None,
+                 *, model_profiles=None):
         self.store=SourceStore(repo)
         self.object_store=object_store
-        self.image_ocr=ImageOCRService(self.store,object_store,ocr_adapter)
-        self.video_asr=VideoASRService(self.store,object_store,asr_adapter)
+        self.model_profiles=model_profiles
+        self.image_ocr=ImageOCRService(self.store,object_store,ocr_adapter,model_profiles=model_profiles)
+        self.video_asr=VideoASRService(self.store,object_store,asr_adapter,model_profiles=model_profiles)
         self.remote_image_importer=remote_image_importer
+
+    def media_profile_ids(self, project_id, *, reader=None):
+        if self.model_profiles is None:
+            return {}
+        return self.model_profiles.selected_ids(project_id, ('ocr', 'asr'), reader=reader)
 
     @project_operation(LOG, '持久化来源文档')
     def persist(self,project_id,document_id,data,original_name,text=None,assets=None,metadata=None,provenance=None):
@@ -188,16 +196,24 @@ class SourceDocumentService:
                             provenance=provenance,reading_text=reading)
 
     @project_operation(LOG, '发布来源文档')
-    def publish(self,project_id,document_id,prepared):
+    def publish(self, project_id, document_id, prepared, *, original_object=None, bind_source=None):
+        """Publish the frozen source and any task binding in one transaction."""
         # GC and byte publication share this lock; network/image decoding never do.
         with self.store.publication_guard():
-            assets=[]
+            assets = []
             for ref in prepared['assets']:
-                asset=dict(ref)
-                if 'data' in asset:asset['object']=self.object_store.put(asset.pop('data'),asset['mime_type'])
+                asset = dict(ref)
+                if 'data' in asset:
+                    asset['object'] = self.object_store.put(asset.pop('data'), asset['mime_type'])
                 assets.append(asset)
-            obj=self.object_store.put(prepared['data'],prepared['mime_type'])
-            return self.store.create_version(project_id,document_id,obj,prepared['original_name'],prepared['parsed'],assets)
+            # A leased batch can supply the registered object whose bytes it has verified.
+            obj = original_object
+            if obj is None:
+                obj = self.object_store.put(prepared['data'], prepared['mime_type'])
+            source = self.store.create_version(project_id, document_id, obj, prepared['original_name'], prepared['parsed'], assets)
+            if bind_source is not None:
+                bind_source(source['id'])
+            return source
 
     def persist_package(self,project_id,data,original_name,document_id_factory=None):
         package=MarkdownPackageReader().read(data,original_name)

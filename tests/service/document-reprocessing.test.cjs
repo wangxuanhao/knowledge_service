@@ -51,3 +51,88 @@ test('reprocessing duplicate clicks share a request and late results cannot repa
   env.requests[0].resolve({batch:{id:'old-batch'},item:{id:'old-item',document_generation:1}});await pending;
   assert.equal(env.get('source-meta').textContent,current);
 });
+
+test('bulk reprocessing keeps explicit selections across pages and submits one batch',async()=>{
+  const a=documentRow('one'),b=documentRow('two'),legacy=documentRow('legacy');
+  delete legacy.metadata.source_document_version_id;
+  const processing=documentRow('active','processing');
+  const env=setup({sourceRead:url=>Promise.resolve(new URL(url,'http://test').searchParams.has('cursor')
+    ? {documents:[b,processing],total:4} : {documents:[a,legacy],total:4,next_cursor:'next'})});
+  const destinations=[];env.context.LibraryWorkspace.openBatch=options=>destinations.push(options);
+  await settle();
+  assert.equal(env.list.querySelector('input'),null);
+  await env.get('source-batch-select').click();
+  assert.equal(env.list.querySelectorAll('input')[1].disabled,true);
+  const all=env.get('source-batch-all');all.checked=true;await all.dispatch('change');
+  await env.get('source-page-next').click();
+  const second=env.list.querySelectorAll('input');
+  assert.equal(second[1].disabled,true);
+  second[0].checked=true;await second[0].dispatch('change');
+  assert.match(env.get('source-batch-count').textContent,/已选 2 份/);
+  await env.get('source-batch-review').click();
+  assert.equal(env.get('source-batch-confirm').open,true);
+  const pending=env.get('source-batch-submit').click();await settle();
+  assert.equal(env.requests.length,1);
+  const request=env.requests[0];
+  assert.match(request.url,/\/projects\/project-one\/documents\/reprocess$/);
+  assert.equal(JSON.stringify(request.body.document_ids),'["one","two"]');
+  assert.equal(request.body.extraction_mode,'discovery');
+  request.resolve({batch:{id:'new-batch'},accepted_count:2,skipped:[]});await pending;
+  assert.equal(destinations[0].batchId,'new-batch');
+});
+
+test('the processing mode filter is sent with the server-side directory scope',async()=>{
+  const env=setup();await settle();
+  const selector=env.get('source-processing-mode');selector.value='documents';await selector.dispatch('change');
+  assert.match(JSON.stringify(env.sourceRequests.at(-1).body),/"field":"metadata\.extraction_mode","op":"eq","value":"documents"/);
+});
+
+test('a submission retry keeps its key and reports records that became unavailable',async()=>{
+  const env=setup(),destinations=[];env.context.LibraryWorkspace.openBatch=options=>destinations.push(options);
+  await settle();await env.get('source-batch-select').click();
+  const all=env.get('source-batch-all');all.checked=true;await all.dispatch('change');
+  await env.get('source-batch-review').click();
+  const submit=env.get('source-batch-submit');
+  const first=submit.click();await settle();
+  const key=env.requests[0].body.idempotency_key;
+  env.requests[0].reject(Error('连接超时'));await first;
+  assert.match(env.get('source-batch-confirm').textContent,/连接超时/);
+  const retry=submit.click();await settle();
+  assert.equal(env.requests[1].body.idempotency_key,key);
+  env.requests[1].resolve({batch:{id:'partially-accepted'},accepted_count:1,
+    skipped:[{document_id:'two',code:'document_reprocessing_active',message:'已有处理任务'}]});
+  await retry;
+  assert.match(env.get('source-batch-confirm').textContent,/已提交 1 份，未提交 1 份/);
+  assert.match(env.get('source-batch-confirm').textContent,/资料 two · 已有处理任务/);
+  await submit.click();
+  assert.equal(destinations[0].batchId,'partially-accepted');
+});
+
+test('latest reprocessing status remains visible beside the saved document',async()=>{
+  const queued=documentRow('searchable'),failed=documentRow('retry');
+  queued.processing_task={status:'pending',batch_id:'new-batch',batch_item_id:'queued',extraction_mode:'discovery'};
+  failed.processing_task={status:'failed',batch_id:'failed-batch',batch_item_id:'failed',extraction_mode:'discovery',
+    public_error:'当前项目未配置语言模型'};
+  for(const doc of [queued,failed])doc.metadata.extraction_mode='documents';
+  const env=setup({documents:[queued,failed]}),destinations=[];
+  env.context.LibraryWorkspace.openBatch=options=>destinations.push(options);
+  await settle();
+  assert.match(env.rows()[0].querySelector('.source-state').textContent,/重处理排队中/);
+  assert.match(env.rows()[0].textContent,/已入库 · 仅文档检索/);
+  assert.match(env.rows()[1].querySelector('.source-state').textContent,/重处理失败/);
+  await env.get('source-batch-select').click();
+  const checkboxes=env.list.querySelectorAll('input');
+  assert.equal(checkboxes[0].disabled,true);
+  assert.equal(checkboxes[1].disabled,false);
+  assert.match(env.get('source-batch-toolbar').textContent,/本页 1 份可选/);
+  await env.list.querySelectorAll('.source-item-progress')[1].click();
+  assert.equal(destinations[0].batchId,'failed-batch');
+});
+
+test('source list omits a repeated filename and shows it when it adds information',async()=>{
+  const same=documentRow('same'),different=documentRow('different');
+  same.metadata.title=same.metadata.source_file;
+  const env=setup({documents:[same,different]});await settle();
+  assert.equal(env.rows()[0].querySelector('.source-item__name').querySelector('small'),null);
+  assert.equal(env.rows()[1].querySelector('.source-item__name').querySelector('small').textContent,'different.txt');
+});

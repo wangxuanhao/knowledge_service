@@ -58,6 +58,10 @@ class ApplicationData:
         from ..repository.page_reads import PageReads
         return PageReads(self.__repository).metadata_groups(project_id, scope)
 
+    def regulatory_issuer_options(self, project_id, known_at, query):
+        from ..repository.page_reads import PageReads
+        return PageReads(self.__repository).regulatory_issuer_options(project_id, known_at, query)
+
     def projection_status(self, project_id, projection_sync, *, include_counts=True):
         """Selected-project index delivery state and active collection."""
         from ..repository.projection_store import milvus_delivery_state, projection_is_ready
@@ -71,21 +75,45 @@ class ApplicationData:
             schema_version = projection_sync.schema_version
             state = milvus_delivery_state(cursor, schema_version)
             adapter = projection_sync.adapters.get('milvus')
+            published = None
+            read_published = getattr(reader.projections, 'published_search_index', None)
+            if adapter is not None and callable(read_published):
+                try:
+                    published = read_published(project_id, schema_version)
+                except RuntimeError:
+                    pass
             # 完整模式取覆盖计数与构建详情，紧凑模式只取任务并按需判断是否有可索引记录，适合页面高频读取构建状态。
             if include_counts:
                 details = reader.projections.index_summary(project_id, rebuild.get('index_version'))
+                details['reconciliation'] = reader.projections.reconciliation_job(project_id)
             else:
                 details = {'job': reader.projections.index_job(project_id)}
                 if adapter is not None and state == 'not_built' and details['job'] is None:
                     details['has_indexable_records'] = reader.projections.has_indexable_records(project_id)
+            generation = (published or rebuild).get('index_version')
+            if generation:
+                failed, failures = reader.projections.encoding_failures.summary(project_id, generation)
+                details['encoding_failure_count'] = failed
+                if include_counts:
+                    details['encoding_failures'] = failures
         if state == 'leased':
             state = 'building'
         elif state == 'available':
             state = 'ready' if projection_is_ready(watermark, cursor, schema_version) else 'building'
-        encoder = getattr(adapter, '_encoder', None)
-        # 即使旧代际处理完全部事件，换了向量模型也需要重建。同维度向量仍可能来自不同空间，直接比较会使排序失去意义。
-        if encoder and rebuild.get('embedding_model') and rebuild['embedding_model'] != encoder.identity:
-            state = 'requires_rebuild'
+        if adapter is not None and (rebuild.get('embedding_model') or published):
+            # Compare the indexed model with the same project profile used by retrieval.
+            from ..integrations.milvus_store import VectorDimensionMismatch
+            models = getattr(projection_sync, 'embedding_models', None)
+            try:
+                encoder = models.encoder(project_id) if models is not None else getattr(adapter, '_encoder', None)
+            except VectorDimensionMismatch:
+                state = 'requires_rebuild'
+                published = None
+            else:
+                if encoder and rebuild.get('embedding_model') != encoder.identity:
+                    state = 'requires_rebuild'
+                if published and encoder and published['embedding_model'] != encoder.identity:
+                    published = None
         job = details.get('job')
         if job and job['status'] in {'queued','running','retry_wait'}:
             state = 'building'
@@ -93,7 +121,10 @@ class ApplicationData:
                 'last_error': redact((cursor or {}).get('last_error') or (job or {}).get('error') or ''),
                 'collection': (cursor or {}).get('active_destination'),
                 'automatic': adapter is not None, 'watermark': watermark,
+                'searchable': published is not None,
+                'search_applied_seq': published['applied_seq'] if published is not None else None,
                 'applied_seq': (cursor or {}).get('applied_seq', 0),
+                'verified_seq': rebuild.get('verified_seq'),
                 'index_version': rebuild.get('index_version'),
                 'embedding_model': rebuild.get('embedding_model'),
                 **details}

@@ -5,6 +5,56 @@ import pytest
 from test_workspace_redesign_ui import redesign_page  # noqa: F401
 
 
+def test_regulatory_filter_is_in_shared_panel_and_keeps_tab_scopes_separate(redesign_page):
+    page, errors = redesign_page
+    page.route('**/metadata/facets?field=regulatory_issuer*',
+               lambda route: route.fulfill(json={'values': ['国家药监局'], 'has_more': False}))
+    page.evaluate("KnowledgeTabs.open('sources')")
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    page.locator('#scope-toggle').click()
+    assert not page.locator('#query-platforms').is_visible()
+    page.locator('#scope-material-type > summary').click()
+    page.get_by_role('checkbox', name='标准', exact=True).check()
+    page.locator('#scope-material-issuer > summary').click()
+    page.get_by_role('searchbox', name='搜索发布机关').fill('药监')
+    page.get_by_role('checkbox', name='国家药监局', exact=True).check()
+    with page.expect_request(lambda request: '/sources?' in request.url and
+                             'regulatory_issuer' in (request.post_data or '')) as request:
+        page.locator('#apply-scope').click()
+    conditions = request.value.post_data_json['filters']['and']
+    assert {'field': 'metadata.regulatory_type', 'op': 'in', 'value': ['standard']} in conditions
+    assert {'field': 'metadata.regulatory_issuer', 'op': 'in', 'value': ['国家药监局']} in conditions
+    assert '文件类型：标准' in page.locator('#applied-scope-chips').inner_text()
+    assert '发布机关：国家药监局' in page.locator('#applied-scope-chips').inner_text()
+    page.get_by_role('button', name='平台规则', exact=True).click()
+    assert '发布机关' not in page.locator('#applied-scope-chips').inner_text()
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    assert '发布机关：国家药监局' in page.locator('#applied-scope-chips').inner_text()
+    assert page.get_by_role('button', name='上传监管依据', exact=True).is_enabled()
+    page.locator('#scope-toggle').click()
+    page.locator('#reset-scope').click()
+    assert page.locator('#applied-scope-chips').inner_text() == ''
+    assert not errors
+
+
+def test_graph_material_filter_stays_in_graph_scope(redesign_page):
+    page, errors = redesign_page
+    page.evaluate("KnowledgeTabs.open('search')")
+    page.locator('#scope-toggle').click()
+    page.locator('#scope-material-category').select_option('regulatory')
+    page.locator('#scope-material-type > summary').click()
+    page.get_by_role('checkbox', name='法律法规', exact=True).check()
+    page.locator('#apply-scope').click()
+    assert page.evaluate('GraphWorkspaceContext.read().scope.source_material') == {
+        'category': 'regulatory', 'types': ['law'], 'issuers': [],
+    }
+    assert 'source_material' not in page.evaluate('scope()')
+    assert '图谱来源：监管依据' in page.locator('#applied-scope-chips').inner_text()
+    page.evaluate("KnowledgeTabs.open('qa')")
+    assert '图谱来源' not in page.locator('#applied-scope-chips').inner_text()
+    assert not errors
+
+
 @pytest.mark.parametrize('width', [1440, 320])
 def test_scope_choice_checkboxes_align_with_their_labels_and_apply(redesign_page, width):
     page, errors = redesign_page
@@ -84,11 +134,13 @@ def test_library_focus_belongs_to_field_and_hover_highlights_document(redesign_p
     assert field.evaluate('(el) => getComputedStyle(el).boxShadow') != 'none'
     card = page.locator('#source-list .source-item').first
     page.wait_for_function("document.querySelectorAll('#source-list .source-item').length > 0")
+    surface = card.locator('xpath=..')
+    assert 'source-directory-row' in surface.get_attribute('class').split()
     page.mouse.move(0, 0)
-    normal = card.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
+    normal = surface.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
     card.hover()
-    highlighted = card.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
+    highlighted = surface.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
     assert normal != highlighted
     assert highlighted['shadow'] != 'none'
-    assert card.evaluate('(el) => parseFloat(getComputedStyle(el).borderTopWidth)') >= 1
+    assert surface.evaluate('(el) => parseFloat(getComputedStyle(el).borderTopWidth)') >= 1
     assert errors == []

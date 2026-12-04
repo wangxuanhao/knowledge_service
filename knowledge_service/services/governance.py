@@ -10,6 +10,7 @@ from ..models import RecordWrite
 from ..domain.applicability import scope_identity
 from ..domain.entity_identity import (compatible_identity, require_projection_ready, source_boundary)
 from ..repository.attribute_conflicts import ConflictReads
+from .project_embeddings import entity_resolver_for
 from .service import public
 from ..core.time import utc_now
 
@@ -66,7 +67,7 @@ class Governance:
             return {'status':'exact_duplicates','canonical':None,
                 'candidates':[{**public(row),'score':1.0,'reasons':['exact_name_or_alias']} for row in exact[:12]],
                 'backend':'exact+aliases'}
-        hits=(self.service.entity_resolver().semantic_candidates(
+        hits=(entity_resolver_for(self.service, p).semantic_candidates(
             p,text,rows,scope=scope,limit=12) if rows else [])
         candidates=[{**public(row),'reasons':['milvus_embedding']} for row in hits
                     if row['score']>=threshold]

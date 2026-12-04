@@ -876,6 +876,7 @@ def test_invalid_scope_draft_keeps_applied_scope_and_current_detail(workbench):
     page = workbench.page
     _render_a_neighborhood(page)
     page.click('#scope-toggle')
+    page.click('#scope-extra > summary')
     page.locator('.cb-advanced').evaluate('(node)=>{node.open=true}')
     page.fill('#cb-raw-json','{')
     page.click('#apply-scope')

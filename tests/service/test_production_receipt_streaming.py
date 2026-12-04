@@ -46,7 +46,7 @@ def test_native_validation_looks_up_receipts_in_pages_instead_of_materializing_m
             raise AssertionError('whole-project manifest comparison is forbidden')
 
     store = MilvusStore()
-    store.check_collection = Mock()
+    store._load_if_needed = Mock()
     store._query_pages = Mock(return_value=iter(rows))
     result = store.validate_projection(PagedManifest(), project_id='p', index_version=2,
                                        catalog=default_catalog())

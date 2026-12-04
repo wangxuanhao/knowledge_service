@@ -6,22 +6,29 @@
   document.getElementById('tab-dashboard').appendChild(panel);
   const output = panel.querySelector('pre');
   let generation = 0;
-  const visible=()=>!document.getElementById('tab-dashboard').classList.contains('hidden');
-  output.textContent='进入「运行总览」后自动检查 Neo4j 连接与项目同步状态。';
+  const active=()=>panel.open&&!document.getElementById('tab-dashboard').classList.contains('hidden')
+    &&!document.getElementById('tab-runtime').classList.contains('hidden');
+  const inspectionHint='展开后检查 Neo4j 连接与当前项目同步状态。';
+  output.textContent=inspectionHint;
   async function inspectStorage(){
+    if(!active())return;
     const projectId=current, token=++generation;
     output.textContent='正在检查 Neo4j 连接'+(projectId?'及当前项目同步状态…':'…');
     const requests=[api('/api/storage/neo4j/check',{})];
     if(projectId)requests.push(api('/api/projects/'+encodeURIComponent(projectId)+'/storage/neo4j',undefined,'GET'));
     const [connection,sync]=await Promise.allSettled(requests);
-    if(token!==generation||projectId!==current)return;
+    if(token!==generation||projectId!==current||!active())return;
     const connectionText=connection.status==='fulfilled'?describe(connection.value):'连接检查失败：'+connection.reason.message;
     const syncText=!projectId?'请在左侧选择项目后查看同步状态。':sync.status==='fulfilled'?describe(sync.value):'同步状态检查失败：'+sync.reason.message;
     output.textContent=connectionText+'\n\n'+syncText;
   }
-  // 项目总览并入「项目与运行」的「运行总览」分区：进入该分区时自动核验一次。
+  panel.addEventListener('toggle',inspectStorage);
   window.RuntimeView?.on('overview',inspectStorage);
-  document.getElementById('project').addEventListener('change', () => { generation++;output.textContent = '项目已切换，进入总览后自动核验。';if(visible())inspectStorage(); });
+  document.getElementById('project').addEventListener('change',()=>{
+    generation++;
+    output.textContent=inspectionHint;
+    void inspectStorage();
+  });
   function describe(result){
     const v=result.verification;
     if(!v)return result.connected?'Neo4j 连接正常 · 数据库：'+result.database:JSON.stringify(result,null,2);
@@ -69,5 +76,4 @@
       }
     };
   });
-  if(visible())inspectStorage();
 })();

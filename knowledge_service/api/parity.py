@@ -1,5 +1,7 @@
 """探索、迁移、治理与持久化任务的 HTTP 契约。"""
 from typing import Annotated, Literal
+
+from anyio import CapacityLimiter, to_thread
 from pydantic import Field, field_validator
 from fastapi import APIRouter, File, Form, Header, Query, UploadFile, Request as HttpRequest
 from .audit_identity import audit_actor, audit_identity
@@ -167,6 +169,8 @@ class ReclassifyApply(ReclassifyGroups):
 
 def install(app,service):
     router=APIRouter(prefix='/api')
+    # Large overview reads can run for much longer than directory and scope reads.
+    dashboard_budget = CapacityLimiter(1)
     explorer=Explorer(service);governance=Governance(service)
     jobs=Jobs(service.data, handlers=job_handlers(service, app.state.document_uploads),
               llm_models=service.llm_models)
@@ -187,11 +191,16 @@ def install(app,service):
     # 上传页面据此显示本次部署支持的文件类型、大小和并发选项。
     # 图片文字识别 OCR 和视频语音识别 ASR 还取当前适配器的可用性，避免前端写死环境相关的能力。
     @router.get('/ingest/capabilities')
-    def ingest_capabilities():
+    def ingest_capabilities(project_id: str | None = None):
         result=limits.model_dump()
-        result['ocr_available']=app.state.source_documents.image_ocr.adapter.available()
-        result['asr_available']=app.state.source_documents.video_asr.adapter.available()
-        result['ocr_max_pixels']=getattr(app.state.source_documents.image_ocr.adapter,'max_pixels',limits.ocr_max_pixels)
+        if project_id is not None:
+            service.data.get_project(project_id)
+        sources = app.state.source_documents
+        ocr = sources.image_ocr.adapter_for(project_id)
+        asr = sources.video_asr.adapter_for(project_id)
+        result['ocr_available']=ocr.available()
+        result['asr_available']=asr.available()
+        result['ocr_max_pixels']=getattr(ocr,'max_pixels',limits.ocr_max_pixels)
         return result
 
     # 先创建一批用同一组默认参数处理的资料，记录发起账号并返回批次。
@@ -420,7 +429,9 @@ def install(app,service):
 
     # 按当前项目和筛选范围汇总运行面板需要的数据。范围走统一的 Scope 校验，使面板统计可与相同条件下的记录和资料读取对照。
     @router.post('/projects/{p}/dashboard')
-    def dashboard(p:str,request:Scope):return explorer.dashboard(p,request.model_dump())
+    async def dashboard(p: str, request: Scope):
+        return await to_thread.run_sync(explorer.dashboard, p, request.model_dump(),
+                                        limiter=dashboard_budget)
 
     # 资料库按筛选、状态和游标读取目录。指定 document_id 时按资料精确查找。有搜索词时可选择关键词、语义或混合检索。
     # 附带 search_steps 时，服务会先回放已应用的条件链。分页沿用同样的项目、范围和顺序，便于继续筛选或定位资料。
@@ -428,9 +439,10 @@ def install(app,service):
     def sources(p:str,request:SourcesScope,limit:int=50,cursor:str|None=None,
                 summary_only:bool=False,state:str='all',document_id:str|None=None,
                 query:str=Query(default='',max_length=2000),
-                retrieval_mode:Literal['keyword','semantic','hybrid']='keyword'):
+                retrieval_mode:Literal['keyword','semantic','hybrid']='keyword',
+                file_type:Literal['pdf','word','markdown','text','html','image','video','zip']|None=None):
         return explorer.sources(p,request.model_dump(exclude={'search_steps'}),limit=limit,cursor=cursor,
-            summary_only=summary_only,state=state,document_id=document_id,query=query,
+            summary_only=summary_only,state=state,document_id=document_id,query=query,file_type=file_type,
             retrieval_mode=retrieval_mode,search_steps=[step.model_dump() for step in request.search_steps])
 
     # 给图谱页面提供当前范围内的局部图，根实体、最大跳数和属性显示档位独立传入。

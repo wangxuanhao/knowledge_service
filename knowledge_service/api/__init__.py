@@ -40,7 +40,6 @@ from ..bootstrap import (
     OntologyPublicationConflict,
     Repository,
     UserStore,
-    cached_document_encoder,
     configured_encoder,
     encoder_dimension,
     install_neo4j,
@@ -233,19 +232,28 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     # 因此重复调用是安全的、且 shell 优先级仍然最高。
     load_environment(ROOT)
     configure_logging()
+    connection_dsn = dsn or resolve_dsn()
     with log_operation(LOG, '连接 PostgreSQL 并校验存储版本', level=logging.INFO):
-        repository = Repository(dsn or resolve_dsn())
+        repository = Repository(connection_dsn)
+    from ..services.model_profiles import ModelProfiles
+    profiles = ModelProfiles(repository)
     with log_operation(LOG, '初始化向量编码器和检索存储', level=logging.INFO):
-        encoder = encoder or configured_encoder()
+        default_backend = 'demo' if os.environ.get('KG_EMBEDDING_BACKEND') == 'demo' else 'local'
+        encoder = encoder or configured_encoder(backend=default_backend)
         milvus_errors = []
         milvus_store = _build_milvus_store(encoder, diagnostics=milvus_errors)
     # 应用装配把权威数据库、模型和检索适配器接到同一个服务对象，再把它交给各组路由。
     # 这样请求、长期运行的任务以及项目索引更新都能使用同一套项目和存储配置。
     service = KnowledgeService(repository, encoder, milvus_store=milvus_store)
     # 文档编码可以复用磁盘缓存，目录按数据库命名空间隔离，测试库或另一份部署使用自己的缓存范围。
+    service.model_profiles = profiles
+    service.llm_models.catalog = profiles
     cache_root = Path(upload_temp) if upload_temp else ROOT / 'data' / 'cache'
-    service.document_encoder = cached_document_encoder(
-        encoder, cache_root / 'embeddings' / repository.storage_namespace)
+    from ..services.project_embeddings import ProjectEmbeddingModels
+    service.embedding_models = ProjectEmbeddingModels(
+        profiles, encoder, cache_root / 'embeddings' / repository.storage_namespace,
+        dimension=getattr(milvus_store, 'dim', None))
+    service.document_encoder = service.embedding_models.local_documents
     service.vector_connector = lambda: _build_milvus_store(encoder)
     service.runtime_capabilities = RuntimeCapabilities(
         encoder=encoder,
@@ -270,6 +278,7 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     ontology_sync = OntologySync(service,
         configured=os.environ.get('KG_VECTOR_BACKEND', '') == 'milvus')
     projection_worker = None
+    milvus_lease_repository = None
 
     # 由应用生命周期统一启动后台任务。ExitStack 逆序执行清理回调，确保后台任务先于数据库连接关闭。
     @asynccontextmanager
@@ -295,6 +304,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
         finally:
             with log_operation(LOG, '停止后台执行器并关闭存储连接', level=logging.INFO), ExitStack() as cleanup:
                 cleanup.callback(repository.close)
+                if milvus_lease_repository is not None:
+                    cleanup.callback(milvus_lease_repository.close)
                 cleanup.callback(app.state.neo4j.close)
                 cleanup.callback(app.state.preparation_runner.close)
                 cleanup.callback(app.state.ingest_batch_runner.close)
@@ -344,10 +355,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     # 三级角色之间的越权与超级管理员保护写在 api/users.py —— 两处分工不重复。
     from .users import install as install_users
     install_users(app, users=users)
-    from .llm_models import register as register_llm_models
-    register_llm_models(app, service.llm_models)
-    from .model_runtime import register as register_model_runtime
-    register_model_runtime(app, ROOT / '.env')
+    from .model_profiles import register as register_model_profiles
+    register_model_profiles(app, service)
 
     # 工作台入口和本地脚本、样式要求客户端重新验证缓存。这样即使打开了旧标签页，下次请求也能检查部署后的资源版本。
     @app.middleware('http')
@@ -375,6 +384,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     install_preparations(app, service)
     from .document_reprocessing import install as install_document_reprocessing
     install_document_reprocessing(app, service)
+    from .document_scope_correction import install as install_document_scope_correction
+    install_document_scope_correction(app, service)
     install_neo4j(app, service)
     projection_adapters = {}
     cleanup_handlers = {'neo4j': app.state.neo4j.delete_project}
@@ -409,9 +420,11 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
         projection_adapters['neo4j'] = neo4j_adapter
         service.neo4j_projection = neo4j_adapter
     if os.environ.get('KG_VECTOR_BACKEND', '') == 'milvus':
+        # 租约校验使用独立连接，避免排队等待资料入库的长事务。
+        milvus_lease_repository = Repository(connection_dsn, bootstrap=False)
         # Milvus 同样按项目领取连续事件。验证领取范围与有效期，是为了阻止过期任务把旧数据写进仍在使用的检索代际。
         def fence_is_current(project_id, seq, fence):
-            cursor = repository.projections.cursor(project_id, 'milvus') or {}
+            cursor = milvus_lease_repository.projections.cursor(project_id, 'milvus') or {}
             expiry = cursor.get('claim_until')
             return bool(
                 cursor.get('claim_token') == fence
@@ -434,7 +447,9 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
         cleanup_handlers['milvus'] = cleanup_milvus
     # 投影同步器负责按已提交事件追赶外部存储。写入服务只通知消费者及时处理，正式数据的事务仍在 PostgreSQL 内完成。
     projection_sync = ProjectionSync(
-        repository.projections, projection_adapters, schema_version=PROJECTION_SCHEMA_VERSIONS)
+        repository.projections, projection_adapters, schema_version=PROJECTION_SCHEMA_VERSIONS,
+        embedding_models=service.embedding_models,
+        milvus_lease_store=milvus_lease_repository.projections if milvus_lease_repository is not None else None)
     projection_worker = ProjectionWorker(
         repository, projection_sync, cleanup_handlers=cleanup_handlers,
         reconnect=(service.reconnect_vector_store

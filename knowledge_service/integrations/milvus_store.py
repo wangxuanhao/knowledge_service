@@ -17,9 +17,10 @@ from pymilvus.milvus_client.index import IndexParams
 from ..core.logging import project_operation
 from ..domain.search_filter_catalog import FilterCatalog, INT64_MAX
 from ..domain.search_projection import _validate_columns, projection_fingerprint
-from .milvus_filters import compile_scope
+from .milvus_filters import compile_eligible_source_contexts, compile_scope
 
 LOG = logging.getLogger(__name__)
+UPSERT_BATCH_ROWS = 256
 
 
 def row_bytes(row):
@@ -36,7 +37,7 @@ def row_bytes(row):
                      for name, value in row.items())
 
 
-def bounded_batches(rows, *, max_rows=64, max_bytes=24 * 1024 * 1024):
+def bounded_batches(rows, *, max_rows=UPSERT_BATCH_ROWS, max_bytes=24 * 1024 * 1024):
     """Bound every RPC by both row count and payload bytes."""
     batch, used = [], 0
     for row in rows:
@@ -97,6 +98,25 @@ def _metadata_int(value, default=-1):
 
 class MilvusSchemaMismatch(RuntimeError):
     requires_rebuild = True
+
+
+class MilvusIndexesPending(RuntimeError):
+    def __init__(self, names):
+        self.names = tuple(sorted(names))
+        super().__init__('Milvus 索引尚未就绪: ' + ', '.join(self.names))
+
+
+def _index_is_pending(name, definition):
+    state = str((definition or {}).get('state', '')).lower()
+    if state in {'finished', '3'}:
+        return False
+    if state in {'unissued', '1', 'inprogress', '2', 'retry', '5'}:
+        return True
+    if state in {'failed', '4'}:
+        reason = definition.get('index_state_fail_reason') or definition.get('fail_reason')
+        suffix = f'（{reason}）' if reason else ''
+        raise RuntimeError(f'Milvus 索引构建失败: {name}{suffix}')
+    raise RuntimeError(f'Milvus 索引状态无效: {name}（{state or "缺失"}）')
 
 
 class VectorDimensionMismatch(MilvusSchemaMismatch):
@@ -243,15 +263,11 @@ class MilvusStore:
             for name in tuple(pending):
                 info = self._rpc(self._client.describe_index,
                                  collection_name=COLLECTION, index_name=name)
-                state = str(info.get('state', '')).lower()
-                if state in {'finished', '3'}:
+                if not _index_is_pending(name, info):
                     pending.remove(name)
-                elif state in {'failed', '4'}:
-                    raise RuntimeError('Milvus 索引构建失败: ' + name)
             if pending:
                 if monotonic() >= deadline:
-                    raise RuntimeError('Milvus 索引仍未就绪，请稍后显式重试: '
-                                       + ', '.join(sorted(pending)))
+                    raise MilvusIndexesPending(pending)
                 sleep(min(.5, max(0, deadline - monotonic())))
 
     def _metadata(self):
@@ -263,7 +279,11 @@ class MilvusStore:
                 raise MilvusSchemaMismatch('Milvus 尚未向量化，请在项目页面显式向量化')
             info = self._rpc(self._client.describe_collection, COLLECTION) or {}
             names = self._rpc(self._client.list_indexes, collection_name=COLLECTION)
-            indexes = {name: self._rpc(self._client.describe_index, collection_name=COLLECTION, index_name=name) for name in names}
+            indexes = {}
+            for name in names:
+                definition = self._rpc(self._client.describe_index, collection_name=COLLECTION, index_name=name)
+                if isinstance(definition, Mapping):
+                    indexes[name] = definition
             self._schema_cache = (now, info, indexes)
         return self._schema_cache[1:]
 
@@ -335,26 +355,36 @@ class MilvusStore:
         for column in catalog.column_defs():
             name = ('dense' if column.name == 'embedding' else 'bm25' if column.name == 'sparse'
                     else 'filter_' + column.name if column.index else None)
-            if name in indexes and str(indexes[name].get('state', '')).lower() not in {'finished', '3'}:
+            if name in indexes and _index_is_pending(name, indexes[name]):
                 pending.append(name)
         return pending
 
     def check_collection(self, *, catalog):
+        return self._check_collection(catalog, require_ready=True)
+
+    def check_writable(self, *, catalog):
+        return self._check_collection(catalog, require_ready=False)
+
+    def _check_collection(self, catalog, *, require_ready):
         if not isinstance(catalog, FilterCatalog):
             raise ValueError('需要项目冻结的筛选字段清单')
+        cache_key = (catalog.fingerprint, require_ready)
         with self._preparation_lock:
-            checked = self._validated.get(catalog.fingerprint)
+            checked = self._validated.get(cache_key)
             if checked is not None and monotonic() - checked < 60:
                 return self
-            info, indexes = self._metadata()
-            issues = self._schema_issues(catalog, info, indexes)
-            if issues:
-                raise MilvusSchemaMismatch('共享集合与本项目字段不符: ' + ', '.join(issues))
-            pending = self._pending_indexes(catalog, indexes)
-            if pending:
+            try:
+                info, indexes = self._metadata()
+                issues = self._schema_issues(catalog, info, indexes)
+                if issues:
+                    raise MilvusSchemaMismatch('共享集合与本项目字段不符: ' + ', '.join(issues))
+                pending = self._pending_indexes(catalog, indexes)
+                if pending and require_ready:
+                    raise MilvusIndexesPending(pending)
+            except Exception:
                 self._invalidate()
-                raise RuntimeError('Milvus 索引尚未就绪: ' + ', '.join(pending))
-            self._validated[catalog.fingerprint] = monotonic()
+                raise
+            self._validated[cache_key] = monotonic()
         return self
 
     def _upgrade_context_columns(self,catalog,info,indexes):
@@ -438,10 +468,10 @@ class MilvusStore:
                 if upgraded or materialized:
                     self._rpc(self._client.load_collection,COLLECTION,refresh=True)
                     self._invalidate()
-            if pending:
+            if pending and (upgraded or missing_indexes):
                 self._wait_for_indexes(pending)
                 self._invalidate()
-            return self.check_collection(catalog=catalog)
+            return self.check_writable(catalog=catalog)
 
     def upsert_rows(self, rows, *, project_id, index_version, catalog, flush=False):
         self._scope(project_id, index_version)
@@ -463,7 +493,7 @@ class MilvusStore:
             prepared.append(row)
         if not prepared:
             return 0
-        self.check_collection(catalog=catalog)
+        self.check_writable(catalog=catalog)
         for batch in bounded_batches(prepared):
             try:
                 self._rpc(self._client.upsert, COLLECTION, batch)
@@ -484,7 +514,19 @@ class MilvusStore:
                 raise ValueError('删除记录 ID 必须为不超过 1000 项的字符串列表')
             expression += ' and record_id in {records}'
             params['records'] = values
-        self.check_collection(catalog=catalog)
+        return self._delete_projection_rows(expression, params, catalog)
+
+    def delete_vectors(self, vector_ids, *, project_id, index_version, catalog):
+        expression, params = self._scope(project_id, index_version)
+        if not vector_ids:
+            return 0
+        if len(vector_ids) > 1000 or any(not isinstance(value, str) or not value for value in vector_ids):
+            raise ValueError('删除向量 ID 必须为不超过 1000 项的字符串列表')
+        params['vectors'] = list(vector_ids)
+        return self._delete_projection_rows(expression + ' and vector_id in {vectors}', params, catalog)
+
+    def _delete_projection_rows(self, expression, params, catalog):
+        self.check_writable(catalog=catalog)
         try:
             result = self._rpc(self._client.delete, COLLECTION, filter=expression, filter_params=params)
         except Exception as exc:
@@ -529,7 +571,7 @@ class MilvusStore:
 
     def validate_projection(self, expected, *, project_id, index_version, catalog):
         """Compare authoritative PG receipts with every native row in this scope."""
-        self.check_collection(catalog=catalog)
+        self._load_if_needed(catalog=catalog)
         expression, params = self._scope(project_id, index_version)
         fields = [c.name for c in catalog.column_defs() if c.name not in {'embedding', 'sparse'}]
         count, ok, page = 0, True, []
@@ -562,6 +604,30 @@ class MilvusStore:
         values=list(self._query_pages(expression,params,fields)) if expected else []
         actual={row['vector_id']:{'version_id':row['version_id'],'fingerprint':projection_fingerprint(row)} for row in values}
         return {'ok':len(values)==len(expected) and actual==expected,'count':len(values)}
+
+    def projection_record_rows(self, record_ids, *, project_id, index_version, catalog):
+        self.check_collection(catalog=catalog)
+        expression, params = self._scope(project_id, index_version)
+        expression += ' and record_id in {records}'
+        params['records'] = list(record_ids)
+        fields = [column.name for column in catalog.column_defs() if column.name not in {'embedding', 'sparse'}]
+        fields_by_id = {}
+        for row in self._query_pages(expression, params, fields):
+            vector_id = row['vector_id']
+            if vector_id in fields_by_id:
+                raise RuntimeError('Milvus 对账发现重复的向量 ID')
+            fields_by_id[vector_id] = {'record_id': row['record_id'], 'version_id': row['version_id'],
+                                       'fingerprint': projection_fingerprint(row)}
+        return fields_by_id
+
+    def validate_projection_records(self, record_ids, expected, *, project_id, index_version, catalog):
+        """Compare every row for the affected records, including rows expected to be absent."""
+        actual = self.projection_record_rows(record_ids, project_id=project_id,
+                                             index_version=index_version, catalog=catalog)
+        content = {vector_id: {'version_id': row['version_id'], 'fingerprint': row['fingerprint']}
+                   for vector_id, row in actual.items()}
+        return {'ok': content == expected, 'count': len(actual),
+                'expected_count': len(expected)}
 
     def validate_projection_count(self,expected_count,*,project_id,index_version,catalog):
         """Complete a paged audit without fetching the generation's payloads."""
@@ -603,38 +669,52 @@ class MilvusStore:
     @project_operation(LOG, '执行 Milvus 检索')
     def search(self, project_id, query, *, retrieval_mode, query_vector=None,
                kinds=None, k=10, scope=None, index_version, catalog, platform_match=None,
-               eligible_version_ids=None, lexical_outputs=None):
+               eligible_version_ids=None, lexical_outputs=None, eligible_source_contexts=None):
         self._scope(project_id, index_version)
         if retrieval_mode not in {'keyword', 'semantic', 'hybrid'}:
             raise ValueError('不支持的检索模式')
         if type(k) is not int or not 1 <= k <= 16384:
             raise ValueError('检索数量必须为 1 到 16384')
+        context_expression, context_params = '', {}
+        if eligible_source_contexts is not None:
+            context_expression, context_params = compile_eligible_source_contexts(eligible_source_contexts)
+            if not context_expression:
+                return []
         if eligible_version_ids is not None:
-            if (not isinstance(eligible_version_ids, (list, tuple)) or len(eligible_version_ids) > 1000
+            from ..domain.search_projection import SOURCE_CHUNK_VERSION_BATCH_SIZE
+            cap = SOURCE_CHUNK_VERSION_BATCH_SIZE if kinds == ['chunk'] and lexical_outputs is not None else 1000
+            if (not isinstance(eligible_version_ids, (list, tuple)) or len(eligible_version_ids) > cap
                     or any(not isinstance(value, str) or not value
                            or len(value.encode('utf-8')) > 800 for value in eligible_version_ids)):
-                raise ValueError('PG 资格批次必须是不超过 1000 项的非空版本 ID 列表')
+                raise ValueError(f'PG 资格批次必须是不超过 {cap} 项的非空版本 ID 列表')
             if not eligible_version_ids:
                 return []
         from ..domain.retrieval_policy import retrieval_policy
         policy = retrieval_policy(scope)
         scope = {key: value for key, value in (scope or {}).items() if key not in policy}
         if retrieval_mode == 'hybrid' and policy['hybrid_strategy'] == 'keyword_rerank':
-            # Each PG eligibility batch contains at most 1000 versions. For a
-            # native-only query this remains an explicit bounded lexical pool.
-            # The inner pool only feeds version IDs into the semantic stage, so
-            # it asks for identity columns alone: the previous call pulled the
-            # BM25 text column for up to 1000 rows per channel and discarded it.
+            # Keep the lexical pool bounded and fetch only identity columns.
+            lexical_fields = {'record_id', 'version_id', 'kind'}
+            if eligible_source_contexts is not None:
+                lexical_fields.update({'support_context_id', 'support_context_version'})
             lexical = self.search(project_id, query, retrieval_mode='keyword', kinds=kinds,
                 k=1000, scope=scope, index_version=index_version, catalog=catalog,
                 platform_match=platform_match, eligible_version_ids=eligible_version_ids,
-                lexical_outputs={'record_id', 'version_id', 'kind'})
+                eligible_source_contexts=eligible_source_contexts, lexical_outputs=lexical_fields)
             versions = list(dict.fromkeys(hit['version_id'] for hit in lexical if hit.get('version_id') and hit['score'] > 0))
             if not versions:
                 return []
+            if eligible_source_contexts is not None:
+                # The dense leg can score another window of a lexical match,
+                # but both channels must come from the same source context.
+                matched_contexts = {(hit['version_id'], hit['support_context_id'], hit['support_context_version'])
+                                    for hit in lexical}
+                eligible_source_contexts = [context for context in eligible_source_contexts
+                                            if tuple(context) in matched_contexts]
             ranked = self.search(project_id, query, retrieval_mode='semantic', query_vector=query_vector,
                 kinds=kinds, k=k, scope={**scope, **policy}, index_version=index_version,
-                catalog=catalog, platform_match=platform_match, eligible_version_ids=versions)
+                catalog=catalog, platform_match=platform_match, eligible_version_ids=versions,
+                eligible_source_contexts=eligible_source_contexts, lexical_outputs=lexical_outputs)
             return [{**hit,'match_channels':['keyword','semantic']} for hit in ranked]
         if retrieval_mode == 'hybrid':
             # Milvus rejects radius range-search combined with group_by. Keep
@@ -642,7 +722,8 @@ class MilvusStore:
             rankings = [self.search(project_id, query, retrieval_mode=mode,
                 query_vector=query_vector if mode == 'semantic' else None,
                 kinds=kinds, k=k, scope={**scope, **policy}, index_version=index_version,
-                catalog=catalog, platform_match=platform_match, eligible_version_ids=eligible_version_ids)
+                catalog=catalog, platform_match=platform_match, eligible_version_ids=eligible_version_ids,
+                eligible_source_contexts=eligible_source_contexts, lexical_outputs=lexical_outputs)
                 for mode in ('semantic','keyword')]
             scores = {}
             for ranking in rankings:
@@ -659,6 +740,9 @@ class MilvusStore:
         if eligible_version_ids is not None:
             expression += ' and version_id in {eligible_versions}'
             params['eligible_versions'] = list(dict.fromkeys(eligible_version_ids))
+        if context_expression:
+            expression += f' and ({context_expression})'
+            params.update(context_params)
         self._load_if_needed(catalog=catalog)
         outputs = ['record_id','version_id','kind','type','text','owner_id',
                    'support_context_id','support_context_version','window_index','window_start','window_end']
@@ -687,7 +771,11 @@ class MilvusStore:
         for batch in result:
             for hit in batch:
                 entity = hit.get('entity') or {}
-                hits.append({**{key: entity.get(key) for key in ('record_id','version_id','kind','type','text','owner_id',
+                row = {**{key: entity.get(key) for key in ('record_id','version_id','kind','type','text','owner_id',
                     'support_context_id','support_context_version','window_index','window_start','window_end')},
-                             'score': float(hit.get('distance', 0.0))})
+                       'score': float(hit.get('distance', 0.0))}
+                vector_id = hit.get('id') or entity.get('vector_id')
+                if isinstance(vector_id, str) and vector_id:
+                    row['vector_id'] = vector_id
+                hits.append(row)
         return hits

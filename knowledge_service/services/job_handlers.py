@@ -74,8 +74,14 @@ def job_handlers(service, uploads):
                 'recreated': False, 'destination': result['destination'],
                 'index_version': result['index_version'],
                 'dim': store.dim,
-                'embedding_model': service.encoder.identity,
+                'embedding_model': result.get('embedding_model', service.encoder.identity),
                 'elapsed_seconds': round(perf_counter() - start, 2)}
 
+    def index_reconciliation(payload, project_id, progress, task_id):
+        from .projection_audit import reconcile_milvus_index
+        return reconcile_milvus_index(service.repository, service.projection_sync,
+                                      project_id, payload, progress,
+                                      nudge=service.projection_drain)
+
     return {'ingest': ingest, 'ingest_upload': upload,
-            'semantic_index': semantic_index}
+            'semantic_index': semantic_index, 'index_reconciliation': index_reconciliation}

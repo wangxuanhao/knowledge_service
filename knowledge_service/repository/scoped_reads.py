@@ -20,10 +20,61 @@ from ..domain.applicability import (
 )
 from ..utils.filters import encode_filter_json, validate_filter
 from .pg_engine import translate
+from .source_directory_fields import source_directory_from, source_metadata
 
 
 KINDS = {'document', 'entity', 'relation', 'attribute', 'chunk'}
 FIELDS = 'project_id,id,version,version_id,recorded_at,superseded_at,payload'
+
+# Use the run index to find incomplete versions before scanning chunks.
+EXCLUDED_INGEST_CHUNKS = """excluded_chunks AS MATERIALIZED (
+    SELECT chunk.id,chunk.version FROM ingest_runs ingest
+    CROSS JOIN LATERAL (
+        SELECT c.id,c.version FROM record_versions c
+        WHERE c.project_id=ingest.project_id AND c.read_kind='chunk'
+          AND (c.payload::jsonb#>>'{metadata,run_id}')=ingest.id
+        OFFSET 0
+    ) chunk
+    WHERE ingest.project_id=? AND ingest.status<>'completed'
+)"""
+
+_SOURCE_FILE_FORMATS = {
+    'pdf': ('pdf',), 'word': ('doc', 'docx'), 'markdown': ('md', 'markdown'),
+    'text': ('txt', 'text'), 'html': ('html', 'htm'),
+    'image': ('png', 'jpg', 'jpeg', 'webp', 'image_pages'), 'video': ('mp4', 'webm'),
+}
+_SOURCE_FORMAT_ALIASES = [extension for formats in _SOURCE_FILE_FORMATS.values() for extension in formats]
+
+
+def _source_file_type_sql(file_type, alias, source_fields=None):
+    # ZIP describes the original upload, even when the parser records the inner file's format.
+    body = f"{alias}.payload::jsonb->'metadata'"
+    missing = f'{source_fields}.version_id IS NULL' if source_fields else None
+    metadata = f'CASE WHEN {missing} THEN {body} END' if missing else body
+
+    def field(name):
+        legacy = f"file.metadata->'{name}'"
+        return f'CASE WHEN {missing} THEN {legacy} ELSE {source_fields}.{name} END' if missing else legacy
+
+    filename = f"({field('source_file')})#>>'{{}}'"
+    extension = f"coalesce(substring(lower({filename}), '[.]([a-z0-9]+)$'), '')"
+    source_format = f"lower(btrim(coalesce(({field('source_format')})#>>'{{}}', '')))"
+    archive_name = f"({field('original_zip_name')})#>>'{{}}'"
+    package_marker = field('package_single_document')
+    is_zip = (f"({extension}='zip' OR {source_format}~'^zip($|-)' "
+              f"OR right(lower(btrim(coalesce({archive_name}, ''))),4)='.zip' "
+              f"OR coalesce({package_marker}='true'::jsonb, false))")
+    predicate, params = is_zip, []
+    if file_type != 'zip':
+        formats = _SOURCE_FILE_FORMATS.get(file_type)
+        if formats is None:
+            raise ValueError('不支持的资料文件类型')
+        # Match the directory's icon and fall back to the stored format.
+        preferred = f'CASE WHEN {extension}=ANY(?::text[]) THEN {extension} ELSE {source_format} END'
+        predicate = f'NOT {is_zip} AND ({preferred})=ANY(?::text[])'
+        params = [_SOURCE_FORMAT_ALIASES, list(formats)]
+    # Keep PostgreSQL from inlining the cast and parsing the entire body for each metadata field.
+    return f'EXISTS (SELECT 1 FROM (SELECT {metadata} AS metadata OFFSET 0) file WHERE {predicate})', params
 
 
 def applicability_predicates(value, alias=''):
@@ -49,6 +100,7 @@ def applicability_predicates(value, alias=''):
 def uses_fact_scope(scope):
     return (scope.get('valid_at') is not None and not scope.get('_reference_mode')
             or scope.get('_platform_match') is not None
+            or bool(scope.get('source_material'))
             or any(value['mode'] not in {'unknown', 'all'}
                    for value in normalize_applicability(scope.get('applicability'), query=True).values()))
 
@@ -101,14 +153,14 @@ def _support_matches_record(alias,support='support'):
         f'AND evidence_value.read_attribute_fingerprint={alias}.read_attribute_fingerprint)))')
 
 
-def _filter_sql(filters, alias):
+def _filter_sql(filters, alias, source_fields=None):
     """Compile the public typed predicate language, including missing vs null."""
     validate_filter(filters)
     if filters is None:
         return 'TRUE', []
     for group in ('and', 'or'):
         if group in filters:
-            children = [_filter_sql(child, alias) for child in filters[group]]
+            children = [_filter_sql(child, alias, source_fields) for child in filters[group]]
             return '(' + f' {group.upper()} '.join(sql for sql, _ in children) + ')', [
                 value for _, params in children for value in params]
     field, op, target = (filters[key] for key in ('field', 'op', 'value'))
@@ -124,7 +176,8 @@ def _filter_sql(filters, alias):
         if parts[0] != 'metadata':
             parts.insert(0, 'metadata')
         # validate_filter restricts each path part to identifiers (no quotes).
-        expr = f"{alias}.payload::jsonb#>'{{{','.join(parts)}}}'"
+        expr = (source_metadata(alias, parts[1], source_fields) if len(parts) == 2
+                else f"{alias}.payload::jsonb#>'{{{','.join(parts)}}}'")
     if op == 'exists':
         return f'({expr} IS {"NOT " if target else ""}NULL)', []
     if field in times:
@@ -190,10 +243,94 @@ class ScopedReads:
         return (f'{alias}.known_from<=? AND ({alias}.known_until IS NULL OR {alias}.known_until>?)',
                 [known, known])
 
-    def _source_qualification(self, project, scope, alias):
+    @staticmethod
+    def _material_document_filter(material, alias, source_fields=None):
+        category = {'field': 'metadata.material_category', 'op': 'eq', 'value': material['category']}
+        if material['category'] == 'platform_rule':
+            category = {'or': [category, {'field': category['field'], 'op': 'exists', 'value': False}]}
+        filters = [category]
+        for key, field in [('types', 'regulatory_type'), ('issuers', 'regulatory_issuer')]:
+            if material.get(key):
+                filters.append({'field': 'metadata.' + field, 'op': 'in', 'value': material[key]})
+        return _filter_sql({'and': filters}, alias, source_fields)
+
+    def _material_support_where(self, scope, alias, support='support'):
+        document_source = source_directory_from('material_document', 'material_fields')
+        document, document_params = self._material_document_filter(
+            scope['source_material'], 'material_document', 'material_fields')
+        known, known_params = self._support_known(scope, support)
+        business, business_params = self._scope_predicates(scope, support)
+        return (f"""{support}.project_id={alias}.project_id AND {support}.record_id={alias}.id
+            AND {support}.invalid_reason IS NULL AND {known} AND {business}
+            AND {_support_matches_record(alias, support)}
+            AND EXISTS (SELECT 1 FROM {document_source}
+                WHERE material_document.project_id={support}.project_id
+                AND material_document.id={support}.document_id
+                AND material_document.version_id={support}.document_version_id
+                AND material_document.read_kind='document'
+                AND NOT material_document.read_quarantined AND {document})""",
+            [*known_params, *business_params, *document_params])
+
+    def _material_source_qualification(self, project, scope, alias, own, own_params):
+        support, support_params = self._material_support_where(scope, alias)
+        direct = f'EXISTS (SELECT 1 FROM source_context_support support WHERE {support})'
+        if (scope.get('_read_kinds') and 'entity' not in scope['_read_kinds']) or scope.get('_qualifying_fact'):
+            return f'({own} AND {direct})', [*own_params, *support_params]
+        # A qualifying edge brings both visible endpoints into scope, even
+        # when the endpoints were declared separately or have other sources.
+        fact_scope = {**scope, '_qualifying_fact': True}
+        fact_scope.pop('filters', None)
+        fact_scope.pop('_type_iris', None)
+        fact, fact_params = self._qualified(project, fact_scope, kinds=['relation', 'attribute'])
+        fact = re.sub(r'\br\.', 'material_fact.', fact)
+        endpoints = f"""EXISTS (SELECT 1 FROM record_versions material_fact WHERE {fact}
+            AND ({alias}.id=material_fact.read_subject_id OR
+                (material_fact.read_kind='relation' AND {alias}.id=material_fact.read_object_id)))"""
+        entity = f"{alias}.read_kind='entity'"
+        reference = (f"({alias}.payload::jsonb#>>'{{metadata,identity_policy}}'='reference' "
+                     f"OR {alias}.payload::jsonb#>'{{metadata,identity_source_qualified}}'='true'::jsonb)")
+        return (f'((({own}) OR ({entity} AND {reference})) AND ({direct} OR ({entity} AND {endpoints})))',
+                [*own_params, *support_params, *fact_params])
+
+    @_snapshot_read
+    def material_assertion_decisions(self, project, scope, record):
+        where, params = self._material_support_where(scope, 'target')
+        rows = self.repo._db.execute(f"""SELECT support.assertion_id, event.decision_version,
+                event.reason AS decision_reason, event.actor, event.created_at AS decided_at
+            FROM record_versions target
+            JOIN source_context_support support ON support.project_id=target.project_id
+                AND support.record_id=target.id
+            JOIN assertion_events event ON event.project_id=support.project_id AND event.id=support.id
+            WHERE target.project_id=? AND target.version_id=? AND {where}
+            ORDER BY support.assertion_id,event.decision_version""",
+            [project, record['version_id'], *params]).fetchall()
+        return {row['assertion_id']: {key: row[key] for key in ('decision_version', 'decision_reason', 'actor', 'decided_at')}
+                for row in rows}
+
+    def _source_qualification(self, project, scope, alias, source_fields=None):
         own, own_params = self._scope_predicates(scope, alias)
         if scope.get('_identity_read'):
             return own, own_params
+        if (material := scope.get('source_material')) and not scope.get('_endpoint_identity'):
+            kinds = set(scope.get('_read_kinds') or KINDS)
+            branches = []
+            if 'document' in kinds:
+                document, document_params = self._material_document_filter(material, alias, source_fields)
+                branches.append((f"{alias}.read_kind='document' AND {own} AND {document}",
+                                 [*own_params, *document_params]))
+            if 'chunk' in kinds:
+                parent, parent_params = self._chunk_parent_filter(project, {
+                    'known_at': scope.get('known_at'), 'source_material': material}, alias)
+                branches.append((f'{own} AND {parent}', [*own_params, *parent_params]))
+            fact_kinds = kinds - {'document', 'chunk'}
+            if fact_kinds and not branches:
+                return self._material_source_qualification(project, scope, alias, own, own_params)
+            if fact_kinds:
+                fact, fact_params = self._material_source_qualification(
+                    project, {**scope, '_read_kinds': fact_kinds}, alias, own, own_params)
+                branches.append((f"{alias}.read_kind NOT IN ('document','chunk') AND {fact}", fact_params))
+            predicates = ' OR '.join(f'({sql})' for sql, _ in branches)
+            return f'({predicates})', [value for _, values in branches for value in values]
         # A source-less old row retains its conservative direct declaration.
         # Once mapped, support is mandatory even after withdrawal or a partial
         # rebuild. Missing projection rows can never reactivate a declaration.
@@ -239,11 +376,35 @@ class ScopedReads:
         return (f'(({reference} AND {entity_scope}) OR (NOT coalesce({reference},false) AND {own} '
                 f'AND ({legacy} OR {accepted})))'), [*entity_params, *own_params, *legacy_params, *known_params]
 
-    def _base(self, project, scope, alias='r'):
+    def _chunk_parent_scope(self, project, scope):
+        scoped_fields = (scope.get('source_material') or scope.get('filters') or scope.get('_source_file_type')
+                         or scope.get('_source_keyword_queries'))
+        fields = 'parent_fields' if scoped_fields else None
+        parent_from = (source_directory_from('source_document', fields) if fields
+                       else 'record_versions source_document')
+        parent, values = self._base(project, {**scope, '_read_kinds': ['document']},
+                                    'source_document', source_fields=fields)
+        return parent_from, "source_document.read_kind='document' AND " + parent, values
+
+    def _chunk_parent_filter(self, project, scope, alias):
+        if scope.get('kinds') is not None and 'document' not in scope['kinds']:
+            return 'FALSE', []
+        parent_from, parent, values = self._chunk_parent_scope(project, scope)
+        return (f"{alias}.read_kind='chunk' AND EXISTS (SELECT 1 FROM {parent_from} "
+                f"WHERE source_document.project_id={alias}.project_id "
+                f"AND source_document.id={alias}.payload::jsonb->>'source_id' "
+                f"AND {parent})", values)
+
+    def _base(self, project, scope, alias='r', *, source_fields=None, chunk_run_predicate=None,
+              index_document_keywords=True, keyword_query=''):
         scope = scope or {}
         clauses, params = [f'{alias}.project_id=?', f'NOT {alias}.read_quarantined'], [project]
         kinds = scope.get('_read_kinds')
-        if kinds is None or 'chunk' in kinds:
+        if chunk_run_predicate is not None:
+            # The dashboard's chunk-only queries can use versioned exclusions
+            # materialized in the same statement from incomplete project runs.
+            clauses.append(chunk_run_predicate)
+        elif kinds is None or 'chunk' in kinds:
             # Older ingest workers could persist chunks before an interrupted run finished.
             clauses.append(f"""({alias}.read_kind<>'chunk' OR NOT EXISTS (
                 SELECT 1 FROM ingest_runs ingest
@@ -260,7 +421,7 @@ class ScopedReads:
         else:
             clauses.extend([f'{alias}.recorded_at<=?', f'({alias}.superseded_at IS NULL OR {alias}.superseded_at>?)'])
             params.extend([known, known])
-        qualification, qualification_params = self._source_qualification(project, scope, alias)
+        qualification, qualification_params = self._source_qualification(project, scope, alias, source_fields)
         clauses.append(qualification)
         params.extend(qualification_params)
         if not scope.get('_identity_read'):
@@ -273,13 +434,31 @@ class ScopedReads:
             clauses.append(f"NOT EXISTS (SELECT 1 FROM ontologies o WHERE o.project_id={alias}.project_id AND o.id={alias}.payload::jsonb->>'ontology_id')")
         elif ontology != 'all':
             raise ValueError('无效的本体范围')
-        filtered, filter_params = _filter_sql(scope.get('filters'), alias)
+        filtered, filter_params = _filter_sql(scope.get('filters'), alias, source_fields)
         clauses.append(filtered)
         params.extend(filter_params)
+        if (file_type := scope.get('_source_file_type')) is not None:
+            predicate, values = _source_file_type_sql(file_type, alias, source_fields)
+            clauses.append(predicate)
+            params.extend(values)
         # Private progressive predicates constrain authoritative parent rows;
         # no result page or full document-ID enumeration is involved.
-        for query in scope.get('_source_keyword_queries', []):
-            predicate, values = self._keyword_sql(query, alias)
+        queries = list(scope.get('_source_keyword_queries', []))
+        if keyword_query:
+            queries.append(keyword_query)
+        queries = list(dict.fromkeys(queries))
+        indexed = [term for term in queries if len(term) >= 2] if (
+            index_document_keywords and kinds and set(kinds) == {'document'}) else []
+        if indexed:
+            predicate, values = self._indexed_document_keywords(project, alias, indexed)
+            clauses.append(predicate)
+            params.extend(values)
+        for query in queries:
+            predicate, values = self._keyword_sql(query, alias, source_fields)
+            if query in indexed:
+                # A single adjacent pair is the whole two-character substring.
+                predicate = f'(CASE WHEN char_length(lower(?))=2 THEN TRUE ELSE {predicate} END)'
+                values.insert(0, query)
             clauses.append(predicate)
             params.extend(values)
         if '_source_document_ids' in scope:
@@ -287,36 +466,51 @@ class ScopedReads:
             params.append(scope['_source_document_ids'])
         parent_scope = scope.get('_source_document_scope')
         if parent_scope is not None:
-            # This private gate is supplied only by the source library. Parent
-            # IDs and metadata must qualify before vector top-k is selected.
-            if parent_scope.get('kinds') is not None and 'document' not in parent_scope['kinds']:
-                clauses.append('FALSE')
-            else:
-                parent, values = self._base(project, parent_scope, 'source_document')
-                clauses.append(f"{alias}.read_kind='chunk' AND EXISTS (SELECT 1 FROM record_versions source_document "
-                    f"WHERE source_document.project_id={alias}.project_id AND source_document.id={alias}.payload::jsonb->>'source_id' "
-                    f"AND source_document.read_kind='document' AND {parent})")
-                params.extend(values)
+            parent, values = self._chunk_parent_filter(project, parent_scope, alias)
+            clauses.append(parent)
+            params.extend(values)
         return ' AND '.join(clauses), params
 
     @staticmethod
-    def _keyword_sql(query, alias):
+    def _keyword_sql(query, alias, source_fields=None):
+        title = source_metadata(alias, 'title', source_fields)
+        filename = source_metadata(alias, 'source_file', source_fields)
         sql = ("(strpos(lower(COALESCE(r.payload::jsonb->>'text','')),lower(?))>0 "
                     "OR strpos(lower(r.id),lower(?))>0 OR EXISTS (SELECT 1 FROM jsonb_array_elements_text("
                     "CASE WHEN jsonb_typeof(r.payload::jsonb#>'{metadata,aliases}')='array' "
                     "THEN r.payload::jsonb#>'{metadata,aliases}' ELSE '[]'::jsonb END) alias "
                     "WHERE strpos(lower(alias),lower(?))>0) "
                     "OR (r.read_kind='attribute' AND (strpos(lower(COALESCE(r.payload::jsonb->>'value','')),lower(?))>0 "
-                    "OR strpos(lower(r.read_type),lower(?))>0)) OR (r.read_kind='document' AND ("
-                    "strpos(lower(COALESCE(r.payload::jsonb#>>'{metadata,title}','')),lower(?))>0 "
-                    "OR strpos(lower(COALESCE(r.payload::jsonb#>>'{metadata,source_file}','')),lower(?))>0)))")
-        return sql.replace("r.", alias+"."), [query]*7
+                    "OR strpos(lower(r.read_type),lower(?))>0)) OR (r.read_kind='document' AND (")
+        names = (f"strpos(lower(COALESCE(({title})#>>'{{}}','')),lower(?))>0 "
+                 f"OR strpos(lower(COALESCE(({filename})#>>'{{}}','')),lower(?))>0)))")
+        return sql.replace('r.', alias + '.') + names, [query] * 7
 
-    def _qualified(self, project, scope, *, kinds=None, query='', keyset=False, entity_source=None):
+    @staticmethod
+    def _indexed_document_keywords(project, alias, terms):
+        grams = 'qa_text_bigrams(lower(?))'
+        body = "qa_text_bigrams(lower(COALESCE(keyword_doc.payload::jsonb->>'text','')))"
+        names = 'source_directory_name_bigrams(keyword_doc.id,keyword_doc.payload::jsonb)'
+        branch = (f'SELECT keyword_doc.version_id FROM record_versions keyword_doc '
+                  f"WHERE keyword_doc.project_id=? AND keyword_doc.read_kind='document' "
+                  f'AND ({body} @> {grams} OR {names} @> {grams})')
+        # Materialize the intersection so a nested loop cannot rescan either
+        # the individual GIN branches or the whole set operation per row.
+        matches = ' INTERSECT '.join([branch] * len(terms))
+        predicate = (f'{alias}.version_id IN (WITH keyword_matches AS MATERIALIZED ({matches}) '
+                     'SELECT version_id FROM keyword_matches)')
+        return predicate, [value for term in terms for value in (project, term, term)]
+
+    def _qualified(self, project, scope, *, kinds=None, query='', keyset=False, entity_source=None,
+                   source_fields=None, chunk_run_predicate=None):
         kinds = scope.get('kinds') if kinds is None else kinds
         if kinds is not None and (not isinstance(kinds, (list, tuple, set)) or any(kind not in KINDS for kind in kinds)):
             raise ValueError('无效的记录类型')
-        sql, params = self._base(project, {**scope, '_read_kinds': kinds})
+        if query and not isinstance(query, str):
+            raise ValueError('搜索词必须是字符串')
+        sql, params = self._base(project, {**scope, '_read_kinds': kinds}, source_fields=source_fields,
+                                 chunk_run_predicate=chunk_run_predicate,
+                                 index_document_keywords=not keyset, keyword_query=query)
         if kinds is not None and len(kinds) == 1:
             # Scalar equality lets the (project,kind,id,version) keyset index
             # supply ordering directly. ANY(singleton) caused a full sort of
@@ -361,12 +555,6 @@ class ScopedReads:
             else:
                 sql += (f" AND (r.read_kind NOT IN ('relation','attribute') OR ({endpoints[0]} AND "
                         f"(r.read_kind='attribute' OR {endpoints[1]})))")
-        if query:
-            if not isinstance(query, str):
-                raise ValueError('搜索词必须是字符串')
-            predicate, values = self._keyword_sql(query, 'r')
-            sql += ' AND ' + predicate
-            params.extend(values)
         return sql, params
 
     @staticmethod
@@ -374,11 +562,13 @@ class ScopedReads:
         return hashlib.sha256(_json([project, scope, sorted(kinds) if kinds is not None else None, query]).encode()).hexdigest()
 
     @_snapshot_read
-    def count(self, project, scope, *, kinds=None, query=''):
+    def count(self, project, scope, *, kinds=None, query='', source_directory=False):
         self.repo.get_project(project)
-        sql, params = self._qualified(project, scope or {}, kinds=kinds, query=query)
+        table = source_directory_from() if source_directory else 'record_versions r'
+        sql, params = self._qualified(project, scope or {}, kinds=kinds, query=query,
+                                      source_fields='directory' if source_directory else None)
         with self.repo._lock:
-            return self.repo._db.execute('SELECT count(*) FROM record_versions r WHERE ' + sql, params).fetchone()[0]
+            return self.repo._db.execute(f'SELECT count(*) FROM {table} WHERE {sql}', params).fetchone()[0]
 
     @_snapshot_read
     def counts_by_kind(self, project, scope, *, kinds=None, query=''):
@@ -467,7 +657,8 @@ class ScopedReads:
         return [dict(row) for row in rows]
 
     @_snapshot_read
-    def version_id_batches(self, project, scope, *, kinds=None, ids=None, batch_size=1000):
+    def version_id_batches(self, project, scope, *, kinds=None, ids=None, batch_size=1000,
+                           source_headers=False):
         """Stream exact qualified vector identities without loading corpus text.
 
         Every page is ranked by Milvus; page boundaries never limit recall.
@@ -476,7 +667,15 @@ class ScopedReads:
         if type(batch_size) is not int or not 1 <= batch_size <= 5000:
             raise ValueError('向量候选批次必须在 1 到 5000 之间')
         self.repo.get_project(project)
-        sql, params = self._qualified(project, scope or {}, kinds=kinds, keyset=True)
+        scope = scope or {}
+        parents = scope.get('_source_document_scope')
+        source_chunks = parents is not None and set(kinds or scope.get('kinds') or ()) == {'chunk'}
+        if source_headers and not source_chunks:
+            raise ValueError('切片摘要仅支持父资料限定的候选范围')
+        candidate_scope = {key: value for key, value in scope.items() if key != '_source_document_scope'} if source_chunks else scope
+        run_predicate = '(r.id,r.version) NOT IN (SELECT id,version FROM excluded_chunks)' if source_chunks else None
+        sql, params = self._qualified(project, candidate_scope, kinds=kinds, keyset=True,
+                                      chunk_run_predicate=run_predicate)
         if ids is not None:
             if not isinstance(ids, (list, tuple, set)) or any(not isinstance(id, str) or not id for id in ids):
                 raise ValueError('候选 ID 必须是非空字符串列表')
@@ -484,6 +683,26 @@ class ScopedReads:
                 return
             sql += ' AND r.id=ANY(?::text[])'
             params.append(list(ids))
+        if source_chunks:
+            if parents.get('kinds') is not None and 'document' not in parents['kinds']:
+                return
+            parent_from, parent_sql, parent_params = self._chunk_parent_scope(project, parents)
+            # Evaluate the complete document scope once, then use the source
+            # index to read its chunks and stream their exact version IDs.
+            fields = ("chunk.version_id,chunk.id,document.id AS source_id,'chunk' AS kind"
+                      if source_headers else 'chunk.version_id')
+            statement = f'''WITH {EXCLUDED_INGEST_CHUNKS}, eligible_documents AS MATERIALIZED (
+                SELECT DISTINCT source_document.id FROM {parent_from} WHERE {parent_sql}
+            ) SELECT {fields} FROM eligible_documents document
+              CROSS JOIN LATERAL (
+                SELECT r.version_id,r.id,r.version FROM record_versions r
+                WHERE r.payload::jsonb->>'source_id'=document.id AND {sql} OFFSET 0
+            ) chunk ORDER BY chunk.id,chunk.version'''
+            with self.repo.read_snapshot(disable_jit=True), self.repo._db.raw.cursor(name=f'source_versions_{uuid4().hex}') as cursor:
+                cursor.execute(translate(statement), [project, *parent_params, *params])
+                while rows := cursor.fetchmany(batch_size):
+                    yield rows if source_headers else [row['version_id'] for row in rows]
+            return
         after = None
         while True:
             page_sql, page_params = sql, list(params)
@@ -501,14 +720,18 @@ class ScopedReads:
                 return
 
     @_snapshot_read
-    def page(self, project, scope, *, kinds=None, after=None, limit=1000, query='', include_total=True, compact_graph=False):
+    def page(self, project, scope, *, kinds=None, after=None, limit=1000, query='', include_total=True,
+             compact_graph=False, source_directory=False):
         if type(limit) is not int or not 1 <= limit <= 10000:
             raise ValueError('分页上限必须在 1 到 10000 之间')
         scope = dict(scope or {})
         self.repo.get_project(project)
-        sql, params = self._qualified(project, scope, kinds=kinds, query=query, keyset=True)
+        table = source_directory_from() if source_directory else 'record_versions r'
+        sql, params = self._qualified(project, scope, kinds=kinds, query=query, keyset=True,
+                                      source_fields='directory' if source_directory else None)
         identity = self._identity(project, scope, kinds, query)
-        total = self.count(project, scope, kinds=kinds, query=query) if include_total else None
+        total = (self.count(project, scope, kinds=kinds, query=query, source_directory=source_directory)
+                 if include_total else None)
         if after is not None:
             try:
                 if not isinstance(after, str) or len(after) > 10000:
@@ -526,7 +749,7 @@ class ScopedReads:
                       "r.read_type AS type,r.read_text AS text,"
                       "r.read_subject_id AS subject_id,r.read_object_id AS object_id")
         with self.repo._lock:
-            rows = self.repo._db.execute(f'SELECT {fields} FROM record_versions r WHERE {sql} ORDER BY r.id,r.version LIMIT ?', [*params, limit + 1]).fetchall()
+            rows = self.repo._db.execute(f'SELECT {fields} FROM {table} WHERE {sql} ORDER BY r.id,r.version LIMIT ?', [*params, limit + 1]).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
         cursor = (base64.urlsafe_b64encode(_json([identity, rows[-1]['id'], rows[-1]['version']]).encode()).decode() if has_more else None)

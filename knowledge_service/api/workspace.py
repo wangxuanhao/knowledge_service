@@ -2,6 +2,7 @@
 import json
 import re
 from typing import Literal as TypingLiteral
+from fastapi import Query
 from pydantic import Field
 from rdflib import URIRef
 
@@ -53,7 +54,11 @@ def install(app, service):
     # 让用户发现当前视图能用哪些动态元数据字段做筛选。读取时保留时间与业务范围，暂时忽略已有 filters，
     # 这样用户可以把某个条件改成范围内的其他值。响应给出字段类型、记录数量、候选值及可使用的运算符。
     @app.post('/api/projects/{p}/metadata/facets')
-    def metadata_facets(p: str, request: Scope):
+    def metadata_facets(p: str, request: Scope,
+                        field: TypingLiteral['regulatory_issuer'] | None = None,
+                        q: str = Query(default='', max_length=200)):
+        if field == 'regulatory_issuer':
+            return service.data.regulatory_issuer_options(p, request.known_at, q.strip())
         # 在所选时间下发现该项目的字段，与当前 metadata 谓词无关，
         # 以便用户能更改该谓词。
         rows = service.data.metadata_groups(p, request.model_dump())

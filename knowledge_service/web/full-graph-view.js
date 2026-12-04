@@ -15,7 +15,12 @@
     const scopeDescription=value=>{
       const parts=[window.TemporalScope?.describe(value||{})||''];
       if(value?.ontology_scope==='ids')parts.push('指定本体：'+(value.ontology_ids||[]).join('、'));
-      if(value?.filters)parts.push('Metadata 条件：'+JSON.stringify(value.filters));
+      if(value?.filters)parts.push(window.ScopeFields?.describeFilter(value.filters)||'已应用其他条件');
+      if(value?.source_material){
+        const material=value.source_material,fields=window.ScopeFields;
+        parts.push('图谱来源：'+(fields?.materialCategories[material.category]||material.category));
+        for(const filter of fields?.materialConditions(material)||[])parts.push(fields.describeFilter(filter));
+      }
       for(const [key,label] of [['platforms','平台'],['businesses','业务'],['audiences','适用对象']]){const item=value?.applicability?.[key];if(item)parts.push(label+'：'+(item.values?.join('、')||item.mode));}
       return parts.filter(Boolean).join(' · ');
     };

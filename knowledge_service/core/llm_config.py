@@ -7,6 +7,13 @@ import os
 from urllib.parse import urlsplit
 
 
+def completion_options(model: str) -> dict:
+    if model == 'dsv4':
+        return {'temperature': 0.5, 'top_p': 0.95,
+                'chat_template_kwargs': {'thinking': False}}
+    return {}
+
+
 def validate_base_url(value: str) -> str:
     if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 for c in value):
         raise ValueError('模型 base URL 必须是不含空白的 HTTP(S) 地址')
@@ -33,6 +40,7 @@ class LLMConfig:
     api_key: str = field(default='', repr=False)
     max_tokens: int = 65536
     proxy: str | None = field(default=None, repr=False)
+    expose_endpoint: bool = True
 
     @property
     def configured(self) -> bool:
@@ -40,7 +48,7 @@ class LLMConfig:
 
     def public_identity(self) -> dict:
         try:
-            public_url = validate_base_url(self.base_url) if self.base_url else ''
+            public_url = validate_base_url(self.base_url) if self.base_url and self.expose_endpoint else ''
         except ValueError:
             public_url = ''
         return {'profile_id': self.profile_id, 'name': self.name,

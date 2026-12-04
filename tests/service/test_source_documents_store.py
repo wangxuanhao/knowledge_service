@@ -84,8 +84,7 @@ def test_source_reads_load_only_the_data_each_view_uses(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
-def test_ocr_receipt_reuse_failure_and_ignore(tmp_path):
-    from knowledge_service.integrations.image_ocr import OCRError
+def test_ocr_receipt_reuse_skip_and_ignore(tmp_path):
     class Adapter:
         engine='test';languages='ch';configuration_fingerprint='config'
         calls=0; low=False
@@ -104,11 +103,10 @@ def test_ocr_receipt_reuse_failure_and_ignore(tmp_path):
     assert one['id']==two['id'] and one['blocks'][0]['id']==two['blocks'][0]['id']
     assert adapter.calls==1
     adapter.low=True
-    with pytest.raises(OCRError,match='可靠文字') as error:
-        service.image_ocr.process_asset(project['id'],version['id'],asset['id'],retry=True)
-    assert error.value.code=='ocr_low_confidence'
+    skipped=service.image_ocr.process_asset(project['id'],version['id'],asset['id'],retry=True)
+    assert skipped['status']=='skipped' and not skipped['blocks']
     runs=service.store.ocr_runs(project['id'],version['id'],asset['id'])
-    assert len(runs)==2 and runs[-1]['error_code']=='ocr_low_confidence'
+    assert len(runs)==2 and runs[-1]['status']=='skipped' and runs[-1]['error_code'] is None
     ignored=service.image_ocr.ignore(project['id'],version['id'],asset['id'],'actor','no knowledge')
     assert ignored['ignored_by']=='actor' and ignored['ignore_reason']=='no knowledge'
     assert service.image_ocr.process_asset(project['id'],version['id'],asset['id'])['status']=='ignored'

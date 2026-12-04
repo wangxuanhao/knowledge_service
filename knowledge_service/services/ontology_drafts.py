@@ -62,6 +62,7 @@ class OntologyDrafts(
         if self.store is None:
             self.store = repository._ontology_drafts
         self.publisher = publisher
+        self.llm_models = None
         self.validation_rule_version = _text(
             validation_rule_version, 'validation_rule_version')
         self.plan_policy_version = PLAN_POLICY_VERSION
@@ -74,6 +75,7 @@ class OntologyDrafts(
             view = OntologyDrafts(reader, validation_rule_version=self.validation_rule_version,
                                   quality_engine=self.quality_engine)
             view._quality_warmup = self._quality_warmup
+            view.llm_models = self.llm_models
             yield view
 
     def start_quality_warmup(self):

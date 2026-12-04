@@ -12,6 +12,16 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _read_ocr_result(row):
+    run = dict(row)
+    details = json.loads(run.get('processing_details') or '{}')
+    if run['status'] == 'failed' and run.get('error_code') == 'ocr_low_confidence':
+        details['skip_reason'] = run.get('public_error')
+        run.update(status='skipped', error_code=None, public_error=None, average_confidence=None)
+    run['processing_details'] = details
+    return run
+
+
 class SourceStore:
     def __init__(self, repo):
         self.repo = repo
@@ -248,8 +258,18 @@ class SourceStore:
             if assertion_id and not chunk_version_id:
                 assertion=self.repo._db.execute('SELECT chunk_id,document_version_id FROM assertions WHERE project_id=? AND id=?',(project_id,assertion_id)).fetchone()
                 if assertion:
-                    candidates=self.repo._db.execute('SELECT DISTINCT s.chunk_version_id FROM chunk_source_spans s JOIN record_versions r ON r.project_id=s.project_id AND r.version_id=s.chunk_version_id WHERE s.project_id=? AND s.document_version_id=? AND r.id=?',(project_id,version_id,assertion['chunk_id'])).fetchall()
-                    if len(candidates)==1: chunk_version_id=candidates[0]['chunk_version_id']
+                    candidates = self.repo._db.execute("""SELECT DISTINCT s.chunk_version_id,
+                            r.payload::jsonb#>>'{metadata,source_version_id}' AS document_record_version
+                        FROM chunk_source_spans s JOIN record_versions r ON r.project_id=s.project_id
+                          AND r.version_id=s.chunk_version_id
+                        WHERE s.project_id=? AND s.document_version_id=? AND r.id=?""",
+                        (project_id, version_id, assertion['chunk_id'])).fetchall()
+                    pinned = [row for row in candidates
+                              if row['document_record_version'] == assertion['document_version_id']]
+                    if len(pinned) == 1:
+                        chunk_version_id = pinned[0]['chunk_version_id']
+                    elif len(candidates) == 1:
+                        chunk_version_id = candidates[0]['chunk_version_id']
             if not chunk_version_id: return dict(status='mapping_unavailable',code='source_mapping_unavailable',document_version_id=version_id,spans=[])
             spans=[dict(s) for s in self.repo._db.execute('SELECT * FROM chunk_source_spans WHERE project_id=? AND document_version_id=? AND chunk_version_id=? ORDER BY ordinal',(project_id,version_id,chunk_version_id)).fetchall()]
             for s in spans: s['payload']=json.loads(s['payload'])
@@ -300,15 +320,22 @@ class SourceStore:
     def ocr_runs(self, project_id, version_id, asset_id):
         self.get_asset(project_id,version_id,asset_id)
         with self.repo._lock:
-            runs=[dict(r) for r in self.repo._db.execute('SELECT * FROM source_asset_ocr_runs WHERE project_id=? AND document_version_id=? AND asset_id=? ORDER BY started_at',(project_id,version_id,asset_id)).fetchall()]
+            runs=[_read_ocr_result(r) for r in self.repo._db.execute('SELECT * FROM source_asset_ocr_runs WHERE project_id=? AND document_version_id=? AND asset_id=? ORDER BY started_at,attempt,id',(project_id,version_id,asset_id)).fetchall()]
             blocks=[dict(b) for b in self.repo._db.execute('SELECT b.* FROM source_asset_ocr_blocks b JOIN source_asset_ocr_runs r ON r.id=b.ocr_run_id AND r.project_id=b.project_id AND r.document_version_id=b.document_version_id WHERE b.project_id=? AND b.document_version_id=? AND r.asset_id=? ORDER BY b.ordinal',(project_id,version_id,asset_id)).fetchall()]
             for run in runs:
-                run['processing_details']=json.loads(run.get('processing_details') or '{}')
-                run['blocks']=[b for b in blocks if b['ocr_run_id']==run['id']]
+                run['blocks']=[b for b in blocks if b['ocr_run_id']==run['id'] and run['status']!='skipped']
             return runs
 
     def save_ocr(self, run, blocks):
         with self.repo.unit_of_work():
+            asset = self.repo._db.execute(
+                '''SELECT status FROM source_assets
+                   WHERE project_id=? AND document_version_id=? AND id=? FOR UPDATE''',
+                (run['project_id'], run['document_version_id'], run['asset_id'])).fetchone()
+            if asset is None:
+                raise KeyError(run['asset_id'])
+            if asset['status'] == 'ignored':
+                return dict(status='ignored', blocks=[])
             value={**run,'processing_details':encode(run.get('processing_details') or {})}
             update=','.join(f'{field}=excluded.{field}' for field in value if field not in {'id','project_id','document_version_id','asset_id'})
             self._insert('source_asset_ocr_runs',value,'ON CONFLICT(id) DO UPDATE SET '+update+
@@ -318,11 +345,15 @@ class SourceStore:
 
     def reusable_ocr(self, project_id, sha256, fingerprint):
         with self.repo._lock:
-            row=self.repo._db.execute("SELECT * FROM source_asset_ocr_runs WHERE project_id=? AND asset_sha256=? AND configuration_fingerprint=? AND status='completed' ORDER BY completed_at DESC LIMIT 1",(project_id,sha256,fingerprint)).fetchone()
+            row=self.repo._db.execute("""SELECT * FROM source_asset_ocr_runs
+                WHERE project_id=? AND asset_sha256=? AND configuration_fingerprint=?
+                  AND (status IN ('completed','skipped') OR (status='failed' AND error_code='ocr_low_confidence'))
+                ORDER BY (status='completed') DESC,completed_at DESC,attempt DESC,id DESC LIMIT 1""",
+                (project_id,sha256,fingerprint)).fetchone()
             if not row: return None
-            run=dict(row)
-            run['processing_details']=json.loads(run.get('processing_details') or '{}')
-            run['blocks']=[b for b in self._list('source_asset_ocr_blocks',project_id,run['document_version_id'],'ordinal') if b['ocr_run_id']==run['id']]
+            run=_read_ocr_result(row)
+            run['blocks']=[] if run['status']=='skipped' else [
+                b for b in self._list('source_asset_ocr_blocks',project_id,run['document_version_id'],'ordinal') if b['ocr_run_id']==run['id']]
             return run
 
     def ignore_asset(self, project_id, version_id, asset_id, actor, reason):

@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter
 
 from ..core.logging import failure_location, log_context, log_operation
@@ -63,16 +64,18 @@ def _cleanup_project_projections(app, service, repository, project_id):
 def install(app, service):
     router = APIRouter()
     repository = service.data
+    # Give project details and other quick reads room in the shared reader pool.
+    statistics_budget = CapacityLimiter(2)
 
-    # 工作台用它列出项目。默认附带知识记录和本体等数量，供需要统计的页面使用。
-    # 仅填充项目切换器时传 include_counts=false，通过独立读视图只取 ID、名称和元数据。
-    # 轻量查询避开记录和本体的统计扫描，页面进入时可以先拿到项目目录。
+    def read_projects(include_counts):
+        with repository.independent_read_view() as reader:
+            return reader.list_projects() if include_counts else reader.list_project_directory()
+
     @router.get('/api/projects')
-    def projects(include_counts: bool = True):
-        if not include_counts:
-            with repository.independent_read_view() as reader:
-                return {'projects': reader.list_project_directory()}
-        return {'projects': repository.list_projects()}
+    async def projects(include_counts: bool = True):
+        rows = await to_thread.run_sync(read_projects, include_counts,
+                                         limiter=statistics_budget if include_counts else None)
+        return {'projects': rows}
 
     # 管理员提交名称、元数据和可选的项目模式，系统生成项目 ID，并用 201 返回创建结果。
     # 模式决定后续如何处理知识：ontology 使用本体约束，discovery 用于发现候选，documents 用于文档检索。
@@ -96,17 +99,24 @@ def install(app, service):
     # 打开工作台时按项目 ID 取单个项目的名称、元数据和创建时间。
     # 查询走独立读视图，可读取已提交的项目资料。不存在的项目由通用错误处理返回 404。
     @router.get('/api/projects/{project_id}')
-    def project(project_id: str):
+    def project(project_id: str, include_has_documents: bool = False):
         with repository.independent_read_view() as reader:
-            return reader.get_project(project_id)
+            result = reader.get_project(project_id)
+            if include_has_documents:
+                result['has_documents'] = reader.project_has_documents(project_id)
+            return result
 
     # 为适用范围的筛选器提供平台、业务和受众三个维度的实际可选值。
     # 查询限定在该项目当前且未删除的记录版本，并提取显式指定的值，避免把历史值和通用规则当成选项。
     # 先确认项目存在，让客户端可区分无可选值的空项目与失效的项目链接。
+    def read_applicability_values(project_id):
+        with repository.independent_read_view() as reader:
+            return reader.distinct_applicability_values(project_id)
+
     @router.get('/api/projects/{project_id}/applicability-values')
-    def applicability_values(project_id: str):
-        repository.get_project(project_id)
-        return repository.distinct_applicability_values(project_id)
+    async def applicability_values(project_id: str):
+        return await to_thread.run_sync(read_applicability_values, project_id,
+                                        limiter=statistics_budget)
 
     # 项目名称编辑框提交新名称，路径继续用原项目 ID，因此已有链接和知识归属仍可沿用。
     # 仓储校验名称并去掉首尾空格，返回更新后的项目资料供界面刷新。

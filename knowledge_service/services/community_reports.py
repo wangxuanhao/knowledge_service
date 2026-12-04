@@ -6,7 +6,7 @@ from itertools import islice
 import json
 import re
 
-from ..core.llm_config import validate_base_url
+from ..core.llm_config import completion_options, validate_base_url
 from ..core.logging import copy_log_context
 from ..core.net import external_client
 
@@ -30,7 +30,7 @@ def _completion_request(messages, config, *, stream):
     return {'url': validate_base_url(config.base_url) + '/chat/completions',
             'headers': {'Authorization': 'Bearer ' + config.api_key},
             'json': {'model': config.model, 'messages': messages, 'stream': stream,
-                     'max_tokens': min(config.max_tokens, 1800)}}
+                     'max_tokens': min(config.max_tokens, 1800), **completion_options(config.model)}}
 
 
 def complete(messages, config):

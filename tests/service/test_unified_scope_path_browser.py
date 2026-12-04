@@ -15,10 +15,13 @@ from test_frontend_retrieval_flow import (
 SCREENSHOT_ROOT = Path(__file__).resolve().parents[2] / '.benchmarks' / 'unified-scope-path-browser'
 
 
-def _open_scope(page):
+def _open_scope(page, *, more=False):
     if not page.locator('#cb-details').evaluate('(element) => element.open'):
         page.click('#scope-toggle')
-    page.wait_for_function("document.getElementById('metadata-facet-summary').textContent.includes('系统字段')")
+    if more:
+        if not page.locator('#scope-extra').evaluate('(element) => element.open'):
+            page.click('#scope-extra > summary')
+        page.wait_for_function("document.getElementById('metadata-facet-summary').textContent.includes('系统字段')")
 
 
 def _capture(page, name):
@@ -65,7 +68,7 @@ def test_unfilled_option_can_be_combined_and_restored_in_shared_scope(workbench)
     for dimension in ('platforms', 'businesses', 'audiences'):
         picker = page.locator('#query-' + dimension)
         picker.locator('summary').click()
-        picker.get_by_role('checkbox', name='未填写', exact=True).check()
+        picker.get_by_role('checkbox', name='待确认', exact=True).check()
         if dimension == 'platforms':
             picker.get_by_role('checkbox', name='京东', exact=True).check()
     page.click('#apply-scope')
@@ -76,7 +79,7 @@ def test_unfilled_option_can_be_combined_and_restored_in_shared_scope(workbench)
     }
     assert page.evaluate('scope().applicability') == expected
     assert page.evaluate("WorkspaceContext.read(current, 'qa').applicability") == expected
-    assert '业务：未填写' in page.locator('#applied-scope-chips').inner_text()
+    assert '业务：待确认' in page.locator('#applied-scope-chips').inner_text()
     page.click('#scope-toggle')
     for dimension in expected:
         assert page.locator(f'#query-{dimension} input[value=""]').is_checked()
@@ -142,7 +145,7 @@ def test_metadata_picker_hides_system_fields_and_keeps_business_fields(workbench
                      'readiness': {'search_ready': True}, 'source_version_id': 'source-1',
                      'applicability': {'platforms': {'mode': 'all'}}},
     }])
-    _open_scope(page)
+    _open_scope(page, more=True)
     page.click('#apply-scope')
     choices = page.locator('#metadata-field-choice option').evaluate_all(
         '(options) => options.map(option => option.value)')
@@ -151,7 +154,7 @@ def test_metadata_picker_hides_system_fields_and_keeps_business_fields(workbench
               'metadata.source_version_id', 'metadata.applicability.platforms.mode']
     assert not any(field in choices for field in hidden)
     assert page.locator('#cb-show-system').count() == 1
-    _open_scope(page)
+    _open_scope(page, more=True)
     page.locator('#cb-details .cb-advanced').evaluate('(element) => {element.open = true;}')
     page.check('#cb-show-system')
     choices = page.locator('#metadata-field-choice option').evaluate_all(
@@ -170,7 +173,7 @@ def test_metadata_picker_hides_system_fields_and_keeps_business_fields(workbench
 
 def test_filter_rows_support_record_choices_manual_ids_and_local_time(workbench):
     page = workbench.page
-    _open_scope(page)
+    _open_scope(page, more=True)
     page.click('#cb-add')
     expiry = page.locator('#cb-rows .cb-row').nth(0)
     expiry.locator('.cb-field').select_option('valid_until')
@@ -235,7 +238,7 @@ def test_graph_path_tool_opens_in_inspector_and_inspects_actual_relation(workben
 
 def test_advanced_json_scope_summary_and_reset_remain_consistent(workbench):
     page = workbench.page
-    _open_scope(page)
+    _open_scope(page, more=True)
     page.locator('#cb-details .cb-advanced').evaluate('(element) => {element.open = true;}')
     filters = {'and': [{'field': 'metadata.title', 'op': 'eq', 'value': '退款规则'}]}
     page.fill('#cb-raw-json', json.dumps(filters, ensure_ascii=False))
@@ -244,7 +247,7 @@ def test_advanced_json_scope_summary_and_reset_remain_consistent(workbench):
     page.click('#apply-scope')
     assert page.evaluate('scope().filters') == filters
     assert '文档标题 等于 退款规则' in page.locator('#applied-scope-chips').inner_text()
-    _open_scope(page)
+    _open_scope(page, more=True)
     page.click('#reset-scope')
     assert page.locator('#filters').input_value() == ''
     assert page.locator('#cb-raw-json').input_value() == ''

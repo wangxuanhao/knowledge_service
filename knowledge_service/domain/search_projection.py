@@ -167,7 +167,21 @@ def text_windows(text, *, size=6000, overlap=400):
         start=end-overlap
 
 
-def build_projections(value, catalog, *, index_version):
+MATERIAL_CONTEXT_CAPABILITY = 'material_incident_contexts_v1'
+SOURCE_CHUNK_VERSION_BATCH_SIZE = 5000
+
+
+def supports_material_incident_contexts(state):
+    return MATERIAL_CONTEXT_CAPABILITY in (state.get('search_capabilities') or ())
+
+
+def build_generation_projections(value, catalog, state):
+    """Use the row contract frozen when this generation was built."""
+    return build_projections(value, catalog, index_version=state['index_version'],
+        material_incident_contexts=supports_material_incident_contexts(state))
+
+
+def build_projections(value, catalog, *, index_version, material_incident_contexts=True):
     """Stream fact windows and correlated source contexts, retaining authority IDs."""
     if not isinstance(value,ProjectionInput) or not isinstance(value.record,dict):
         raise ValueError('投影输入必须包含规范记录')
@@ -176,7 +190,12 @@ def build_projections(value, catalog, *, index_version):
         return
     from .entity_identity import source_qualified
     reference=source_qualified(record)
-    if reference and not value.source_contexts:return
+    contexts = value.source_contexts
+    if not material_incident_contexts:
+        direct = tuple(context for context in contexts if not context.get('support_fact_id'))
+        if not reference or not direct:
+            contexts = direct
+    if reference and not contexts:return
     if record.get('kind')=='attribute':
         actual=record.get('value')
         if actual is None or type(actual) not in (str,bool,int,float,Decimal):
@@ -195,10 +214,15 @@ def build_projections(value, catalog, *, index_version):
         if record['kind']=='chunk' and value.document_label:
             prefix=value.document_label+'\n'
         windows=((0,len(body),body),)
-    count=max(1,len(value.source_contexts))
+    if not reference and contexts and all(context.get('support_fact_id') for context in contexts):
+        # A standalone entity keeps its ordinary vector. Its incident facts
+        # contribute separate rows for searches constrained by source.
+        contexts = (None, *contexts)
+    contexts = contexts or (None,)
+    count=len(contexts)
     if count*len(windows)>20000 or count*sum(len((prefix+text).encode('utf-8'))+1024 for _,_,text in windows)>16*1024*1024:
         raise ValueError('单条事实的来源与文本窗口超过投影预算，请减少单次来源支持或拆分属性正文')
-    for context in value.source_contexts or (None,):
+    for context in contexts:
         source_record=record
         if context is not None:
             if not isinstance(context.get('id'),str) or not context['id'] or type(context.get('version')) is not int or context['version']<1:

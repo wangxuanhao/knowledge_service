@@ -9,6 +9,13 @@ class EntityAttributeReads:
     def __init__(self, repository):
         self.repo = repository
 
+    def _support_where(self, scope, alias):
+        if scope.get('source_material'):
+            return ScopedReads(self.repo)._material_support_where(scope, alias, 's')
+        known, params = ScopedReads._support_known(scope, 's')
+        return (f"s.project_id={alias}.project_id AND s.record_id={alias}.id AND s.invalid_reason IS NULL "
+                f"AND {known} AND {_support_matches_record(alias, 's')}", params)
+
     def value_page(self, project, entity, scope, *, limit, preview_length,
                    predicate=None, focus_record_id=None, after=None):
         sql, params = ScopedReads(self.repo)._qualified(project, scope, kinds=['attribute'], keyset=True)
@@ -33,7 +40,7 @@ class EntityAttributeReads:
                 raise ValueError('无效的属性游标')
             sql += ' AND (r.read_type,r.id,r.version)>(?,?,?)'
             params.extend(after)
-        known, known_params = ScopedReads._support_known(scope, 's')
+        support_where, support_params = self._support_where(scope, 'r')
         # Limit the identifiers first so previews and source counts are evaluated
         # only on the page. Large literals stay in the database until requested.
         rows = self.repo._db.execute('''WITH page AS MATERIALIZED (
@@ -51,10 +58,9 @@ class EntityAttributeReads:
             support.documents,support.assertions FROM page
             JOIN record_versions r ON r.project_id=page.project_id AND r.version_id=page.version_id
             LEFT JOIN LATERAL (SELECT count(DISTINCT s.document_id) documents,count(*) assertions
-                FROM source_context_support s WHERE s.project_id=r.project_id AND s.record_id=r.id
-                AND s.invalid_reason IS NULL AND '''+known+' AND '+_support_matches_record('r','s')+''') support ON TRUE
+                FROM source_context_support s WHERE '''+support_where+''') support ON TRUE
             ORDER BY r.read_type,r.id,r.version''',
-            [*params, limit+1, preview_length, preview_length, *known_params]).fetchall()
+            [*params, limit+1, preview_length, preview_length, *support_params]).fetchall()
         return counts, rows
 
     def record_for_sources(self, project, entity, record_id, scope):
@@ -64,7 +70,7 @@ class EntityAttributeReads:
             [*params, record_id, entity]).fetchone()
 
     def source_page(self, project, record_id, version_id, scope, *, limit, after=None):
-        known, params = ScopedReads._support_known(scope, 's')
+        support_where, params = self._support_where(scope, 'fact')
         return self.repo._db.execute('''SELECT s.id,s.assertion_id,s.document_id,s.document_version_id,
             a.chunk_id,a.start_char,a.end_char,left(a.quote,2000) quote,length(a.quote)>2000 quote_truncated,
             COALESCE(d.payload::jsonb#>>'{metadata,title}',s.document_id,'手工维护') document_title,
@@ -72,6 +78,6 @@ class EntityAttributeReads:
             JOIN assertions a ON a.project_id=s.project_id AND a.id=s.assertion_id
             JOIN record_versions fact ON fact.project_id=s.project_id AND fact.version_id=?
             LEFT JOIN record_versions d ON d.project_id=s.project_id AND d.version_id=s.document_version_id
-            WHERE s.project_id=? AND s.record_id=? AND s.invalid_reason IS NULL AND '''+known+
-            ' AND '+_support_matches_record('fact','s')+' AND s.id>? ORDER BY s.id LIMIT ?',
+            WHERE s.project_id=? AND s.record_id=? AND '''+support_where+
+            ' AND s.id>? ORDER BY s.id LIMIT ?',
             [version_id, project, record_id, *params, after or '', limit+1]).fetchall()

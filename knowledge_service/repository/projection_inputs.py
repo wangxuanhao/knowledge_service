@@ -100,21 +100,25 @@ def _input(row):
 
 
 class ProjectionInputs:
-    def __init__(self, repository):
+    def __init__(self, repository, *, material_incident_contexts=True):
         self.repository = repository
+        self.material_incident_contexts = material_incident_contexts
 
-    @staticmethod
-    def _read(reader, project_id, where, params, limit):
+    def _read(self, reader, project_id, where, params, limit, *, context_batch_size=1000):
         with reader._lock:
             rows = reader._db.execute(_statement(where), [project_id, *params, limit]).fetchall()
-        values=tuple(_input(row) for row in rows)
         from .projection_contexts import ProjectionContexts
-        contexts={}
-        for start in range(0,len(values),1000):
-            batch=values[start:start+1000]
-            contexts.update(ProjectionContexts(reader).collect(project_id,[value.record for value in batch],
-                direct={value.record['id']:list(value.source_contexts) for value in batch}))
-        return tuple(replace(value,source_contexts=tuple(contexts.get(value.record['id'],()))) for value in values)
+        collector = ProjectionContexts(reader)
+        values = tuple(_input(row) for row in rows)
+        hydrated = []
+        for start in range(0, len(values), context_batch_size):
+            batch = values[start:start + context_batch_size]
+            contexts = collector.collect(project_id, [value.record for value in batch],
+                direct={value.record['id']: list(value.source_contexts) for value in batch},
+                material_incident_contexts=self.material_incident_contexts)
+            hydrated.extend(replace(value, source_contexts=tuple(contexts.get(value.record['id'], ())))
+                            for value in batch)
+        return tuple(hydrated)
 
     def collect(self, project_id, record_ids=None, *, version_ids=None, limit=256):
         """Collect exact versions or current IDs, in requested first-ID order.
@@ -153,7 +157,9 @@ class ProjectionInputs:
         if not selected:
             return ()
         with self.repository.independent_read_view() as reader:
-            values = self._read(reader, project_id, 'r.version_id=ANY(?::text[])', [selected], len(selected))
+            # 历史版本可能属于同一记录。批量读取原文，按版本保留各自的来源上下文和查询预算。
+            values = self._read(reader, project_id, 'r.version_id=ANY(?::text[])', [selected], len(selected),
+                                context_batch_size=1)
         # Receipt versions were current when captured. Catchup events remove
         # versions superseded after that snapshot before validation/activation.
         from dataclasses import replace

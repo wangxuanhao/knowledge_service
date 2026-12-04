@@ -251,7 +251,7 @@ def test_community_reports_retry_in_place_and_cite_frozen_sources(tmp_path, monk
                          if key[:4] != (project, scope_key, revision, model)}
 
     vectors = TestVectors()
-    monkeypatch.setattr(app.state.communities, '_vectors', lambda: (encoder, vectors))
+    monkeypatch.setattr(app.state.communities, '_vectors', lambda project: (encoder, vectors))
     project = repo.create_project('project')['id']
     entity = put_entity(repo, project, 'reviewed-entity')
     put_entity(repo, project, 'related-entity')

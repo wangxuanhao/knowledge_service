@@ -89,21 +89,50 @@ def test_pending_sdk_metadata_is_refetched_when_index_finishes_without_sixty_sec
     assert store._client.describe_collection.call_count == 2
 
 
-def test_explicit_build_waits_for_existing_pending_indexes_before_ready():
+def test_existing_pending_indexes_allow_snapshot_and_incremental_writes():
     info, indexes = production_metadata()
     indexes['dense']['state'] = 'InProgress'
-    waited = []
+    indexes['bm25']['state'] = 1
     store = MilvusStore()
     store._client = Mock()
     store._client.has_collection.return_value = True
     store._metadata = Mock(return_value=(info, indexes))
-    def wait(names):
-        waited.extend(names)
-        indexes['dense']['state'] = 'Finished'
-    store._wait_for_indexes = wait
-    store.ensure_collection(project_id='p', index_version=2, catalog=default_catalog())
-    assert waited == ['dense']
+    catalog = default_catalog()
+    store.ensure_collection(project_id='p', index_version=2, catalog=catalog)
+    store._client.delete.return_value = {'delete_count': 1}
+    assert store.delete_records(['r'], project_id='p', index_version=2, catalog=catalog) == 1
+    with pytest.raises(RuntimeError, match='索引.*就绪'):
+        store.check_collection(catalog=catalog)
     store._client.create_index.assert_not_called()
+
+
+@pytest.mark.parametrize(('state', 'message'), [('Failed', 'disk full'), (0, '状态无效')])
+def test_failed_or_unknown_index_state_stops_mutation(state, message):
+    info, indexes = production_metadata()
+    indexes['dense'].update(state=state, index_state_fail_reason='disk full')
+    store = MilvusStore()
+    store._client = Mock()
+    store._metadata = Mock(return_value=(info, indexes))
+    with pytest.raises(RuntimeError, match=message):
+        store.delete_records(['r'], project_id='p', index_version=2, catalog=default_catalog())
+    store._client.delete.assert_not_called()
+
+
+def test_native_snapshot_page_uses_one_rpc_for_256_small_rows():
+    from knowledge_service.domain.search_projection import ProjectionInput, build_projection
+
+    store = MilvusStore(dim=2)
+    store._client = Mock()
+    catalog = default_catalog()
+    info, indexes = production_metadata()
+    field(info, 'embedding')['params']['dim'] = 2
+    store._metadata = Mock(return_value=(info, indexes))
+    rows = [dict(build_projection(ProjectionInput(dict(project_id='p', id=f'r{i}',
+        version_id=f'v{i}', kind='chunk', text='Example', metadata={})), catalog,
+        index_version=2), embedding=[1., 0.]) for i in range(256)]
+    assert store.upsert_rows(rows, project_id='p', index_version=2, catalog=catalog) == 256
+    assert [len(call.args[1]) for call in store._client.upsert.call_args_list] == [256]
+    store._client.flush.assert_not_called()
 
 
 @pytest.mark.parametrize('corrupt', [

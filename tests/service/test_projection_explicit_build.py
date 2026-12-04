@@ -86,6 +86,9 @@ class Database:
             return Rows({0: sum(key[:2] == tuple(params) for key in repo.vector_receipts)})
         if sql.startswith('SELECT count(*) AS receipt_count FROM milvus_projection_receipts'):
             return Rows({'receipt_count': sum(key[:2] == tuple(params) for key in repo.receipt_rows)})
+        if sql.startswith("DELETE FROM artifacts WHERE project_id=? AND kind=? AND payload::jsonb->>'record_id'"):
+            assert params[1].startswith('milvus_encoding_failure:')
+            return Rows()  # This fixture has no isolated encoding failures.
         if sql.startswith('SELECT * FROM milvus_generation_cleanup_outbox'):
             return Rows(rows=[])
         if sql.startswith('INSERT INTO projection_cursors'):
@@ -406,6 +409,26 @@ class ExplicitBuildTests(unittest.TestCase):
         ProjectionWorker(repo, sync_for(repo, adapter), cleanup_handlers={}).audit_project('p')
         self.assertEqual(len(adapter.audited), 1)
 
+    def test_pending_native_index_defers_audit_without_invalidating_live_generation(self):
+        from knowledge_service.integrations.milvus_store import MilvusIndexesPending
+
+        cursor = active_cursor()
+        repo = Repository({('p', 'milvus'): cursor})
+
+        class PendingAudit(Adapter):
+            def validate_count(self, project, state, catalog, *, expected_count):
+                if not self.audited:
+                    self.audited.append('pending')
+                    raise MilvusIndexesPending(['dense'])
+                return super().validate_count(project, state, catalog, expected_count=expected_count)
+
+        adapter = PendingAudit()
+        worker = ProjectionWorker(repo, sync_for(repo, adapter), cleanup_handlers={})
+        worker.audit_project('p')
+        self.assertEqual(cursor['status'], 'ready')
+        worker.audit_project('p')
+        self.assertEqual(len(adapter.audited), 2)
+
     def test_audit_schema_failure_invalidates_only_the_selected_generation(self):
         cursor = active_cursor()
         repo = Repository({('p', 'milvus'): cursor, ('other', 'milvus'): active_cursor()})
@@ -447,13 +470,13 @@ class ExplicitBuildTests(unittest.TestCase):
         encoded, written, created = [], [], []
         class MissingDestination:
             collection_name = COLLECTION
-            def check_collection(self, *, catalog):
+            def check_writable(self, *, catalog):
                 assert catalog.to_dict() == default_catalog().to_dict()
                 raise MilvusSchemaMismatch('shared collection is missing')
             def ensure_collection(self, **kwargs):
                 created.append(kwargs)
             def upsert_rows(self, rows, *, project_id, index_version, catalog):
-                self.check_collection(catalog=catalog)
+                self.check_writable(catalog=catalog)
                 written.extend(rows)
         encoder = SimpleNamespace(identity='test', encode=lambda texts: (
             encoded.extend(texts) or [[1.0] for _ in texts]))

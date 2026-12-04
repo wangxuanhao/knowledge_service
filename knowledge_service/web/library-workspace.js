@@ -44,16 +44,19 @@
     }});
     const initialBatch=get('batch').value;
     const shell=root.WorkspaceDrawers.create({id:'library-workspace-drawer',title:'上传平台规则',
-      description:'关闭可保留草稿，后台批次继续运行。',content:host,dismissOnBackdrop:false,
-      onClose(){if(typeof closeChunkPreview==='function')closeChunkPreview();preparation?.close();state.close();host.classList.add('hidden');root.IngestBatches?.visibilityChanged();notice.textContent='';}});
+      description:'选好文件后，可配置资料字段和处理方式。',content:host,dismissOnBackdrop:false,
+      onClose(){if(typeof closeChunkPreview==='function')closeChunkPreview();preparation?.close();const previous=state.snapshot();state.close();host.classList.add('hidden');root.IngestBatches?.visibilityChanged();notice.textContent='';
+        if(previous.mode==='batches')void root.SourcesView?.refreshProcessing?.(previous.project);}});
     const title=get('library-workspace-drawer-title');
+    const description=get('library-workspace-drawer-description');
     const nav=node('nav','library-workspace-nav');nav.setAttribute('aria-label','资料操作');
     const sections={upload:node('section','library-operation'),batches:node('section','library-operation'),structured:node('section','library-operation')};
     const tabs={};
-    for(const [key,label] of [['upload','上传平台规则'],['batches','处理批次'],['structured','结构化导入']]){
-      tabs[key]=button(label,()=>open(key,{materialCategory:uploadMaterial}),key==='batches'?'secondary':'secondary admin-only');
-      tabs[key].dataset.libraryView=key;nav.append(tabs[key]);
-    }
+    tabs.batches=button('处理批次',()=>open('batches',{materialCategory:uploadMaterial}));
+    tabs.drafts=button('上传草稿与解析',()=>open('upload',{progress:true,materialCategory:uploadMaterial}),'secondary admin-only');
+    tabs.upload=button('上传平台规则',()=>open('upload',{materialCategory:uploadMaterial}),'secondary admin-only');
+    tabs.structured=button('结构化导入',()=>open('structured',{materialCategory:uploadMaterial}),'secondary admin-only');
+    for(const [key,tab] of Object.entries(tabs)){tab.dataset.libraryView=key;nav.append(tab);}
     sections.upload.append(panel);sections.batches.append(batches);
     host.querySelector('.ingest-results-bar').hidden=true;
     structured.open=true;structured.querySelector('summary').hidden=true;sections.structured.append(structured);
@@ -133,10 +136,16 @@
         if(materialCategory)uploadMaterial=materialCategory;
         else if(mode==='upload'&&!progress)uploadMaterial='platform_rule';
         sections.upload.hidden=mode!=='upload';sections.batches.hidden=mode!=='batches';sections.structured.hidden=mode!=='structured';
-        for(const [key,b] of Object.entries(tabs))b.setAttribute('aria-pressed',String(key===mode));
+        tabs.drafts.hidden=!preparation||!root.Auth?.isAdmin?.();
+        tabs.batches.setAttribute('aria-pressed',String(mode==='batches'));
+        tabs.drafts.setAttribute('aria-pressed',String(progress));
         const uploadLabel=uploadMaterial==='regulatory'?'上传监管依据':'上传平台规则';
         tabs.upload.textContent=uploadLabel;
-        title.textContent=progress?'解析进度':{upload:uploadLabel,batches:'处理批次',structured:'结构化记录导入'}[mode];
+        tabs.upload.setAttribute('aria-pressed',String(mode==='upload'&&!progress));
+        tabs.structured.setAttribute('aria-pressed',String(mode==='structured'));
+        title.textContent=mode==='batches'||progress?'处理进度':{upload:uploadLabel,structured:'结构化记录导入'}[mode];
+        if(description)description.textContent=mode==='batches'?'查看上传提交和批量重处理的结果。':progress?
+          '查看提交前的文件解析进度。':mode==='upload'?'选好文件后，可配置资料字段和处理方式。':'';
         context.textContent='当前项目：'+(get('project').selectedOptions?.[0]?.textContent||view.project);
         notice.textContent='';clearTimeout(noticeTimer);host.classList.remove('hidden');shell.open({trigger});if(mode==='upload')setStep(view.step);
         if(preparation){if(mode==='upload')void preparation.open({progress,materialCategory:uploadMaterial});else preparation.close();}
@@ -153,7 +162,7 @@
       return true;
     }
     const controls=get('tab-sources').querySelector('.panel > .row');
-    const batchesButton=button('处理批次',()=>open('batches',{
+    const batchesButton=button('处理进度',()=>open('batches',{
       trigger:batchesButton,materialCategory:root.SourcesView?.materialCategory?.(),
     }));
     controls.append(batchesButton);
@@ -181,8 +190,6 @@
           const view=state.snapshot();
           if(result.batch_id&&view.active&&view.mode==='upload')openBatch({projectId:view.project,batchId:result.batch_id});
         }});
-    const parsingButton=button('解析进度',()=>open('upload',{trigger:parsingButton,progress:true,materialCategory:root.SourcesView?.materialCategory?.()}),'secondary admin-only');
-      controls.append(parsingButton);
       panel.hidden=true;
       // 拖放只在"添加文件"抽屉内生效：资料库页面级的全屏拖放提示、自动切换页签
       // 已按下述结论移除——拖到页面其它位置是浏览器自身的文件拖放行为差异

@@ -8,10 +8,99 @@ const web=name=>fs.readFileSync(path.join(__dirname,'../../knowledge_service/web
 const settle=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
 const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
 
+test('project picker coalesces its directory reads and refreshes on mutation and session changes',async()=>{
+  const env=fixture(),{context,get}=env,reads=[];
+  let token='first',answer=deferred();
+  context.window.Auth={whenReady:async()=>{},scopeCacheOwner:()=>{const owner=token;return ()=>owner===token;}};
+  context.document.getElementById=get;
+  context.fetch=async url=>{reads.push(url);const projects=await answer.promise;return {ok:true,text:async()=>JSON.stringify({projects})};};
+  vm.runInContext(web('app.js'),context);
+
+  const first=vm.runInContext('projects()',context), second=vm.runInContext('projects()',context);
+  await settle();
+  assert.deepEqual(reads,['/api/projects?include_counts=false']);
+  answer.resolve([{id:'p',name:'原项目'}]);
+  await Promise.all([first,second]);
+  await vm.runInContext('projects()',context);
+  assert.equal(reads.length,1);
+  assert.match(get('project').innerHTML,/原项目/);
+
+  answer=deferred();
+  const outdated=vm.runInContext('projects({refresh:true})',context);
+  const outdatedResult=assert.rejects(outdated,/登录状态已变化/);
+  await settle();
+  const previousAnswer=answer;
+  token='second';answer=deferred();
+  const currentDirectory=vm.runInContext('projects()',context);
+  answer.resolve([{id:'q',name:'新项目'}]);
+  await currentDirectory;
+  previousAnswer.resolve([{id:'p',name:'过期项目'}]);
+  await outdatedResult;
+  assert.equal(reads.length,3);
+  assert.match(get('project').innerHTML,/新项目/);
+  assert.doesNotMatch(get('project').innerHTML,/过期项目/);
+});
+
+for(const hasDocuments of [true,false])test('project cards offer entry before stats finish, using the selected project document probe ('+hasDocuments+')',async()=>{
+  const env=fixture(),{context,get}=env,pending=deferred(),opened=[],queries=[];
+  const enter=get('enter-project');enter.dataset.switch='p';
+  const card=get('project-card');card.dataset.projectId='p';
+  const publish=get('project-publication'),counts=get('project-counts');
+  card.querySelector=selector=>selector==='.project-publication'?publish:counts;
+  const root=get('projects-root');
+  root.querySelectorAll=selector=>selector==='[data-switch]'?[enter]:selector==='.project-card'?[card]:[];
+  context.document.getElementById=get;
+  context.Event=class{};
+  context.window.KnowledgeTabs={open:name=>opened.push(name)};
+  get('project').dispatchEvent=()=>{};
+  context.projects=async()=>[{id:'p',name:'先显示的项目'}];
+  context.api=async url=>{queries.push(url);return url==='/api/projects'?pending.promise:{has_documents:hasDocuments};};
+  vm.runInContext(web('projects-view.js'),context);
+
+  const loading=context.window.ProjectsView.refresh();
+  await settle();
+  assert.match(root.innerHTML,/先显示的项目/);
+  assert.match(root.innerHTML,/进入项目/);
+  assert.match(root.innerHTML,/待获取/);
+  const click=enter.onclick;
+  await click();
+  assert.deepEqual(queries,['/api/projects','/api/projects/p?include_has_documents=true']);
+  assert.deepEqual(opened,[hasDocuments?'qa':'sources']);
+  pending.resolve({projects:[{id:'p',counts:{documents:3},ontology_publications:1}]});
+  await loading;await settle();
+  assert.equal(enter.onclick,click,'stats hydration preserves the existing buttons');
+  assert.match(counts.innerHTML,/>3<\/strong>/);
+  assert.match(publish.textContent,/1 个发布快照/);
+});
+
+test('Neo4j verification waits for the overview disclosure and supports manual checks',async()=>{
+  const env=fixture(),{context,get}=env,reads=[],loaders=new Map();
+  const panel=get('storage-panel'),output=get('storage-output'),check=get('storage-check');
+  check.dataset.storage='check';panel.open=false;
+  panel.querySelector=()=>output;panel.querySelectorAll=()=>[check];
+  get('tab-dashboard').appendChild=()=>{};
+  get('project').selectedOptions=[{textContent:'Project'}];
+  context.document.getElementById=get;
+  context.document.createElement=()=>panel;
+  context.window.RuntimeView={on:(name,fn)=>loaders.set(name,fn)};
+  context.api=async url=>{reads.push(url);return {connected:true,database:'neo4j'};};
+  vm.runInContext(web('storage.js'),context);
+  await loaders.get('overview')?.();
+  assert.deepEqual(reads,[]);
+
+  panel.open=true;
+  for(const fn of panel.events.toggle||[])await fn();
+  assert.deepEqual(reads,['/api/storage/neo4j/check','/api/projects/p/storage/neo4j']);
+  assert.match(output.textContent,/连接正常/);
+  await check.onclick();
+  assert.equal(reads.at(-1),'/api/storage/neo4j/check');
+  assert.equal(reads.length,3);
+});
+
 test('project cards stay idle at startup and still load on project page entry',async()=>{
   const env=fixture(),{context,get}=env;
   get('tab-projects').className='hidden';context.window.Auth={whenReady:()=>Promise.resolve()};
-  context.api=async url=>{env.calls.push({url});return {projects:[]};};
+  context.projects=async()=>{env.calls.push({url:'/api/projects?include_counts=false'});return [];};
   vm.runInContext(web('projects-view.js'),context);await settle();assert.equal(env.calls.length,0);
   get('tab-projects').className='';await context.window.ProjectsView.refresh();
   assert.equal(env.calls.length,1);assert.match(get('projects-root').innerHTML,/id="projects-find"/);
@@ -21,10 +110,11 @@ test('project cards show Beijing time to the second and a fallback for missing d
   const env=fixture(),{context,get}=env;
   get('tab-projects').className='hidden';
   context.window.Auth={whenReady:()=>Promise.resolve()};
-  context.api=async()=>({projects:[
+  context.projects=async()=>[
     {id:'p',name:'项目一',created_at:'2026-11-02T06:30:24.524765Z'},
     {id:'q',name:'项目二'},
-  ]});
+  ];
+  context.api=async()=>({projects:[]});
   vm.runInContext(web('projects-view.js'),context);
   get('tab-projects').className='';
   await context.window.ProjectsView.refresh();
@@ -37,7 +127,7 @@ test('project cards show Beijing time to the second and a fallback for missing d
 test('explicit project management refresh waits for authentication without an eager startup read',async()=>{
   const env=fixture(),{context}=env,auth=deferred();
   context.window.Auth={whenReady:()=>auth.promise};
-  context.api=async url=>{env.calls.push({url});return {projects:[]};};
+  context.projects=async()=>{env.calls.push({url:'/api/projects?include_counts=false'});return [];};
   vm.runInContext(web('projects-view.js'),context);
   const loading=context.window.ProjectsView.refresh();await settle();
   assert.equal(env.calls.length,0);
@@ -63,14 +153,16 @@ test('ledger asks for other category totals in one request',async()=>{
 });
 
 test('project settings select the target runtime section before activating its loaders',async()=>{
-  const source=web('projects-view.js'),nodes=new Map(),loads=[];let active='overview';
+  const source=web('projects-view.js'),nodes=new Map(),loads=[],modelSettings=[];let active='overview';
   const get=id=>{if(!nodes.has(id))nodes.set(id,{value:'',focus(){},select(){},dispatchEvent(){}});return nodes.get(id);};
   const runtime={show(view,options={}){active=view;if(options.load!==false)loads.push(view);}};
-  const context=vm.createContext({projectsCache:[{id:'p',name:'Project'}],projects:async()=>{},$:get,Event:class{},
+  const context=vm.createContext({projectsCache:[{id:'p',name:'Project'}],selectProject:id=>{get('project').value=id;},document:{activeElement:get('settings-trigger')},
     openModal:()=>({overlay:{querySelector:selector=>get(selector)},close(){}}),openDelete(){},esc:value=>value,
-    window:{RuntimeView:runtime,KnowledgeTabs:{open(){runtime.show(active);}}}});
+    window:{RuntimeView:runtime,ProjectModelConfig:{open:(...args)=>modelSettings.push(args)},KnowledgeTabs:{open(){runtime.show(active);}}}});
   vm.runInContext(source.slice(source.indexOf('  function openRename('),source.indexOf('  function openDelete(')),context);
-  context.openRename('p');await get('#project-backup').onclick();assert.deepEqual(loads,['snapshots']);
+  context.openRename('p');await get('#project-backup').onclick();assert.deepEqual(loads,['snapshots']);assert.equal(get('project').value,'p');
+  context.openRename('p');get('#project-model-config').onclick();
+  assert.deepEqual(modelSettings,[['p','Project',get('settings-trigger')]]);
 });
 
 function batches({realRuntime=false}={}){
@@ -202,6 +294,21 @@ test('selecting a summary in an open drawer reads details without reloading the 
   assert.equal(env.calls.filter(call=>call.url.includes('/items?')).length,1);
   const stage=env.descendants(env.get('ingest-batches')).find(node=>node.className==='batch-file-stage');
   assert.equal(stage.textContent,'当前阶段：复用已解析切片 · 10%');
+});
+
+test('expanded batch concurrency is summarized by its progress without exposing the editor',async()=>{
+  const env=batches();env.drawer();
+  env.batch.total_items=3;
+  env.batch.requested_concurrency='auto';
+  env.batch.effective_concurrency=4;
+  env.batch.can_configure_concurrency=true;
+  env.context.window.Auth={isAdmin:()=>true};
+  const details=env.api.monitor('p',env.batch);await details.refresh();
+  const overview=details.card.children.find(node=>node.className==='batch-overview');
+  const nodes=env.descendants(overview);
+  assert.ok(nodes.some(node=>node.textContent==='本批并发 自动 · 上限 3 份'));
+  assert.equal(nodes.find(node=>node.textContent==='调整并发')['aria-expanded'],'false');
+  assert.equal(nodes.find(node=>node.className==='batch-capacity-editor').hidden,true);
 });
 
 test('a document link polls its exact file and can return to the full batch',async()=>{

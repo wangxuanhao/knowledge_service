@@ -32,10 +32,14 @@ class GenerationCleanupStore:
             return not self._db.execute('SELECT 1 FROM projects WHERE id=?', (project_id,)).fetchone()
         state = row['rebuild_state']
         state = json.loads(state) if isinstance(state, str) else state
-        current = (state or {}).get('index_version')
-        # Generations are monotone and never reactivate. Protect current,
-        # resumable builds and unrecognized future generations alike.
-        return type(current) is int and index_version < current
+        state = state or {}
+        current = state.get('index_version')
+        serving = (state.get('serving_index') or {}).get('index_version')
+        floor = state.get('index_version_floor') or 0
+        # A model switch can build a newer generation while an earlier one
+        # stays live. An abandoned generation must never be reused.
+        return (type(current) is int and index_version not in {current, serving}
+                and index_version <= max(current, floor))
 
     def claim(self, owner, *, limit=10, lease_seconds=60):
         if not isinstance(owner, str) or not owner.strip():
@@ -75,8 +79,12 @@ class GenerationCleanupStore:
                  event['claim_owner'], event['claim_token']))
             if updated.rowcount != 1:
                 return False
+            scope = (event['project_id'], event['index_version'])
             self._db.execute('DELETE FROM milvus_projection_receipts '
-                'WHERE project_id=? AND index_version=?', (event['project_id'], event['index_version']))
+                'WHERE project_id=? AND index_version=?', scope)
+            self._db.execute('DELETE FROM milvus_vector_receipts '
+                'WHERE project_id=? AND index_version=?', scope)
+            self.projections.encoding_failures.clear_generation(*scope)
             return True
 
     def release(self, event, error):

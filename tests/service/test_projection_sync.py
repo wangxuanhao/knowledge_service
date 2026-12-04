@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -79,7 +81,8 @@ class FakeReceipts:
         self.rows = {key: value for key, value in self.rows.items() if key[:2] != scope}
         self.vector_rows = {key: value for key, value in self.vector_rows.items() if key[:2] != scope}
 
-    def replace_page(self, claimed, rows):
+    def replace_page(self, claimed, rows, failures=()):
+        assert not failures
         assert isinstance(rows, (list, tuple)) and len(rows) <= 512
         project_id, index_version = self._scope(claimed)
         self.seed(project_id, index_version, rows)
@@ -113,6 +116,11 @@ class FakeReceipts:
         return {vector_id: {name: value[name] for name in ('version_id', 'fingerprint')}
                 for vector_id in vector_ids
                 if (value := self.vector_rows.get((project_id, index_version, vector_id))) is not None}
+
+    def vectors_for_records(self, project_id, index_version, record_ids):
+        return {key[2]: {name: value[name] for name in ('version_id', 'fingerprint')}
+                for key, value in self.vector_rows.items()
+                if key[:2] == (project_id, index_version) and value['record_id'] in record_ids}
 
     def pages(self, project_id, index_version, *, batch_size=512):
         rows = {key[2]: value for key, value in self.rows.items()
@@ -156,6 +164,7 @@ class FakeStore:
         self.live_state = {'index_version': 1, 'catalog': default_catalog().to_dict(),
                            'embedding_model': 'test', 'dim': 1, 'phase': 'ready'}
         self.receipts = FakeReceipts(self)
+        self.encoding_failures = SimpleNamespace(vector_count=lambda *_: 0, versions=lambda *_: {})
         self.generation_cleanups = FakeGenerationCleanups()
 
     def bind_claim(self, claimed, project_id, target, schema_version, owner=None):
@@ -192,11 +201,16 @@ class FakeStore:
         self.renewals.append(claimed.token)
         return claimed
 
-    def ack_contiguous(self, claimed, schema_version):
+    def ack_contiguous(self, claimed, schema_version, *, validation_records=None, rejected_vectors=None):
+        assert not rejected_vectors
         self.assert_current(claimed)
         assert schema_version == claimed.schema_version
         if claimed.target == 'milvus':
             self.receipts.apply_events(claimed, claimed.events)
+            if validation_records is not None:
+                state = self.rebuild_state['state']
+                assert state['verified_seq'] == claimed.from_seq - 1
+                state.update(applied_seq=claimed.to_seq, validation_records=list(validation_records))
         self.acks.append(claimed.token)
         return claimed.to_seq
 
@@ -267,6 +281,7 @@ class MemoryMilvus:
 
     def __init__(self):
         self.rows, self.writes, self.deletes, self.retired = {}, [], [], []
+        self.delta_validations = []
 
     def ensure_collection(self, *, project_id, index_version, catalog):
         assert catalog == default_catalog() and len(catalog.column_defs()) == 27
@@ -275,7 +290,7 @@ class MemoryMilvus:
                     column.name for column in catalog.column_defs()}
         return self
 
-    def check_collection(self, *, catalog):
+    def check_writable(self, *, catalog):
         assert catalog == default_catalog()
         return self
 
@@ -285,6 +300,10 @@ class MemoryMilvus:
         self.rows = {key: row for key, row in self.rows.items()
                      if key[:2] != (project_id, index_version) or
                      (record_ids is not None and key[2] not in record_ids)}
+
+    def delete_vectors(self, vector_ids, *, project_id, index_version, catalog):
+        self.rows = {key: row for key, row in self.rows.items()
+                     if key[:2] != (project_id, index_version) or row['vector_id'] not in vector_ids}
 
     def upsert_rows(self, rows, *, project_id, index_version, catalog):
         assert catalog == default_catalog()
@@ -304,6 +323,19 @@ class MemoryMilvus:
             ok = len(actual) == len(page) and actual == expected.lookup_vectors(list(actual)) and ok
         return {'ok': ok and len(rows) == len(expected), 'count': len(rows),
                 'expected_count': len(expected)}
+
+    def validate_projection_records(self, record_ids, expected, *, project_id, index_version, catalog):
+        self.delta_validations.append(tuple(record_ids))
+        actual = self.projection_record_rows(record_ids, project_id=project_id,
+                                            index_version=index_version, catalog=catalog)
+        return {'ok': {key: {name: value[name] for name in ('version_id', 'fingerprint')}
+                       for key, value in actual.items()} == expected}
+
+    def projection_record_rows(self, record_ids, *, project_id, index_version, catalog):
+        rows = [row for key, row in self.rows.items()
+                if key[:2] == (project_id, index_version) and row['record_id'] in record_ids]
+        return {row['vector_id']: {'record_id': row['record_id'], 'version_id': row['version_id'],
+                                   'fingerprint': projection_fingerprint(row)} for row in rows}
 
     def delete_versions(self, project_id, versions):
         self.retired.append((project_id, tuple(versions)))
@@ -500,6 +532,34 @@ def test_cancelled_rebuild_releases_claim_before_catchup_writes():
     assert store.failures == [('resume-token', 'job cancelled')]
 
 
+def test_slow_catchup_embedding_leaves_other_project_delivery_available():
+    class SlowEncoder(Encoder):
+        def encode(self, texts):
+            if 'v-4' in texts:
+                encoding.set()
+                assert finish.wait(5)
+            return super().encode(texts)
+
+    encoding, finish = Event(), Event()
+    adapter = MilvusProjectionAdapter(MemoryMilvus(), encoder=SlowEncoder())
+    catalog = default_catalog()
+    other_event = milvus_event(5)
+    other_event['payload']['_milvus_projection']['row'] = build_projection(
+        snapshot_record('r-5', 'v-5', 'other'), catalog, index_version=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rebuild = pool.submit(adapter.apply_batch, 'project', (milvus_event(4),),
+                              fence='build', index_version=1, catalog=catalog,
+                              lease_is_current=lambda: True)
+        try:
+            assert encoding.wait(5)
+            delivery = pool.submit(adapter.apply, 'other', other_event, fence='delivery',
+                                   index_version=1, catalog=catalog)
+            assert delivery.result(timeout=2)
+        finally:
+            finish.set()
+        assert rebuild.result(timeout=5)
+
+
 def test_rebuild_catchup_stops_after_batched_delete_when_fence_is_lost():
     claim = batch(4, 5, token='catchup-token', build_id='build-1')
     for event in claim.events:
@@ -518,6 +578,58 @@ def test_rebuild_catchup_stops_after_batched_delete_when_fence_is_lost():
     assert len(milvus.writes) == 1
     assert store.acks == []
     assert store.receipts.count('project', 1) == 1
+
+
+def test_milvus_lease_check_does_not_wait_for_ingest_repository_lock(tmp_path):
+    from knowledge_service.repository import Repository
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / 'milvus-lease'
+    writer = Repository(path)
+    authority = Repository(path, bootstrap=False)
+    project = writer.create_project('index')['id']
+    sync = ProjectionSync(writer.projections, {}, schema_version=2, milvus_lease_store=authority.projections)
+    result = writer.projections.begin_rebuild(project, 'milvus', 2, sync.owner, lease_guard=sync._rebuild_lease_guard)
+    claim = result['claim']
+    writer.projections.record_rebuild_progress(claim, 2, {**result['state'], 'phase': 'catchup'})
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with writer._transaction():
+            def verify_while_ingesting():
+                with sync._rebuild_lease_guard(claim, catchup_lease_store=authority.projections) as current:
+                    return current()
+
+            checked = executor.submit(verify_while_ingesting)
+            assert checked.result(timeout=4)
+
+    writer.projections.mark_failed(claim, RuntimeError('stopped'), 2)
+    with pytest.raises(ProjectionLeaseLost):
+        authority.projections.renew_milvus_catchup_claim(claim)
+
+
+def test_batched_milvus_write_checks_full_claim_before_upsert():
+    claim = batch(4, 5, token='catchup-token', build_id='build-1')
+    for event in claim.events:
+        envelope = event['payload']['_milvus_projection']
+        envelope.update(record_id=envelope['row']['record_id'], rows=[envelope['row']])
+    store = FakeStore([claim], watermark=5, rebuild=resumed_build())
+    adapter = FakeAdapter()
+    seed_snapshot(store, adapter)
+    milvus = adapter._store()
+    adapter._fence_is_current = MagicMock(return_value=True)
+
+    def renew_milvus_catchup_claim(owned):
+        store.renew_claim(owned)
+        if milvus.deletes:
+            raise ProjectionLeaseLost('worker was replaced')
+
+    lease_store = SimpleNamespace(renew_milvus_catchup_claim=renew_milvus_catchup_claim)
+    with pytest.raises(ProjectionLeaseLost, match='worker was replaced'):
+        ProjectionSync(store, {'milvus': adapter}, schema_version=2, milvus_lease_store=lease_store).rebuild(
+            'project', 'milvus')
+
+    adapter._fence_is_current.assert_not_called()
+    assert milvus.deletes and len(milvus.writes) == 1
+    assert store.acks == []
 
 
 def test_rollback_window_dual_writes_then_retires_previous_projection():
@@ -617,6 +729,84 @@ def test_activation_resume_reuses_persisted_generation_and_receipts_without_reen
     assert store.generation_cleanups.retired == {('project', 1)}
 
 
+def test_new_writes_during_validation_only_check_affected_records():
+    store = FakeStore([batch(4, token='catchup-token')], watermark=3, rebuild=resumed_build())
+    adapter = FakeAdapter()
+    seed_snapshot(store, adapter)
+    validate = adapter.validate
+
+    def validate_with_new_write(*args, **kwargs):
+        store.watermark = 4
+        return validate(*args, **kwargs)
+
+    with patch.object(adapter, 'validate', side_effect=validate_with_new_write) as full:
+        result = ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild('project', 'milvus')
+
+    assert full.call_count == 1
+    assert result['applied_seq'] == 4
+    assert store.rebuild_state['state']['verified_seq'] == 4
+    assert adapter._store().delta_validations == [('r-4',)]
+
+
+def test_resumed_delta_checks_tombstone_without_reencoding_or_scanning():
+    build = resumed_build('validating', verified_seq=3, validation={'ok': True})
+    build['state'].update(applied_seq=4, validation_records=['snapshot'])
+    store = FakeStore(watermark=4, rebuild=build)
+    adapter = FakeAdapter()
+    row = seed_snapshot(store, adapter)
+    tombstone = batch(4, token='resume-token', build_id='build-1')
+    event = tombstone.events[0]
+    event['operation'] = 'tombstone'
+    event['payload']['_milvus_projection'].update(record_id=row['record_id'], row=None)
+    store.bind_claim(tombstone, 'project', 'milvus', 2)
+    store.receipts.apply_events(tombstone, [event])
+
+    coordinator = ProjectionSync(store, {'milvus': adapter}, schema_version=2)
+    with pytest.raises(RuntimeError, match='增量对账'):
+        coordinator.rebuild('project', 'milvus')
+    assert store.active_index_version == 0
+
+    adapter._store().delete_records([row['record_id']], project_id='project', index_version=1,
+                                    catalog=default_catalog())
+    result = coordinator.rebuild('project', 'milvus')
+    assert result['applied_seq'] == 4 and result['indexed'] == 0
+    assert adapter._encoder.encoded == [] and 'validate' not in adapter.phases
+    assert adapter._store().delta_validations == [('snapshot',), ('snapshot',)]
+
+
+def test_snapshot_loading_resumes_after_confirmed_prefix():
+    resumed = resumed_build('snapshot_loading')
+    first, second = snapshot_record(), snapshot_record('next', 'next-v')
+    resumed['records'] = [first, second]
+    store, adapter = FakeStore(watermark=3, rebuild=resumed), FakeAdapter()
+    seed_snapshot(store, adapter, index_version=1)
+
+    result = ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild('project', 'milvus')
+
+    assert adapter._store().deletes == [] and store.receipts.resets == []
+    assert adapter._encoder.encoded == ['next-v']
+    assert store.receipts.pages_written == [('resume-token', 1)]
+    assert result['index_version'] == 1 and result['indexed'] == 2
+
+
+def test_pending_native_indexes_wait_before_publication_without_replaying_snapshot():
+    from knowledge_service.integrations.milvus_store import MilvusIndexesPending
+
+    store = FakeStore(watermark=3, rebuild=resumed_build('validating'))
+    adapter = FakeAdapter()
+    seed_snapshot(store, adapter)
+    progress = []
+    with (patch.object(adapter, 'validate', side_effect=[MilvusIndexesPending(['dense']), {'ok': True}]) as validate,
+          patch('knowledge_service.services.projection_sync.sleep')):
+        result = ProjectionSync(store, {'milvus': adapter}, schema_version=2).rebuild(
+            'project', 'milvus', progress=lambda stage, percent: progress.append((stage, percent)))
+
+    assert validate.call_count == 2 and store.failures == []
+    assert any('等待 Milvus' in stage and 'dense' in stage for stage, _ in progress)
+    assert adapter._encoder.encoded == [] and adapter._store().deletes == []
+    assert store.activated_tokens == ['resume-token'] and result['index_version'] == 1
+
+
 def test_maintenance_retires_expired_previous_for_idle_projects():
     store = FakeStore()
     store.expired = [('project', 'neo4j', 'old-live')]
@@ -675,6 +865,7 @@ class ProjectionTargetSchemaTests(unittest.TestCase):
                     OntologySync=MagicMock(), _build_milvus_store=MagicMock(return_value=MemoryMilvus()),
                     Neo4jProjectionAdapter=MagicMock(return_value=graph), install_neo4j=install_graph,
                     ProjectionSync=configure), \
+                patch('knowledge_service.services.model_profiles.ModelProfiles'), \
                 patch('knowledge_service.core.security.resolve_jwt_secret', return_value=('test', False)):
             with self.assertRaises(AssemblyComplete):
                 api.create_app('unused-pure-test-dsn', encoder=service.encoder, auth_disabled=True)
@@ -682,6 +873,8 @@ class ProjectionTargetSchemaTests(unittest.TestCase):
         sync, = configured
         # Use a deterministic encoder/store while exercising the assembled sync
         # and real Milvus adapter delivery, including its receipt acknowledgement.
+        self.assertIs(sync.embedding_models, service.embedding_models)
+        sync.embedding_models = None
         sync.adapters['milvus'] = FakeAdapter()
         worker = ProjectionWorker(SimpleNamespace(), sync, cleanup_handlers={}, max_batches_per_project=1)
         self.assertEqual(worker.drain_project('project'), 2)

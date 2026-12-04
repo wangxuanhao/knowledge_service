@@ -647,7 +647,7 @@
       const dragged = press?.dragged;
       press = null;
       if (!dragged || event.detail === 0 ||
-          !event.target.closest('.om-hierarchy-directory > summary, [data-tree-toggle], [data-sel], .om-catalog-item')) return;
+          !event.target.closest('.om-hierarchy-directory > summary, #om-hierarchy-results > summary, [data-tree-toggle], [data-sel], .om-catalog-item')) return;
       event.preventDefault();
       event.stopPropagation();
     }, true);
@@ -666,8 +666,12 @@
   }
   function render() {
     const el = root(); if (!el) return;
+    const viewChanged = !built || el.getAttribute?.('data-ontology-view') !== S.view;
     if (!built) { buildSkeleton(el); built = true; }
     el.setAttribute?.('data-ontology-view',S.view);
+    if(viewChanged&&S.view==='hierarchy'){
+      const directory=el.querySelector?.('.om-hierarchy-directory');if(directory)directory.open=true;
+    }
     el.querySelectorAll('[data-om-view]').forEach(button=>{
       const chosen=button.dataset.omView===S.view;
       button.classList.toggle('on',chosen);button.setAttribute?.('aria-pressed',String(chosen));
@@ -800,7 +804,8 @@
             <div class="om-directory-content" id="om-directory-content">
             <section id="om-candidate-tasks" class="om-candidate-tasks" aria-label="候选与草案待办" aria-live="polite"></section>
             <div id="om-catalog-host"></div>
-            <details class="om-hierarchy-directory"><summary>继承导航</summary><div id="om-side" aria-label="本体三维清单"></div></details>
+            <details class="om-hierarchy-directory"><summary>继承导航</summary><div id="om-side"></div></details>
+            <details class="om-catalog-governance" id="om-hierarchy-results" hidden><summary>关系与属性</summary><div class="om-hierarchy-result-list"></div></details>
             </div>
           </div>
           <div class="om-stage"><div class="om-cards-host" id="om-cards-host"></div><div class="om-canvas-host" id="om-canvas-host" hidden></div></div>
@@ -850,7 +855,6 @@
     el.querySelectorAll('[data-om-view]').forEach(btn => btn.addEventListener('click', () => {
       S.view = btn.dataset.omView;
       emit('view:changed', { view: S.view });
-      if(S.view==='hierarchy'){const directory=el.querySelector?.('.om-hierarchy-directory');if(directory)directory.open=true;}
       if(display)display.disabled=S.view==='cards';
       render();
     }));
@@ -865,22 +869,81 @@
     });
     // 装配子模块（各挂自己那一块 DOM）
     const ctx = window.OntologyModel;
-    if(window.OntologyCatalog)window.OntologyCatalog.mount(document.getElementById('om-catalog-host'),document.getElementById('om-cards-host'),ctx);
+    if(window.OntologyCatalog)window.OntologyCatalog.mount(document.getElementById('om-catalog-host'),document.getElementById('om-cards-host'),ctx,()=>renderDirectory(true));
     if (window.OntologyPanel) window.OntologyPanel.mount(
       document.getElementById('om-detail-host'), document.getElementById('om-actions-host'), ctx);
     window.OntologyWorkspace?.mount(ctx);
     window.ProjectVectorIndex?.mount(document.getElementById('om-vector-index-state'));
   }
 
-  // 左栏三维清单（类 / 关系 / 属性）。点谁 = 选中谁（唯一入口 select）。
+  function renderDirectory(reveal=false) {
+    const host = document.getElementById('om-side'); if (!host) return;
+    const hierarchy = S.view === 'hierarchy';
+    const options = hierarchy ? window.OntologyCatalog?.filters?.() : null;
+    const query = options?.query.trim() || '';
+    const activeOnly = options?.activeOnly ?? true;
+    const directory = host.parentElement;
+    if(directory){
+      directory.hidden=options?.kind==='relation'||options?.kind==='attribute';
+      if(reveal&&!directory.hidden)directory.open=true;
+      if(directory.hidden){host.innerHTML='';return;}
+    }
+    if (!S.summary) { host.innerHTML = renderEmptyState(); return; }
+    const classes = (S.summary.classes || []).filter(c => !activeOnly || c.active !== false);
+    const row = (it, chip) => `<li class="${it.id === S.selected ? 'sel' : ''}" data-sel="${escHtml(it.id)}">
+        <span class="om-chip ${chip}"></span>${escHtml(label(it))}</li>`;
+    // 导航树保留多父类引用；展开状态是纯视图状态，不写回本体。
+    const classTree = () => {
+      if(window.OntologyCatalog?.hierarchyRows){
+        return window.OntologyCatalog.hierarchyRows(S.summary,{collapsed:collapsedBranches,query,activeOnly}).map(c=>{
+          const selected=c.id===S.selected;
+          const canToggle=!query&&c.childCount&&!c.reference;
+          return `<li role="treeitem" aria-level="${c.depth+1}"${c.childCount&&!c.reference?` aria-expanded="${c.expanded}"`:''} class="om-tree-row ${selected?'sel':''}" style="--tree-depth:${c.depth}">
+          <div class="om-tree-line">${canToggle?`<button type="button" class="om-tree-toggle" data-tree-toggle="${escHtml(c.id)}" aria-label="${c.expanded?'折叠':'展开'}${escHtml(label(c))}" aria-expanded="${c.expanded}"></button>`:'<span class="om-tree-spacer"></span>'}
+          <button type="button" class="om-tree-select" data-sel="${escHtml(c.id)}" title="${escHtml(c.id)}" aria-pressed="${selected}"><span class="om-chip cls"></span>${escHtml(label(c))}${c.active===false?'<small>已停用</small>':''}${c.reference?`<small>${c.cycle?'循环引用':'多父类引用'}</small>`:''}${canToggle?`<small class="om-tree-count" title="${c.childCount} 个直属子类 · ${c.descendantCount} 个后代">${c.childCount}</small>`:''}</button></div>${c.externalParents.length?`<small class="om-tree-external">${c.externalParents.length} 个外部父类</small>`:''}</li>`;
+        }).join('');
+      }
+      return classes.map(c=>row(c,'cls')).join('');
+    };
+    let definitions = '';
+    if(!hierarchy){
+      const rels = (S.summary.relations || []).filter(r => r.active !== false);
+      const attrs = (S.summary.attributes || []).filter(a => a.active !== false);
+      definitions = `
+        <h4 class="rel"><i class="om-dot"></i>关系类型 · ${rels.length}</h4>
+        <ul>${rels.map(r => row(r, 'rel')).join('') || '<li class="om-none">（还没有关系）</li>'}</ul>
+        <h4 class="attr"><i class="om-dot"></i>属性类型 · ${attrs.length}</h4>
+        <ul>${attrs.map(a => `<li class="${a.id === S.selected ? 'sel' : ''}" data-sel="${escHtml(a.id)}">
+          <span class="om-chip attr"></span>${escHtml(label(a))}
+          <span class="om-dtype">${escHtml(dtypeOf(a) || '?')}</span></li>`).join('') || '<li class="om-none">（还没有属性）</li>'}</ul>`;
+    }
+    host.innerHTML = `
+      <h4><i class="om-dot"></i>${hierarchy?'实体类型':'本体类型'} · ${classes.length}</h4>
+      <ul class="om-tree" role="tree" aria-label="实体类继承导航">${classTree() || `<li class="om-none">${query?'未找到匹配的实体类型':'（还没有类）'}</li>`}</ul>
+      ${definitions}`;
+    host.querySelectorAll('[data-tree-toggle]').forEach(button=>button.addEventListener('click',event=>{
+      event.stopPropagation();
+      const id=button.dataset.treeToggle;
+      const hadFocus=document.activeElement===button;
+      if(collapsedBranches.has(id))collapsedBranches.delete(id);else collapsedBranches.add(id);
+      renderDirectory();
+      if(hadFocus){
+        const replacement=Array.from(host.querySelectorAll('[data-tree-toggle]')).find(node=>node.dataset.treeToggle===id);
+        replacement?.focus({preventScroll:true});
+      }
+    }));
+    host.querySelectorAll('[data-sel]').forEach(li => li.addEventListener('click', (e) => {
+      e.stopPropagation();
+      select(li.dataset.sel);
+    }));
+  }
+
   function renderSidebar() {
     renderCandidateTasks();
-    const host = document.getElementById('om-side'); if (!host) return;
-    if (!S.summary) {
-      host.innerHTML = renderEmptyState();
-      // 顶栏版本徽标不能停在占位「当前本体 v?」：没本体就说清"尚未发布"，别留个 v?。
-      const ver = document.getElementById('om-version');
-      if (ver) {
+    renderDirectory();
+    const ver = document.getElementById('om-version');
+    if(!S.summary){
+      if(ver){
         ver.textContent = S.loading ? '正在加载本体与草案…' : S.discovery && S.discovery.published === false
           ? '尚未发布本体' : (S.error || '等待读取本体状态');
         ver.classList.toggle('is-draft', false);
@@ -888,46 +951,6 @@
       }
       return;
     }
-    const classes = (S.summary.classes || []).filter(c => c.active !== false);
-    const rels = (S.summary.relations || []).filter(r => r.active !== false);
-    const attrs = (S.summary.attributes || []).filter(a => a.active !== false);
-    const row = (it, chip) => `<li class="${it.id === S.selected ? 'sel' : ''}" data-sel="${escHtml(it.id)}">
-        <span class="om-chip ${chip}"></span>${escHtml(label(it))}</li>`;
-    // 导航树保留多父类引用；展开状态是纯视图状态，不写回本体。
-    const classTree = () => {
-      if(window.OntologyCatalog?.hierarchyRows){
-        return window.OntologyCatalog.hierarchyRows(S.summary,{collapsed:collapsedBranches}).map(c=>`<li role="treeitem" aria-level="${c.depth+1}"${c.childCount&&!c.reference?` aria-expanded="${c.expanded}"`:''} class="om-tree-row ${c.id===S.selected?'sel':''}" style="--tree-depth:${c.depth}">
-          <div class="om-tree-line">${c.childCount&&!c.reference?`<button type="button" class="om-tree-toggle" data-tree-toggle="${escHtml(c.id)}" aria-label="${c.expanded?'折叠':'展开'}${escHtml(label(c))}" aria-expanded="${c.expanded}"></button>`:'<span class="om-tree-spacer"></span>'}
-          <button type="button" class="om-tree-select" data-sel="${escHtml(c.id)}" title="${escHtml(c.id)}"><span class="om-chip cls"></span>${escHtml(label(c))}${c.reference?`<small>${c.cycle?'循环引用':'多父类引用'}</small>`:''}${c.childCount&&!c.reference?`<small class="om-tree-count" title="${c.childCount} 个直属子类 · ${c.descendantCount} 个后代">${c.childCount}</small>`:''}</button></div>${c.externalParents.length?`<small class="om-tree-external">${c.externalParents.length} 个外部父类</small>`:''}</li>`).join('');
-      }
-      return classes.map(c=>row(c,'cls')).join('');
-    };
-    host.innerHTML = `
-      <h4><i class="om-dot"></i>本体类型 · ${classes.length}</h4>
-      <ul class="om-tree" role="tree" aria-label="实体类继承导航">${classTree() || '<li class="om-none">（还没有类）</li>'}</ul>
-      <h4 class="rel"><i class="om-dot"></i>关系类型 · ${rels.length}</h4>
-      <ul>${rels.map(r => row(r, 'rel')).join('') || '<li class="om-none">（还没有关系）</li>'}</ul>
-      <h4 class="attr"><i class="om-dot"></i>属性类型 · ${attrs.length}</h4>
-      <ul>${attrs.map(a => `<li class="${a.id === S.selected ? 'sel' : ''}" data-sel="${escHtml(a.id)}">
-          <span class="om-chip attr"></span>${escHtml(label(a))}
-          <span class="om-dtype">${escHtml(dtypeOf(a) || '?')}</span></li>`).join('') || '<li class="om-none">（还没有属性）</li>'}</ul>
-      `;
-    host.querySelectorAll('[data-tree-toggle]').forEach(button=>button.addEventListener('click',event=>{
-      event.stopPropagation();
-      const id=button.dataset.treeToggle;
-      const hadFocus=document.activeElement===button;
-      if(collapsedBranches.has(id))collapsedBranches.delete(id);else collapsedBranches.add(id);
-      renderSidebar();
-      if(hadFocus){
-        const replacement=Array.from(host.querySelectorAll('[data-tree-toggle]')).find(node=>node.dataset.treeToggle===id);
-        replacement?.focus({preventScroll:true});
-      }
-    }));
-    host.querySelectorAll('[data-sel]').forEach(li => li.addEventListener('click', (e) => {
-      e.stopPropagation(); // 树是嵌套 li：阻止子类点击冒泡到父类，否则点到子类却选中父类
-      select(li.dataset.sel);
-    }));
-    const ver = document.getElementById('om-version');
     if (ver) {
       // 必须一眼看出"现在画的是什么、算不算数"：用户改完看不见变化时，
       // 第一件事就是分不清屏幕上的东西算不算数（这是 P1 前的真实困惑来源）。

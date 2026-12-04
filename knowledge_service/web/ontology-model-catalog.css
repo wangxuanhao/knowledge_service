@@ -4,7 +4,7 @@
 #tab-ontology-model.ontology-model .om-catalog-active{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--om-muted)}
 #tab-ontology-model.ontology-model .om-catalog-active input{width:14px;height:14px;margin:0;accent-color:var(--om-teal)}
 #tab-ontology-model.ontology-model .om-catalog-count{font-size:10px;color:var(--om-muted);line-height:1.6;margin:10px 0}
-#tab-ontology-model.ontology-model .om-catalog-list{display:flex;flex-direction:column;gap:3px;max-height:300px;overflow:auto;scrollbar-width:thin}
+#tab-ontology-model.ontology-model :is(.om-catalog-list,.om-hierarchy-result-list){display:flex;flex-direction:column;gap:3px;max-height:300px;overflow:auto;scrollbar-width:thin}
 #tab-ontology-model.ontology-model .om-catalog-item{display:block;text-align:left;background:none;border:1px solid transparent;border-bottom-color:#e5ebe5;border-radius:4px;color:#365b45;padding:10px 7px;overflow-wrap:anywhere;cursor:pointer;font-size:12px;box-shadow:none;font-weight:400}
 #tab-ontology-model.ontology-model .om-catalog-item small{display:block;font-size:10px;color:#879884;margin-top:4px}
 #tab-ontology-model.ontology-model .om-catalog-item:hover{background:#f0f6ed}
@@ -16,7 +16,7 @@
 #tab-ontology-model.ontology-model .om-catalog-empty{padding:20px;color:var(--om-muted);font-size:12px}
 #tab-ontology-model.ontology-model .om-hierarchy-directory{border-top:1px solid var(--om-line);margin-top:17px;padding-top:12px;font-size:12px}
 #tab-ontology-model.ontology-model .om-hierarchy-directory>summary{cursor:pointer;color:#58705e;font-size:11px;line-height:1.7}
-#tab-ontology-model.ontology-model[data-ontology-view="hierarchy"] .om-catalog-list{display:none}
+#tab-ontology-model.ontology-model[data-ontology-view="hierarchy"] #om-catalog-host>.om-catalog-list{display:none}
 #tab-ontology-model.ontology-model .om-stage{min-width:0;flex:1;position:relative;display:flex;overflow:hidden}
 #tab-ontology-model.ontology-model .om-cards-host{padding:18px;overflow:auto;min-width:0;flex:1;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr));grid-auto-rows:max-content;align-content:start;gap:14px;background:#f8fbf6}
 #tab-ontology-model.ontology-model .om-cards-host[hidden],#tab-ontology-model.ontology-model .om-canvas-host[hidden]{display:none!important}
@@ -79,4 +79,4 @@
 .om-source-query textarea{width:100%;background:#f7faf7;color:#42695c;border:1px solid #d3dfd4;padding:10px;font:13px/1.6 Consolas,monospace}
 .om-source-query pre{max-height:280px;overflow:auto}
 @media(max-width:900px){#tab-ontology-model.ontology-model .om-cards-host{padding:12px;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr))}}
-@media(max-width:650px){#tab-ontology-model.ontology-model .om-catalog-list{max-height:140px}#tab-ontology-model.ontology-model .om-cards-host{grid-template-columns:minmax(0,1fr)}#tab-ontology-model.ontology-model .om-catalog-tools{margin-bottom:5px}}
+@media(max-width:650px){#tab-ontology-model.ontology-model :is(.om-catalog-list,.om-hierarchy-result-list){max-height:140px}#tab-ontology-model.ontology-model .om-cards-host{grid-template-columns:minmax(0,1fr)}#tab-ontology-model.ontology-model .om-catalog-tools{margin-bottom:5px}}

@@ -94,7 +94,10 @@ function editor(){
   const store=workspace.createStore(),controls=new Map();
   const get=id=>{if(!controls.has(id))controls.set(id,{id,value:'',checked:false,hidden:false,disabled:false,open:false,children:[],
     listeners:{},classList:{toggle(){}},addEventListener(type,fn){this.listeners[type]=fn;},setAttribute(){},focus(){},prepend(){},replaceChildren(){this.children=[];},append(node){this.children.push(node);}});return controls.get(id);};
-  const context={store,createLookup:workspace.createLookup,get page(){return page;},isContentPage:workspace.isContentPage,read:p=>store.read(p,page),register:value=>{bridge=value;value.restore();}};
+  const context={store,createLookup:workspace.createLookup,get page(){return page;},isContentPage:workspace.isContentPage,
+    read:p=>store.read(p,page),material:(p,name=page)=>store.read(p,name).material,sourceCategory:()=> 'platform_rule',
+    edit(p,value){store.edit(p,page,value);store.apply(p,page);},resetApplied:p=>store.reset(p,page),
+    register:value=>{bridge=value;value.restore();}};
   const environment={window:{DisplayTime:require(path.join(web,'display-time.js')),WorkspaceContext:context,TemporalScope:temporal,ScopeFields:fields,KnowledgeTabs:{open:value=>{page=value;bridge.restore();}},
     ApplicabilityUI:{readQueryScope:()=>({applicability:{platforms:{mode:'specific',values:['平台甲']}}})}},
     document:{getElementById:get,createElement:()=>({setAttribute(){}}),addEventListener(){},dispatchEvent(){}},
