@@ -427,9 +427,9 @@
       if(pending){hint.textContent='正在检查服务支持的抽取方式…';return;}
       if(!capabilities){hint.textContent=capabilities===null?'当前服务版本只支持逐片抽取。':'暂时无法读取抽取设置，本次可使用现有切片。';return;}
       hint.textContent=adaptive
-        ?'短文可整篇抽取，长文按窗口处理。留空用 '+capabilities.default_window_tokens.toLocaleString()+'。'+
-          (capabilities.tokenCounting?'DSV4 新批次可按模型 Token 计数，接口不支持时按 UTF-8 字节保守估算。':'上限按 UTF-8 字节估算。')+
-          '正文窗口受模型可用输入预算的 80% 约束。'
+        ?'短文整篇抽取，长文分段抽取。留空时使用默认上限 '+capabilities.default_window_tokens.toLocaleString('zh-CN')+'。'+
+          (capabilities.tokenCounting?'优先按模型的 Token 数计算，必要时按 UTF-8 字节估算。':'按 UTF-8 字节估算。')+
+          '实际窗口还受模型输入容量限制。'
         :'沿用资料当前的切片粒度。两种方式都可从知识记录回查原文。';
     }
     function sync(){

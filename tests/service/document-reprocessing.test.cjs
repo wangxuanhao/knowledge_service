@@ -16,7 +16,7 @@ async function openReprocessing(env){
 const adaptiveCapabilities={discovery_context:{default_window_tokens:18000,min_window_tokens:1024,max_window_tokens:262144}};
 
 test('bulk discovery selects and validates the adaptive window before submitting',async()=>{
-  const env=setup({ingestCapabilities:{...adaptiveCapabilities,bulk_reprocessing_concurrency:true,
+  const env=setup({ingestCapabilities:{...adaptiveCapabilities,discovery_token_counting:true,bulk_reprocessing_concurrency:true,
     concurrency_choices:['auto',1,2,4,8],server_concurrency_limit:4}});await settle();
   await env.get('source-batch-select').click();
   const all=env.get('source-batch-all');all.checked=true;await all.dispatch('change');
@@ -29,6 +29,9 @@ test('bulk discovery selects and validates the adaptive window before submitting
   assert.equal(budget.disabled,true);
   mode.value='adaptive';await mode.dispatch('change');
   assert.equal(budget.placeholder,'18000');
+  const hint=env.get('source-batch-extraction-hint').textContent;
+  assert.match(hint,/优先按模型的 Token 数计算/);
+  assert.doesNotMatch(hint,/DSV4/);
   budget.value='100';await env.get('source-batch-submit').click();
   assert.equal(env.requests.length,0);
   assert.equal(budget.getAttribute('aria-invalid'),'true');
@@ -46,6 +49,7 @@ test('single document can test adaptive discovery and old servers withhold its o
   mode.value='discovery';await mode.dispatch('change');await settle();
   const context=env.get('source-reprocess-extraction-context');
   context.value='adaptive';await context.dispatch('change');
+  assert.match(env.get('source-reprocess-extraction-hint').textContent,/按 UTF-8 字节估算/);
   const pending=panel.querySelector('button').click();await settle();
   assert.equal(env.requests[0].body.extraction_context,'adaptive');
   assert.equal(env.requests[0].body.extraction_window_tokens,undefined);
