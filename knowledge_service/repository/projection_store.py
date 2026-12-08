@@ -994,7 +994,8 @@ class ProjectionStore:
     def published_search_index(self, project_id, schema_version):
         return self.search_index(project_id, schema_version, allow_pending=True)
 
-    def confirm_published_search_rows(self, project_id, schema_version, index, rows, *, require_vector=False):
+    def confirm_published_search_rows(self, project_id, schema_version, index, rows, *,
+                                      require_vector=False, pending_coverage=None):
         """Fence results against the published generation and each record's changes."""
         with self.repository.independent_read_view() as reader:
             store = reader.projections
@@ -1006,6 +1007,8 @@ class ProjectionStore:
                 raise RuntimeError('检索期间项目索引已变化，请稍后重试')
             same_ready_snapshot = (not index['index_pending'] and not current['index_pending']
                                    and current['watermark'] == applied)
+            if pending_coverage is not None and not same_ready_snapshot:
+                pending_coverage.update(applied_seq=applied, watermark=current['watermark'])
             if not rows or same_ready_snapshot:
                 return rows
             keys = [(row.get('record_id') or row.get('id'), row.get('version_id'), row.get('vector_id'))

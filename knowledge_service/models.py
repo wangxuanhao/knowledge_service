@@ -230,6 +230,8 @@ class IngestSettings(Request):
     # ontology 使用已发布的类型规则抽取，discovery 提出可审核的候选，documents 以资料及切片检索为目标。
     # 调用方可先建资料索引，日后再对固定来源重新处理。
     extraction_mode: Literal['ontology','discovery','documents'] = 'ontology'
+    extraction_context: Literal['chunks', 'adaptive'] = 'chunks'
+    extraction_window_tokens: int | None = Field(default=None, strict=True, ge=1024, le=262144)
     # 属性抽取允许为实体收集文字、数值等属性候选。按实体和整份资料设置独立上限，避免长文或高频提及造成候选膨胀。
     extract_attributes: bool = False
     attribute_max_per_entity: int = Field(default=50, ge=1, le=500)
@@ -249,6 +251,10 @@ class IngestSettings(Request):
 
     @model_validator(mode='after')
     def check_chunk_settings(self):
+        if self.extraction_context == 'adaptive' and self.extraction_mode != 'discovery':
+            raise ValueError('按文档抽取目前仅支持开放发现')
+        if self.extraction_window_tokens is not None and self.extraction_context != 'adaptive':
+            raise ValueError('抽取窗口预算只适用于按文档抽取')
         # 重叠必须小于最大切片长度，否则按窗口向前移动时无法推进，也会使后续片段高度重复。
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError('重叠长度必须小于切片长度')
@@ -315,7 +321,7 @@ class IngestCapabilities(BaseModel):
     max_batch_bytes: int
     concurrency_choices: list[str | int]
     server_concurrency_limit: int
-    llm_concurrency_limit: int
+    llm_concurrency_limit: int | None
     ocr_concurrency_limit: int
     ocr_available: bool
     ocr_languages: list[str]

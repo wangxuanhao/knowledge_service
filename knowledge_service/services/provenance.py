@@ -305,6 +305,11 @@ class ProvenanceService:
                                       and re.fullmatch(r'[A-Z][0-9]+', value)]
                 if isinstance(invalid, list) else [],
             }
+            corrections = eligibility_audit.get('scope_corrections')
+            if isinstance(corrections, list):
+                completed['eligibility_audit']['scope_corrections'] = [
+                    value for value in corrections[:100]
+                    if isinstance(value, str) and value in offered]
         self.repository.complete_provenance_activity(project_id, answer_id, completed, edges=edges)
 
     def fail_activity(self, project_id, activity_id, status, public_error):

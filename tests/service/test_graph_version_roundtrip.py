@@ -31,7 +31,7 @@ def test_graph_edit_revision_and_ontology_match_ledger_and_history(workbench, re
     assert page.evaluate('window.Auth.user().id') == editor['id']
     project = page.evaluate('''async () => {
       const created=await api('/api/projects',{name:'双版本编辑验证',use_default_ontology:false});
-      await projects();return created.id;
+      await projects({refresh:true});return created.id;
     }''')
     page.select_option('#project', project)
     page.wait_for_function('id => current===id', arg=project)

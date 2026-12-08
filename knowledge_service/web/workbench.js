@@ -1294,17 +1294,19 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
         };});
     turn.append(block);
   }
-  function showIndexNotice(message){
+  function showIndexNotice(message,{repair=true}={}){
     const notice=$c('qa-notice'),text=$c('qa-notice-text'),button=$c('qa-build');
     const admin=window.Auth?.isAdmin?.()===true;
-    if(button)button.hidden=!admin;
+    if(button)button.hidden=!repair||!admin;
     if(notice&&text){
-      text.textContent=message+(admin?'':' 需要项目管理员修复索引；请联系管理员，修复后重试提问。');
+      text.textContent=message+(repair&&!admin?' 需要项目管理员修复索引；请联系管理员，修复后重试提问。':'');
       notice.hidden=false;
     }
   }
-  function addFailure(turn,message,replay){
-    if(/Milvus|语义|索引|维度/.test(message))showIndexNotice(message);
+  function addFailure(turn,message,replay,indexState){
+    if(indexState==='catching_up'||message.includes('索引正在追平')){
+      showIndexNotice('索引正在同步，请在同步完成后重试提问。',{repair:false});
+    }else if(/Milvus|语义|索引|维度/.test(message))showIndexNotice(message);
     turn.dataset.state='error';
     const box=document.createElement('div');box.className='qa-error';box.setAttribute('role','alert');
     const text=document.createElement('span');text.className='qa-error-text';text.textContent='回答失败：'+message;
@@ -1365,7 +1367,11 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
     // 页面直到收到 done 才标记成功，因为生成器中断时连接也会关闭。error 和无法解析的数据走失败显示。
     const handle=item=>{
       if(item.event==='malformed')throw Error('服务返回了无法解析的流数据');
-      if(item.event==='error')throw Error(item.data?.detail||'回答失败');
+      if(item.event==='error'){
+        const error=Error(item.data?.detail||'回答失败');
+        error.indexState=item.data?.index_state;
+        throw error;
+      }
       if(item.event==='evidence'){
         window.WorkspaceContext?.requireRetrievalMode(body.retrieval_mode,item.data);
         capture(item.data);record.evidence=evidenceSummary(item.data?.evidence);
@@ -1453,7 +1459,7 @@ function renderEvalResult(r){function metricCard(title,data){const p=typeof data
       markDraft(target,true);
       const emsg=error?.message||String(error);
       record.text=text;record.error=emsg;persist();
-      addFailure(target,emsg,()=>stream(body,target,historyIndex,submittedScope));
+      addFailure(target,emsg,()=>stream(body,target,historyIndex,submittedScope),error?.indexState);
       if(follow)atEnd();
     }finally{
       if(frame!==null)window.cancelAnimationFrame(frame);

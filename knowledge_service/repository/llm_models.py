@@ -13,7 +13,14 @@ class LLMModelStore:
                 ON CONFLICT(singleton) DO NOTHING''')
 
     def ensure_key_marker(self, resolve_key):
-        """Run key validation under the row lock, then publish any initial marker."""
+        """Read an established marker without locking the singleton row in PostgreSQL."""
+        with self.repository._lock:
+            marker = self._db.execute('SELECT key_check FROM llm_model_settings').fetchone()['key_check']
+        if marker:
+            value, _ = resolve_key(marker, False)
+            return value
+
+        # Concurrent first use may have initialized the marker after the read.
         with self.repository._transaction():
             marker = self._db.execute(
                 'SELECT key_check FROM llm_model_settings FOR UPDATE').fetchone()['key_check']

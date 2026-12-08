@@ -69,7 +69,10 @@ def test_dashboard_parsed_count_uses_indexable_proofs_and_excludes_interrupted_c
     run = repo.create_ingest_run(project, unfinished['id'], unfinished['version_id'])
     repo.update_ingest_run(project, run['id'], run['version'], status='interrupted')
     record(repo, project, 'unfinished-chunk', 'chunk', source_id='unfinished', metadata={'run_id': run['id']})
-    record(repo, project, 'with-chunk')
+    with_chunk = record(repo, project, 'with-chunk')
+    partial_run = repo.create_ingest_run(project, with_chunk['id'], with_chunk['version_id'])
+    record(repo, project, 'uncommitted-sibling', 'chunk', source_id='with-chunk',
+           metadata={'run_id': partial_run['id']})
     record(repo, project, 'visible-chunk', 'chunk', source_id='with-chunk')
     record(repo, project, 'with-assertion')
     record(repo, project, 'fact', 'entity')
@@ -84,16 +87,60 @@ def test_dashboard_parsed_count_uses_indexable_proofs_and_excludes_interrupted_c
         return execute(database, statement, *args, **kwargs)
 
     monkeypatch.setattr(SqliteishConnection, 'execute', observe)
-    counts = Explorer(KnowledgeService(repo, HashingEncoder())).dashboard(project, {})['counts']
+    scope = {'kinds': ['document', 'chunk', 'entity', 'relation', 'attribute']}
+    counts = Explorer(KnowledgeService(repo, HashingEncoder())).dashboard(project, scope)['counts']
     assert counts == {'document': 2, 'total_documents': 3, 'chunk': 1, 'entity': 1, 'relation': 0}
     classification, proof = statements
     for statement in (classification, proof):
         assert 'excluded_chunks AS MATERIALIZED' in statement
         assert 'CROSS JOIN LATERAL' in statement
-        assert statement.count('FROM ingest_runs') == 1
+    assert 'CASE WHEN EXISTS (SELECT 1 FROM excluded_chunks) THEN NOT EXISTS' in proof
+    assert "pending.id=c.payload::jsonb#>>'{metadata,run_id}'" in proof
+    assert 'pending.project_id=c.project_id' in proof
     assert 'asserted_docs AS MATERIALIZED' in proof
     assert "c.payload::jsonb->>'source_id'=d.id" in proof
     assert proof.endswith(' OFFSET 0) END')
+
+
+def test_default_dashboard_counts_document_proofs_in_classification_scan(tmp_path, monkeypatch):
+    from knowledge_service.models import Scope
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+
+    repo = Repository(tmp_path / 'dashboard-default-scan')
+    project = repo.create_project('概览')['id']
+    doc = record(repo, project, 'doc')
+    run = repo.create_ingest_run(project, doc['id'], doc['version_id'])
+    record(repo, project, 'legacy-chunk', 'chunk', source_id=doc['id'], metadata={'run_id': run['id']})
+    record(repo, project, 'asserted-doc')
+    record(repo, project, 'fact', 'entity')
+    assertion(repo, project, 'accepted', 'fact', 'asserted-doc')
+    record(repo, project, 'quarantined', metadata={'_quarantined': True})
+
+    dashboard_sql = []
+    execute = SqliteishConnection.execute
+
+    def observe(database, statement, *args, **kwargs):
+        if 'excluded_chunks AS MATERIALIZED' in statement:
+            dashboard_sql.append(statement)
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', observe)
+    explorer = Explorer(KnowledgeService(repo, HashingEncoder()))
+    scope = Scope().model_dump()
+    expected = {'document': 1, 'total_documents': 2, 'chunk': 0, 'entity': 1, 'relation': 0}
+    assert explorer.dashboard(project, scope)['counts'] == expected
+    assert len(dashboard_sql) == 1
+
+    writer = Repository(tmp_path / 'dashboard-default-scan')
+    current_run = writer.get_ingest_run(project, run['id'])
+    writer.update_ingest_run(project, run['id'], current_run['version'], status='completed')
+    assert explorer.dashboard(project, scope)['counts'] == {**expected, 'document': 2, 'chunk': 1}
+
+    writer.transition_assertion(project, 'accepted', 2, 'superseded', 'withdrawn', 'test')
+    record(writer, project, doc['id'], metadata={'_deleted': True})
+    assert explorer.dashboard(project, scope)['counts'] == {
+        'document': 0, 'total_documents': 1, 'chunk': 1, 'entity': 0, 'relation': 0}
+    assert len(dashboard_sql) == 3
 
 
 def test_dashboard_chunk_proof_respects_project_run_status_and_record_version(tmp_path):
@@ -122,6 +169,40 @@ def test_dashboard_chunk_proof_respects_project_run_status_and_record_version(tm
     repo.update_ingest_run(project, incomplete['id'], incomplete['version'], status='completed')
     assert explorer.dashboard(project, {**scope, 'known_at': revision['recorded_at']})['counts'] == {
         'document': 1, 'total_documents': 1, 'chunk': 1, 'entity': 0, 'relation': 0}
+
+
+def test_record_counts_use_one_indexed_exclusion_scan_and_preserve_history(tmp_path, monkeypatch):
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+    from knowledge_service.repository.scoped_reads import ScopedReads
+
+    repo = Repository(tmp_path / 'ledger-count-chunk-history')
+    project = repo.create_project('台账计数')['id']
+    source = record(repo, project, 'source')
+    unfinished = repo.create_ingest_run(project, source['id'], source['version_id'])
+    original = record(repo, project, 'revised', 'chunk', source_id='source',
+                      metadata={'run_id': unfinished['id']})
+    record(repo, project, 'revised', 'chunk', source_id='source', metadata={'run_id': 'unknown-run'})
+    record(repo, project, 'excluded', 'chunk', source_id='source', metadata={'run_id': unfinished['id']})
+    record(repo, project, 'visible', 'chunk', source_id='source')
+
+    captured = []
+    execute = SqliteishConnection.execute
+
+    def observe(database, statement, *args, **kwargs):
+        if 'count(*)' in statement and 'record_versions r WHERE' in statement:
+            captured.append(statement)
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', observe)
+    reads = ScopedReads(repo)
+    assert reads.count(project, {}) == 3
+    assert reads.count(project, {'known_at': original['recorded_at']}, kinds=['chunk']) == 0
+    assert reads.counts_by_kind(project, {}, kinds=['chunk', 'document']) == {'chunk': 2, 'document': 1}
+    assert len(captured) == 3
+    for statement in captured:
+        assert statement.count('FROM ingest_runs') == 1
+        assert 'excluded_chunks AS MATERIALIZED' in statement
+        assert 'WHERE excluded.id=r.id AND excluded.version=r.version' in statement
 
 
 @pytest.mark.parametrize('scope',[

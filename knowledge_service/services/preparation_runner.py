@@ -1,7 +1,7 @@
 """Bounded parse workers with PostgreSQL leases and independent heartbeats."""
 # 后台解析受并发限制，独立心跳为耗时的 OCR、ASR 和解析操作维持续租。
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 import hashlib
 import logging
 import os
@@ -9,10 +9,9 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from uuid import uuid4
 
 from ..core.logging import copy_log_context, failure_location, log_context, log_operation
-from ..integrations.document_parser import DocumentParser
+from ..integrations.document_parser import DOCLING_EXTENSIONS, DocumentParser
 from ..integrations.document_package import SingleDocumentPackageReader
 from .preparations import fingerprint, recognition_error
 from .source_ingest import prepare_source_ingest
@@ -29,7 +28,8 @@ class CachedDocumentParser(DocumentParser):
 
     def _new_docling_parser(self,extension=None):
         if extension not in self.converters:
-            self.converters[extension]=super()._new_docling_parser(extension)
+            with log_operation(LOG, f'初始化 Docling 转换器（{extension}）'):
+                self.converters[extension]=super()._new_docling_parser(extension)
         return self.converters[extension]
 
 
@@ -40,6 +40,9 @@ class PreparationRunner:
         self.sources=operations.sources
         self.limit=max(1,limit)
         self.pool=ThreadPoolExecutor(max_workers=self.limit,thread_name_prefix='preparation-parse')
+        self.docling_limit = max(1, self.limit - 1)
+        self.docling_pool = self.pool if self.limit == 1 else ThreadPoolExecutor(
+            max_workers=self.docling_limit, thread_name_prefix='preparation-docling')
         self.vector_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='preparation-vector-warmup')
         self.vector_warmup=None
         self.stop=threading.Event()
@@ -80,10 +83,18 @@ class PreparationRunner:
             if now-self.last_cleanup>60:
                 if self.store.cleanup():self.sources.collect_unreferenced_objects()
                 self.last_cleanup=now
+            # Docling 的首次加载耗时。为其他格式留一个名额；有空闲时其他格式可使用全部名额。
+            # 按最早可领取的任务调度，Docling 在自己的工作线程上复用转换器。
+            docling_active = sum(Path(task['original_name']).suffix.lower() in DOCLING_EXTENSIONS
+                                 for _, task, _ in self.active.values())
             while len(self.active)<self.limit:
-                task=self.store.claim()
+                excluded = DOCLING_EXTENSIONS if docling_active >= self.docling_limit else ()
+                task = self.store.claim(excluded_extensions=excluded)
                 if not task:break
-                self.active[task['id']]=(self.pool.submit(self._run,task),task,time.monotonic())
+                uses_docling = Path(task['original_name']).suffix.lower() in DOCLING_EXTENSIONS
+                pool = self.docling_pool if uses_docling else self.pool
+                self.active[task['id']]=(pool.submit(self._run,task),task,time.monotonic())
+                docling_active += uses_docling
 
     def _guard(self,task,stage=None):
         if self.stop.is_set() or not self.store.heartbeat(task,stage):raise InterruptedError('parse lease cancelled or expired')
@@ -109,7 +120,7 @@ class PreparationRunner:
         from .project_embeddings import use_encoder
 
         try:
-            with use_encoder(encoder):
+            with log_operation(LOG, '预计算资料切片向量'), use_encoder(encoder):
                 for start in range(0, len(chunks), 64):
                     if self.stop.is_set():
                         return
@@ -129,15 +140,17 @@ class PreparationRunner:
 
     def _prepare(self, task):
         started = time.monotonic()
-        LOG.info('资料准备开始')
+        suffix = Path(task['original_name']).suffix.lower()
+        LOG.info('资料准备开始 · 格式=%s', suffix)
         from .project_embeddings import encoder_for, use_encoder
         embedding = ExitStack()
         try:
-            encoder = encoder_for(self.operations.service, task['project_id'], document=True)
+            with log_operation(LOG, '解析资料向量模型配置'):
+                encoder = encoder_for(self.operations.service, task['project_id'], document=True)
             embedding.enter_context(use_encoder(encoder))
-            data=self.store.file(task['file_id'])
-            LOG.debug('已读取待解析文件 · 字节=%d', len(data))
-            task['options']['_file_sha256']=hashlib.sha256(data).hexdigest()
+            with log_operation(LOG, '读取待解析文件'):
+                data=self.store.file(task['file_id'])
+                task['options']['_file_sha256']=hashlib.sha256(data).hexdigest()
             self._guard(task,'parsing')
             config=task['options'].get('parse_config',{})
             mode=config.get('ocr_mode',os.getenv('KG_DOCUMENT_OCR_MODE','auto'))
@@ -158,7 +171,7 @@ class PreparationRunner:
                 self.local.runtime=runtime
             parser=self.local.parser
             sources=self.local.sources
-            if Path(task['original_name']).suffix.lower()=='.zip':
+            if suffix=='.zip':
                 reader=SingleDocumentPackageReader(parser=parser)
                 reader.validate_upload(data)
                 with log_operation(LOG, '解析知识包'):
@@ -166,12 +179,15 @@ class PreparationRunner:
                 prepared=sources.prepare_package(data,task['original_name'],package['documents'][0],package.get('root_prefix',''))
             else:
                 with tempfile.TemporaryDirectory(prefix='preparation-') as directory:
-                    path=Path(directory)/('source'+Path(task['original_name']).suffix.lower())
+                    path=Path(directory)/('source'+suffix)
                     path.write_bytes(data)
-                    slot=self.ocr_semaphore if path.suffix=='.pdf' and mode=='auto' and self.ocr_semaphore is not None else nullcontext()
-                    with log_operation(LOG, '等待解析资源并解析文档'), slot:
+                    with ExitStack() as resources:
+                        if suffix == '.pdf' and mode == 'auto' and self.ocr_semaphore is not None:
+                            with log_operation(LOG, '等待 PDF OCR 并发名额'):
+                                resources.enter_context(self.ocr_semaphore)
                         self._guard(task,'parsing')
-                        parsed=parser.parse(path,task['original_name'])
+                        with log_operation(LOG, '解析文档结构和正文'):
+                            parsed=parser.parse(path,task['original_name'])
                 prepared=sources.prepare(data,task['original_name'],text=parsed.text,assets=parsed.assets,metadata=parsed.metadata,provenance=parsed.provenance)
             self._guard(task,'preparing_source')
             LOG.debug('文档解析完成，开始保存原文和附件')
@@ -179,7 +195,7 @@ class PreparationRunner:
             source=sources.publish(task['project_id'],'preparation-'+task['id'],prepared)
             self._guard(task,'preparing_text')
             def progress():
-                media='transcribing' if Path(task['original_name']).suffix.lower() in ('.mp4','.webm') else 'ocr'
+                media='transcribing' if suffix in ('.mp4','.webm') else 'ocr'
                 self._guard(task,media)
             parse_options={key:value for key,value in task['options'].items() if not key.startswith('_') and key!='parse_config'}
             parse_options['title']=parse_options.get('title') or task['original_name']
@@ -188,9 +204,10 @@ class PreparationRunner:
             # knowledge extraction mode. Recognition failures block publication.
             # 准备阶段只生产可核对的正文、媒体与切片。正式抽取模式由用户之后确认的设置决定，准备任务不会提前写入实体或关系。
             parse_options['extraction_mode']='documents'
-            chunks,text,warnings=prepare_source_ingest(sources,task['project_id'],source,parse_options,
-                ocr_semaphore=self.ocr_semaphore,progress=progress,strict_media=True,
-                media_profile_ids=task['options'].get('_media_profile_ids'))
+            with log_operation(LOG, '识别附件并生成切片'):
+                chunks,text,warnings=prepare_source_ingest(sources,task['project_id'],source,parse_options,
+                    ocr_semaphore=self.ocr_semaphore,progress=progress,strict_media=True,
+                    media_profile_ids=task['options'].get('_media_profile_ids'))
             self._guard(task,'saving_result')
             LOG.debug('资料切片完成 · 字符数=%d 切片数=%d 警告数=%d',
                       len(text),len(chunks),len(warnings))
@@ -209,7 +226,9 @@ class PreparationRunner:
             can_warm_vectors = encoder is not None and getattr(encoder, 'semantic', False)
             result['vectorization'] = {'status': 'pending' if can_warm_vectors else 'unavailable'}
             # Store the reviewable result before warming the index cache.
-            if self.store.update(task,'completed','completed',result=result):
+            with log_operation(LOG, '保存资料准备结果'):
+                saved = self.store.update(task,'completed','completed',result=result)
+            if saved:
                 LOG.info('资料准备完成 · 耗时=%.1f ms', (time.monotonic()-started)*1000)
             else:
                 LOG.info('资料准备结果未保存，任务状态已变化 · 耗时=%.1f ms',
@@ -245,4 +264,6 @@ class PreparationRunner:
         with self.lock:
             for future,task,started in self.active.values():self.store.interrupt(task)
         self.pool.shutdown(wait=False,cancel_futures=True)
+        if self.docling_pool is not self.pool:
+            self.docling_pool.shutdown(wait=False,cancel_futures=True)
         self.vector_pool.shutdown(wait=False,cancel_futures=True)

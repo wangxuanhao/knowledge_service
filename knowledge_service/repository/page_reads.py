@@ -14,6 +14,13 @@ from .source_directory_fields import source_directory_from, source_metadata
 
 LOG = logging.getLogger(__name__)
 
+_DEFAULT_DASHBOARD_SCOPE = {
+    'applicability': None, 'filters': None, 'valid_at': None, 'known_at': None,
+    'include_unknown': True, 'kinds': None, 'ontology_scope': 'all',
+    'ontology_ids': None, 'source_material': None,
+}
+
+
 class PageReads:
     def __init__(self, repository):
         self.repo = repository
@@ -45,6 +52,15 @@ class PageReads:
             ctes.append("dashboard_entities AS MATERIALIZED (SELECT r.id FROM record_versions r "
                         "WHERE r.read_kind='entity' AND " + entities + ')')
             params.extend(values)
+        # The unfiltered document branch uses the same qualified rows for both
+        # counts. Other scopes can qualify the parsed proof differently.
+        combined = all(key in _DEFAULT_DASHBOARD_SCOPE and value == _DEFAULT_DASHBOARD_SCOPE[key]
+                       for key, value in scope.items())
+        if combined:
+            proof, proof_params, proof_ctes, proof_cte_params = self._parsed_document_proof(
+                project, scope, kinds, 'r')
+            ctes.extend(proof_ctes)
+            params.extend(proof_cte_params)
         for kind in kinds:
             chunk_run_predicate = None
             if kind == 'chunk':
@@ -55,12 +71,18 @@ class PageReads:
                 chunk_run_predicate=chunk_run_predicate)
             typed = kind in ('entity', 'relation')
             group = "COALESCE(r.read_type,'')" if typed else 'NULL::text'
+            parsed = '0::bigint'
+            if combined and kind == 'document':
+                parsed = f'count(*) FILTER (WHERE {proof})'
+                params.extend(proof_params)
             branches.append(f"""SELECT '{kind}' AS kind,{group} AS type,
-                count(*) AS total,count(*) FILTER (WHERE NOT r.valid_from_known) AS unknown
+                count(*) AS total,count(*) FILTER (WHERE NOT r.valid_from_known) AS unknown,
+                {parsed} AS parsed
                 FROM record_versions r WHERE {qualified}""" + (' GROUP BY 2' if typed else ''))
             params.extend(values)
         prefix = 'WITH ' + ', '.join(ctes) + ' ' if ctes else ''
-        with self.repo.read_snapshot(disable_jit=True), log_operation(LOG, '项目概览分类统计'):
+        operation = '项目概览分类及已解析资料统计' if combined else '项目概览分类统计'
+        with self.repo.read_snapshot(disable_jit=True), log_operation(LOG, operation):
             rows = self.repo._db.execute(prefix + ' UNION ALL '.join(branches), params).fetchall()
         for row in rows:
             kind, total = row['kind'], row['total']
@@ -69,8 +91,10 @@ class PageReads:
                 result['counts'][key] += total
             if kind in ('entity', 'relation'):
                 result['types' if kind == 'entity' else 'predicates'][row['type']] = total
+            if combined and kind == 'document':
+                result['counts']['document'] = row['parsed']
             result['unknown_validity'] += row['unknown']
-        if result['counts']['total_documents']:
+        if not combined and result['counts']['total_documents']:
             with log_operation(LOG, '项目概览已解析资料统计'):
                 result['counts']['document'] = self._parsed_document_count(project, scope, kinds)
         return result
@@ -79,20 +103,36 @@ class PageReads:
         """Match visible documents to chunks or accepted assertion provenance."""
         reads = ScopedReads(self.repo)
         documents, params = reads._base(project, {**scope, '_read_kinds': ['document']}, 'd')
-        ctes, cte_params = [], []
+        proof, proof_params, ctes, cte_params = self._parsed_document_proof(project, scope, kinds, 'd')
+        if not proof:
+            return 0
+        if 'chunk' in kinds:
+            ctes.insert(0, EXCLUDED_INGEST_CHUNKS)
+            cte_params.insert(0, project)
+        prefix = 'WITH ' + ', '.join(ctes) + ' ' if ctes else ''
+        with self.repo.read_snapshot(disable_jit=bool(prefix)):
+            return self.repo._db.execute(f"{prefix}SELECT count(*) FROM record_versions d "
+                f"WHERE d.read_kind='document' AND {documents} AND {proof}",
+                [*cte_params, *params, *proof_params]).fetchone()[0]
+
+    def _parsed_document_proof(self, project, scope, kinds, document_alias):
+        reads = ScopedReads(self.repo)
+        ctes, cte_params, params = [], [], []
         chunk_proof = fact_proof = ''
         facts = [kind for kind in ('entity', 'relation', 'attribute') if kind in kinds]
         if 'chunk' in kinds:
-            ctes.append(EXCLUDED_INGEST_CHUNKS)
-            cte_params.append(project)
-            # Both key columns are non-null. Uncorrelated membership lets
-            # PostgreSQL hash the exclusions once across document probes.
+            # Skip payload inspection when there are no excluded versions. Under
+            # low work_mem a large NOT IN subplan can rescan the exclusions for
+            # every document. A primary-key probe bounds each check to one run.
             chunks, values = reads._base(project, {**scope, '_read_kinds': ['chunk']}, 'c',
-                chunk_run_predicate='(c.id,c.version) NOT IN (SELECT id,version FROM excluded_chunks)')
+                chunk_run_predicate="""CASE WHEN EXISTS (SELECT 1 FROM excluded_chunks) THEN NOT EXISTS (
+                    SELECT 1 FROM ingest_runs pending WHERE pending.id=c.payload::jsonb#>>'{metadata,run_id}'
+                    AND pending.project_id=c.project_id AND pending.status<>'completed'
+                ) ELSE TRUE END""")
             # Keep the combined proof on the per-document source index.
             fence = ' OFFSET 0' if facts else ''
             chunk_proof = f"""EXISTS (SELECT 1 FROM record_versions c
-                WHERE c.read_kind='chunk' AND c.payload::jsonb->>'source_id'=d.id AND {chunks}{fence})"""
+                WHERE c.read_kind='chunk' AND c.payload::jsonb->>'source_id'={document_alias}.id AND {chunks}{fence})"""
             params.extend(values)
         if facts:
             qualified, values = reads._qualified(project, scope, kinds=facts)
@@ -115,18 +155,11 @@ class PageReads:
             if chunk_proof:
                 ctes.append(f'asserted_docs AS MATERIALIZED (SELECT DISTINCT a.document_id {assertions})')
                 cte_params.extend(assertion_params)
-                fact_proof = f'CASE WHEN d.id IN (SELECT document_id FROM asserted_docs) THEN TRUE ELSE {chunk_proof} END'
+                fact_proof = f'CASE WHEN {document_alias}.id IN (SELECT document_id FROM asserted_docs) THEN TRUE ELSE {chunk_proof} END'
             else:
-                fact_proof = f'EXISTS (SELECT 1 {assertions} AND a.document_id=d.id)'
+                fact_proof = f'EXISTS (SELECT 1 {assertions} AND a.document_id={document_alias}.id)'
                 params.extend(assertion_params)
-        proof = fact_proof or chunk_proof
-        if not proof:
-            return 0
-        prefix = 'WITH ' + ', '.join(ctes) + ' ' if ctes else ''
-        with self.repo.read_snapshot(disable_jit=bool(prefix)):
-            return self.repo._db.execute(f"{prefix}SELECT count(*) FROM record_versions d "
-                f"WHERE d.read_kind='document' AND {documents} AND {proof}",
-                [*cte_params, *params]).fetchone()[0]
+        return fact_proof or chunk_proof, params, ctes, cte_params
 
     @_snapshot_read
     def reclassify_inputs(self, project, scope, current_ontology_id, *, sample_limit=20):
@@ -306,7 +339,8 @@ class PageReads:
                   FROM assertions, scope WHERE project_id=p
                 UNION ALL
                 SELECT jsonb_build_array('run', id, xmin::text)
-                  FROM artifacts, scope WHERE project_id=p AND kind='ontology_discovery_run'
+                  FROM artifacts, scope WHERE project_id=p
+                    AND kind IN ('ontology_discovery_run','candidate_term_bindings')
                 UNION ALL
                 SELECT jsonb_build_array('ontology', id, revision)
                   FROM (SELECT id, xmin::text AS revision FROM ontologies, scope
@@ -359,11 +393,11 @@ class PageReads:
             AND (?::text IS NULL OR EXISTS (
                 SELECT 1 FROM ingest_batch_items i JOIN ingest_batches b
                   ON b.project_id=i.project_id AND b.id=i.batch_id
-                WHERE i.project_id=r.project_id AND i.document_id=r.document_id
+                WHERE i.project_id=r.project_id AND COALESCE(i.result_document_id,i.document_id)=r.document_id
                   AND i.batch_id=? AND i.status='succeeded'
                   AND receipt.payload::jsonb#>>'{metadata,batch_id}'=i.batch_id
                   AND receipt.payload::jsonb#>>'{metadata,batch_item_id}'=i.id
-                  AND COALESCE(NULLIF(i.result->>'run_id',''),
+                  AND COALESCE(i.result_run_id,NULLIF(i.result->>'run_id',''),
                       i.result#>>'{document,metadata,run_id}')=r.id
             ))''', (project, list(dict.fromkeys(candidate_ids)), project,
                     run_id, run_id, batch_id, batch_id)).fetchall()

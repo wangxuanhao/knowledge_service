@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, field_validator
 
 from .audit_identity import audit_actor
-from ..models import Request as RequestModel
+from ..models import IngestConcurrency, Request as RequestModel
 from ..services.document_reprocessing import DocumentReprocessing, DocumentReprocessingError
 from ..services.ingest_batches import public_batch, public_item
 
@@ -16,6 +16,8 @@ from ..services.ingest_batches import public_batch, public_item
 class ReprocessDocument(RequestModel):
     extraction_mode: Literal['documents', 'discovery', 'ontology']
     idempotency_key: str = Field(min_length=1, max_length=200)
+    extraction_context: Literal['chunks', 'adaptive'] | None = None
+    extraction_window_tokens: int | None = Field(default=None, strict=True, ge=1024, le=262144)
 
     @field_validator('idempotency_key')
     @classmethod
@@ -27,6 +29,8 @@ class ReprocessDocument(RequestModel):
 
 class ReprocessDocuments(ReprocessDocument):
     document_ids: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(min_length=1, max_length=1000)
+    extract_attributes: bool | None = None
+    requested_concurrency: IngestConcurrency | None = None
 
 
 def install(app, service):
@@ -38,7 +42,9 @@ def install(app, service):
     def reprocess_documents(project_id: str, body: ReprocessDocuments, request: Request):
         try:
             result = operations.create_bulk(project_id, body.document_ids, body.extraction_mode,
-                body.idempotency_key, audit_actor(request))
+                body.idempotency_key, audit_actor(request), extract_attributes=body.extract_attributes,
+                extraction_context=body.extraction_context, extraction_window_tokens=body.extraction_window_tokens,
+                requested_concurrency=body.requested_concurrency)
         except DocumentReprocessingError as exc:
             raise HTTPException(status_code=exc.status_code, detail={
                 'code': exc.code, 'message': str(exc), **exc.details}) from exc
@@ -51,7 +57,8 @@ def install(app, service):
     def reprocess(project_id: str, document_id: str, body: ReprocessDocument, request: Request):
         try:
             result = operations.create(project_id, document_id, body.extraction_mode,
-                body.idempotency_key, audit_actor(request))
+                body.idempotency_key, audit_actor(request), extraction_context=body.extraction_context,
+                extraction_window_tokens=body.extraction_window_tokens)
         except DocumentReprocessingError as exc:
             raise HTTPException(status_code=exc.status_code, detail={
                 'code': exc.code, 'message': str(exc), **exc.details}) from exc

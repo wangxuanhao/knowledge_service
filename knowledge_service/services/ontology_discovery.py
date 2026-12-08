@@ -59,7 +59,7 @@ def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), 
     relation_types=mappings.get('relation_types') or {};attribute_types=mappings.get('attributes') or {}
     entities=[item for item in candidates if item.get('kind')=='entity' and item.get('id') not in excluded
         and item.get('id') not in outcomes]
-    by_document=defaultdict(dict);records=[]
+    by_document=defaultdict(dict);records=[]; platform_records={}
     skipped=[_candidate_outcome_skip(item,outcomes[item.get('id')]) for item in candidates
         if item.get('id') in outcomes]
     for item in entities:
@@ -67,13 +67,23 @@ def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), 
         if not type_iri or not str(item.get('text','')).strip():
             skipped.append({'candidate_id':item.get('id'),'kind':'entity','reason':'实体名称或类型未通过审核'});continue
         record_id=_formal_id(project_id,item);document_key=item.get('document_version_id') or item.get('document_id')
+        platform_key = (item.get('metadata') or {}).get('document_platform_key')
+        if platform_key:
+            identity = (project_id, document_key or item.get('source_version_id'), type_iri, platform_key)
+            record_id = 'discovery-platform-' + hashlib.sha256(repr(identity).encode()).hexdigest()[:28]
         by_document[document_key][item.get('id')]=record_id
-        records.append({'id':record_id,'kind':'entity','type':type_iri,'text':item['text'],
+        if record_id in platform_records:
+            platform_records[record_id]['metadata']['discovery_candidate_ids'].append(item['id'])
+            continue
+        record = {'id':record_id,'kind':'entity','type':type_iri,'text':item['text'],
             'source_id':item.get('document_id'),'ontology_id':ontology_id,
             'valid_from':item.get('valid_from'),'valid_until':item.get('valid_until'),'properties':{},
             'metadata':{'discovery_candidate_id':item.get('id'),'discovery_candidate_ids':[item.get('id')],
                 'discovery_draft_id':draft.get('id'),'confidence':item.get('confidence'),
-                'evidence':item.get('evidence'),'chunk_id':item.get('chunk_id')}})
+                'evidence':item.get('evidence'),'chunk_id':item.get('chunk_id')}}
+        if platform_key:
+            platform_records[record_id] = record
+        records.append(record)
     record_by_id={record['id']:record for record in records}
     for item in candidates:
         if (item.get('kind')!='attribute' or item.get('id') in excluded

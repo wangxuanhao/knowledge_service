@@ -22,7 +22,8 @@ function harness({helpers=true}={}){
   const source=fs.readFileSync(path.join(web,'workspace.js'),'utf8');
   const declaration=source.match(/  function renderHits\([^\n]*\)\{[\s\S]*?\n  \}/)?.[0];
   assert.ok(declaration,'search renderer remains independently testable');
-  vm.runInContext(declaration+';this.render=renderHits;',context);
+  const groupLabel=source.slice(source.indexOf('  const platformGroupLabel='),source.indexOf(';',source.indexOf('  const platformGroupLabel='))+1);
+  vm.runInContext(groupLabel+'\n'+declaration+';this.render=renderHits;',context);
   return {render:context.render,hits,buttons,graphSelections,sourceSelections};
 }
 function region(html,group){
@@ -36,6 +37,25 @@ const row=(kind,id,channel='milvus')=>({kind,id,text:id,type:'平台',source_id:
   subject_id:kind==='relation'?'subject-'+id:undefined,retrieval_channel:channel,score:0.75});
 const ledger={matched:true,entity_matches:[{id:'meituan',text:'美团',type_label:'互联网平台',match_kind:'name'}],
   literal_terms:[],subclasses:['urn:DeliveryPlatform'],type_hits:5,used_hits:2};
+
+test('published index shows verified hits while making empty search channels provisional',()=>{
+  const subject=harness();
+  subject.render({hits:[row('chunk','verified-hit')],complete:false,index_pending:true,
+    incomplete_reason:'index_catching_up',index_coverage:{applied_seq:41,watermark:55},
+    platform_groups:[{source_scope:'all',hits:[]}]});
+  assert.match(subject.hits.innerHTML,/索引正在同步/);
+  assert.match(subject.hits.innerHTML,/41\s*\/\s*55/);
+  assert.match(subject.hits.innerHTML,/verified-hit/);
+  assert.match(subject.hits.innerHTML,/已同步范围内未命中/);
+  assert.doesNotMatch(subject.hits.innerHTML,/当前范围无资料|暂无命中/);
+});
+
+test('a complete empty search keeps its regular empty state',()=>{
+  const subject=harness();
+  subject.render({hits:[],complete:true,platform_groups:[{source_scope:'all',hits:[]}]});
+  assert.match(subject.hits.innerHTML,/当前范围无资料|暂无命中/);
+  assert.doesNotMatch(subject.hits.innerHTML,/索引正在同步/);
+});
 
 test('expansion off retains the existing three channel columns and provenance labels',()=>{
   const subject=harness();

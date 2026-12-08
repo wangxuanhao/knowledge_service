@@ -21,6 +21,7 @@ from ..domain.search_filter_catalog import (
     DOUBLE_BOUND, INT64_MAX, INT64_MIN, TOP_LEVEL_FIELDS, FilterCatalog,
     checked_double, exact_decimal,
 )
+from ..utils.filters import source_id_exclusions
 
 _OPS = frozenset({'eq', 'ne', 'in', 'gt', 'gte', 'lt', 'lte', 'exists', 'contains'})
 _PATH = re.compile(r'[^\W\d][\w-]*(?:\.[^\W\d][\w-]*)*')
@@ -178,6 +179,10 @@ class _Compiler:
             children = ast[group]
             if not isinstance(children, list) or not 1 <= len(children) <= 100:
                 raise ValueError('逻辑过滤器需要 1 到 100 个子过滤器')
+            excluded = source_id_exclusions(children) if group == 'and' and depth < 16 else []
+            if excluded and all(len(value.encode('utf-8')) <= 800 for value in excluded):
+                _, column, presence, _, _ = self.binding('source_id', prefix)
+                return f'({presence} and ({column} is null or {column} not in {self.param(excluded)}))', ast
             results = [self.compile(child, prefix, depth + 1) for child in children]
             return '(' + f' {group} '.join(expr for expr, _ in results) + ')', {group: [canonical for _, canonical in results]}
         if set(ast) != {'field', 'op', 'value'}:

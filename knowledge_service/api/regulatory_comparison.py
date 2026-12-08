@@ -3,11 +3,12 @@
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_validator
 
 from .audit_identity import audit_actor
 from ..models import Request as Model
 from ..services.regulatory_comparison import ComparisonConflict, RegulatoryComparison
+from ..services.regulatory_sync import RegulatorySync
 
 
 # 对照从一条已切片的法规要求开始。可直接搜索该切片原文，或填写范围更明确的要求及适用平台。
@@ -41,6 +42,11 @@ class Decision(Model):
         return self
 
 
+class ConfirmSelected(Model):
+    ids: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]] = Field(
+        min_length=1, max_length=50)
+
+
 class ManualLink(Model):
     regulation_chunk_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     rule_chunk_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -53,8 +59,13 @@ class ScopeReview(Model):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
 
+class Revocation(Model):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
 def install(app, service):
     comparisons = RegulatoryComparison(service)
+    sync = RegulatorySync(service)
     router = APIRouter(prefix='/api/projects/{p}/regulatory-comparison')
 
     # 统一把资料或切片不存在转换为 404，把状态或版本冲突转换为 409，方便页面引导刷新原文或待审清单。
@@ -65,6 +76,17 @@ def install(app, service):
             raise HTTPException(404, detail='找不到指定的法规资料或切片。') from exc
         except ComparisonConflict as exc:
             raise HTTPException(409, detail=str(exc)) from exc
+
+    @router.get('/sync')
+    def sync_status(p: str):
+        return invoke(sync.status, p)
+
+    @router.post('/sync', status_code=202)
+    def start_sync(p: str):
+        job = invoke(lambda: sync.schedule(p, manual=True))
+        if job is not None:
+            app.state.jobs.start()
+        return invoke(sync.status, p)
 
     # 读取已经入库的法规资料，按原文顺序返回当前切片、条号、内容和效力时间。
     # 界面从这些切片选定要对照的条款，使用精确的 chunk_version_id 发起匹配，保证全文更新时可以发现过期选择。
@@ -114,11 +136,24 @@ def install(app, service):
                       regulation_chunk_version=regulation_chunk_version, rule_chunk_version=rule_chunk_version,
                       platform=platform, requirement=requirement)
 
+    @router.post('/reviews/confirm-selected')
+    def confirm_selected(p: str, body: ConfirmSelected, request: Request):
+        return invoke(comparisons.confirm_selected, p, body.ids, audit_actor(request))
+
     # 对检索产生的待审证据作出确认或驳回，记录当前请求的操作者及提供的理由。
     # 若记录已经处理或任一原文版本已更新，返回 409，要求基于当前证据重新核对，防止重复裁决或确认过期证据。
     @router.post('/reviews/{identifier}')
     def decide(p: str, identifier: str, body: Decision, request: Request):
         return invoke(comparisons.decide, p, identifier, body.status, body.reason, audit_actor(request))
+
+    @router.post('/reviews/{identifier}/revoke')
+    def revoke(p: str, identifier: str, body: Revocation, request: Request):
+        return invoke(comparisons.revoke, p, identifier, body.reason, audit_actor(request))
+
+    @router.post('/reviews/{identifier}/replace')
+    def replace(p: str, identifier: str, body: ManualLink, request: Request):
+        return invoke(comparisons.replace, p, identifier, body.regulation_chunk_version,
+                      body.rule_chunk_version, body.platform, body.reason, audit_actor(request))
 
     @router.post('/reviews/{identifier}/scope-review')
     def finish_scope_review(p: str, identifier: str, body: ScopeReview, request: Request):

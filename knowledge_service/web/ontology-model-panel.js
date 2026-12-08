@@ -1254,6 +1254,7 @@
     const disc = st.discovery || null;
     const candidateCounts = disc && disc.candidate_status_counts;
     const pendingCandidates = Number.isInteger(candidateCounts?.pending) ? candidateCounts.pending : null;
+    const reviewTerms = Number.isInteger(disc?.term_group_counts?.review) ? disc.term_group_counts.review : null;
     const includedCandidates = candidateCounts && candidateCounts.included_in_draft || 0;
     const draft = st.draft || null;
     const ops = (draft && draft.operations) || [];
@@ -1278,7 +1279,9 @@
       chip('实体类型', summary ? classes.length : null, 'cls', '当前画布中的实体类型定义数量，不是实体事实条数'),
       chip('关系类型', summary ? rels.length : null, 'rel', '当前画布中的关系类型定义数量，不是关系事实条数'),
       chip('属性', summary ? attrs.length : null, 'attr', '当前本体的实体属性数量'),
-      chip('待核对', pendingCandidates, 'pending', '新抽出、尚未纳入本体草案的候选'),
+      reviewTerms === null
+        ? chip('待核对', pendingCandidates, 'pending', '新抽出、尚未纳入本体草案的候选')
+        : chip('待核对术语组', reviewTerms, 'pending', '按规范名称归并后，仍需核对正式本体映射的术语组'),
       ...(includedCandidates ? [chip('草案中', includedCandidates, 'pending', '已纳入草案，等待审核发布的候选')] : []),
       chip('冲突', draft ? conflicts : 0, 'conflict', '草案里与基线冲突、需要重新基线的变更数'),
       chip(onlyWorkflow?'发布待办':'发布阻断', blockers, onlyWorkflow?'workflow':'block', '下方逐项列出服务端发布条件及下一步；读不到显示 —'),

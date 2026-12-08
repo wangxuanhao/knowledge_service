@@ -5,14 +5,21 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..repository.model_profiles import ModelConflict
 from ..services.llm_models import LLMKeyError
+from ..services.model_profiles import LLM_LIMITS, ModelConflict
 from .llm_models import _PrivateValidationRoute, _superadmin
 
 Kind = Literal['llm', 'ocr', 'embedding', 'asr']
 
 
-class CreateProfile(BaseModel):
+class LLMCapacity(BaseModel):
+    context_window: int | None = Field(default=None, strict=True, ge=1024, le=10_000_000)
+    max_input_tokens: int | None = Field(default=None, strict=True, ge=512, le=10_000_000)
+    max_output_tokens: int | None = Field(default=None, strict=True, ge=128, le=10_000_000)
+    extraction_concurrency: int | None = Field(default=None, strict=True, ge=1)
+
+
+class CreateProfile(LLMCapacity):
     model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
     kind: Kind
     name: str = Field(max_length=128)
@@ -23,7 +30,7 @@ class CreateProfile(BaseModel):
     protocol: str = Field(default='', max_length=64)
 
 
-class UpdateProfile(BaseModel):
+class UpdateProfile(LLMCapacity):
     model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
     name: str | None = Field(default=None, max_length=128)
     base_url: str | None = Field(default=None, max_length=2048)
@@ -32,12 +39,18 @@ class UpdateProfile(BaseModel):
     dimension: int | None = Field(default=None, strict=True, ge=1, le=65536)
     protocol: str | None = Field(default=None, max_length=64)
     enabled: bool | None = None
+    apply_to_projects: bool | None = None
 
 
 class SelectProfile(BaseModel):
     model_config = ConfigDict(extra='forbid', hide_input_in_errors=True)
     kind: Kind
     model_id: str | None = Field(max_length=128)
+
+
+class ExtractionConcurrencySettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    shared_limit: int | None = Field(strict=True, ge=1, le=9_007_199_254_740_991)
 
 
 def _admin(request: Request):
@@ -68,17 +81,33 @@ def register(app, service):
     project = APIRouter(prefix='/api/projects/{project_id}/model-config', dependencies=[Depends(_admin)],
                         route_class=_PrivateValidationRoute)
 
+    def with_service_capacity(result):
+        settings = app.state.ingest_batch_runner.llm_concurrency_settings()
+        return {**result, 'capabilities': {**result['capabilities'],
+                                          'llm_service_concurrency': settings['shared_limit'],
+                                          'llm_concurrency_settings': settings}}
+
     @system.get('')
     def list_profiles():
-        return _run(catalog.list)
+        return with_service_capacity(_run(catalog.list))
 
     @system.post('', status_code=201)
     def create_profile(body: CreateProfile):
         return _run(catalog.create, **(body.model_dump(exclude_none=True)))
 
+    @system.get('/extraction-concurrency')
+    def get_extraction_concurrency():
+        return app.state.ingest_batch_runner.llm_concurrency_settings()
+
+    @system.patch('/extraction-concurrency')
+    def set_extraction_concurrency(body: ExtractionConcurrencySettings):
+        return app.state.ingest_batch_runner.configure_llm_concurrency(body.shared_limit)
+
     @system.patch('/{ident}')
     def update_profile(ident: str, body: UpdateProfile):
-        return _run(catalog.update, ident, **body.model_dump(exclude_none=True))
+        changes = body.model_dump(exclude_none=True)
+        changes.update({key: getattr(body, key) for key in LLM_LIMITS if key in body.model_fields_set})
+        return _run(catalog.update, ident, **changes)
 
     @system.delete('/{ident}', status_code=204, response_class=Response)
     def delete_profile(ident: str):
@@ -102,7 +131,7 @@ def register(app, service):
 
     @project.get('')
     def get_project_models(project_id: str):
-        return _run(catalog.project, project_id, dimension=service.embedding_models.dimension)
+        return with_service_capacity(_run(catalog.project, project_id, dimension=service.embedding_models.dimension))
 
     @project.patch('')
     def bind_project_model(project_id: str, body: SelectProfile):
@@ -111,7 +140,7 @@ def register(app, service):
         result = _run(catalog.project, project_id, dimension=dimension)
         if body.kind == 'embedding' and result['pending_embedding'] is not None:
             app.state.jobs.enqueue_index(project_id)
-        return result
+        return with_service_capacity(result)
 
     app.include_router(system)
     app.include_router(project)

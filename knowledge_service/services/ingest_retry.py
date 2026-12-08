@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import random
 import re
 
+from psycopg.errors import QueryCanceled
+
 @dataclass(frozen=True)
 class IngestError:
     code: str
@@ -18,6 +20,7 @@ _ERRORS = {
     'authentication': ('模型认证或访问失败，请检查服务配置', False, 'extraction'),
     'model_not_found': ('模型不存在，请检查服务配置', False, 'extraction'),
     'llm_not_configured': ('当前项目未配置大语言模型。请在「项目设置 → 模型配置」中选择模型，再重试。', False, 'extraction'),
+    'llm_extraction_context_limit': ('模型输入或输出超限，请核对模型额度和抽取窗口。', False, 'extraction'),
     'parse_error': ('文档解析失败，请检查文件格式', False, 'parse'),
     'ocr_engine_unavailable': ('OCR 引擎不可用，请安装并校验模型', False, 'ocr'),
     'ocr_low_confidence': ('图片文字置信度不足，请人工确认', False, 'ocr'),
@@ -38,7 +41,7 @@ _ERRORS = {
     'missing_asset': ('文档引用的本地附件不存在，请补齐附件', False, 'parse'),
     'source_asset_missing': ('文档引用的本地附件不存在，请补齐附件', False, 'parse'),
     'checkpoint_incompatible': ('配置已变化，请选择整份文档重跑', False, 'extraction'),
-    'checkpoint_pending': ('失败切片已重试；其余未完成切片请从检查点继续', False, 'extraction'),
+    'checkpoint_pending': ('仍有未完成的抽取内容，请从断点继续', False, 'extraction'),
     'ontology_version_changed': ('本体版本已变化，请选择整份文档重跑', False, 'extraction'),
     'commit_failed': ('写入暂时失败，保留检查点后重试', True, 'committing'),
     'entity_resolution_unavailable': ('实体语义解析暂不可用，请恢复 Milvus 连接或等待索引同步后重试；也可人工复核', True, 'extraction'),
@@ -87,6 +90,8 @@ def classify_error(exc):
         code = _code(getattr(error, 'code', None))
         if code:
             return _public(code)
+    if any(isinstance(error, QueryCanceled) for error in chain):
+        return _public('commit_failed')
     for error in chain:
         response = getattr(error, 'response', None)
         for value in (getattr(error, 'status_code', None), getattr(error, 'status', None),

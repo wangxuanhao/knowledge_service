@@ -113,7 +113,7 @@ def test_material_scope_reports_when_published_generation_still_uses_legacy_rows
     engine = RetrievalEngine(repo, HashingEncoder(), SimpleNamespace(available=True))
     index = {'index_version': 1, 'search_capabilities': []}
     monkeypatch.setattr(engine, '_current_index', lambda *_: (index, default_catalog()))
-    monkeypatch.setattr(engine, '_fence_search_hits', lambda _, __, hits, ___: hits)
+    monkeypatch.setattr(engine, '_fence_search_hits', lambda _, __, hits, ___, ____: hits)
     scope = {'source_material': {'category': 'regulatory'}}
     result = engine.search(project, '适用', scope=scope, content_channels=['relation'], retrieval_mode='keyword')
     assert result['incomplete_reason'] == 'material_source_index_refresh'

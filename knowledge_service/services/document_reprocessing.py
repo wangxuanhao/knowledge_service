@@ -13,22 +13,34 @@ class DocumentReprocessingError(ValueError):
         self.code, self.status_code, self.details = code, status_code, details or {}
 
 
+def _context_options(mode, context, window):
+    if context == 'adaptive' and mode != 'discovery':
+        raise DocumentReprocessingError('unsupported_extraction_context', '按文档抽取目前仅支持开放发现。')
+    if window is not None and context != 'adaptive':
+        raise DocumentReprocessingError('unsupported_extraction_context', '抽取窗口预算只适用于按文档抽取。')
+    return {'extraction_context': context, 'extraction_window_tokens': window} if context is not None else {}
+
+
 class DocumentReprocessing:
     def __init__(self, service, batches, sources):
         self.service, self.batches, self.sources = service, batches, sources
         self.store = batches.store
 
-    def create(self, project_id, document_id, extraction_mode, idempotency_key, actor=None):
+    def create(self, project_id, document_id, extraction_mode, idempotency_key, actor=None, *,
+               extraction_context=None, extraction_window_tokens=None):
         self.service.repository.get_project(project_id)
+        overrides = _context_options(extraction_mode, extraction_context, extraction_window_tokens)
         with self.store.document_reprocessing_guard(project_id, document_id):
             document = self.service.repository.get_record(project_id, document_id)
             if document.get('kind') != 'document' or document.get('metadata', {}).get('_deleted'):
                 raise KeyError(document_id)
             previous = self.store.reprocessing_operation(project_id, document_id, idempotency_key)
             if previous:
-                if previous['batch']['settings'].get('extraction_mode') != extraction_mode:
+                submitted = previous['batch']['settings']
+                if submitted.get('extraction_mode') != extraction_mode or any(
+                        submitted.get(key) != value for key, value in overrides.items()):
                     raise DocumentReprocessingError('reprocess_idempotency_conflict',
-                        '此请求编号已用于其他处理方式，请刷新后重新选择。', 409)
+                        '此请求编号已用于其他抽取设置，请刷新后重新选择。', 409)
                 return previous
             active = self.store.active_document_item(project_id, document_id)
             if active:
@@ -59,8 +71,9 @@ class DocumentReprocessing:
             if source['document_id'] != document_id:
                 raise KeyError('Source version does not belong to this document')
             settings = self.store.latest_document_settings(project_id, document_id)
-            ontology_id = self._ontology_id(project_id, extraction_mode)
-            settings = self._settings(document, settings, extraction_mode, ontology_id, concurrency=1)
+            ontology_id = self._ontology_id(project_id, extraction_mode, extraction_context)
+            settings = self._settings(document, settings, extraction_mode, ontology_id,
+                                      concurrency=1, overrides=overrides)
             batch = self.batches.create(project_id, settings, actor)
             item = self.store.add_existing_source(project_id, batch['id'], document_id, version_id,
                 idempotency_key, options={'title': metadata.get('title') or source['original_name']},
@@ -68,10 +81,18 @@ class DocumentReprocessing:
             batch = self.batches.control(project_id, batch['id'], 'start')
             return {'batch': batch, 'item': item}
 
-    def create_bulk(self, project_id, document_ids, extraction_mode, idempotency_key, actor=None):
+    def create_bulk(self, project_id, document_ids, extraction_mode, idempotency_key, actor=None, *,
+                    extract_attributes=None, extraction_context=None, extraction_window_tokens=None,
+                    requested_concurrency=None):
         """Register selected immutable sources and commit the retry receipt with their batch."""
         repo = self.service.repository
         repo.get_project(project_id)
+        overrides = _context_options(extraction_mode, extraction_context, extraction_window_tokens)
+        requested_options = {'extract_attributes': extract_attributes, 'extraction_context': extraction_context,
+                             'extraction_window_tokens': extraction_window_tokens,
+                             'requested_concurrency': requested_concurrency}
+        if extract_attributes is not None:
+            overrides['extract_attributes'] = extract_attributes
         document_ids = sorted(set(document_ids))
         key_digest = sha256(json.dumps([project_id, idempotency_key]).encode()).hexdigest()
         receipt_id = 'bulk-document-reprocess:' + key_digest
@@ -82,9 +103,10 @@ class DocumentReprocessing:
             except KeyError:
                 previous = None
             if previous:
-                if previous['document_ids'] != document_ids or previous['extraction_mode'] != extraction_mode:
+                if (previous['document_ids'] != document_ids or previous['extraction_mode'] != extraction_mode
+                        or any(previous.get(key) != value for key, value in requested_options.items())):
                     raise DocumentReprocessingError('reprocess_idempotency_conflict',
-                        '此请求编号已用于其他资料或处理方式，请刷新后重新选择。', 409)
+                        '此请求编号已用于其他资料或抽取设置，请刷新后重新选择。', 409)
                 batch = self.store.get_batch(project_id, previous['batch_id']) if previous['batch_id'] else None
                 return {'batch': batch, 'accepted_count': previous['accepted_count'], 'skipped': previous['skipped']}
 
@@ -104,14 +126,17 @@ class DocumentReprocessing:
 
             batch = None
             if eligible:
-                ontology_id = self._ontology_id(project_id, extraction_mode)
+                ontology_id = self._ontology_id(project_id, extraction_mode, extraction_context)
                 batch_settings = IngestBatchSettings(extraction_mode=extraction_mode, ontology_id=ontology_id,
-                    requested_concurrency=1 if len(eligible) == 1 else 'auto').model_dump()
+                    requested_concurrency=requested_concurrency if requested_concurrency is not None else
+                        (1 if len(eligible) == 1 else 'auto')).model_dump()
+                batch_settings.update(overrides)
                 inputs = []
                 for document in eligible:
                     metadata = document['metadata']
                     previous_settings = {**(document['settings'] or {}), **(document['options'] or {})}
-                    options = self._settings(document, previous_settings, extraction_mode, ontology_id)
+                    options = self._settings(document, previous_settings, extraction_mode, ontology_id,
+                                             overrides=overrides)
                     options.pop('requested_concurrency')
                     options['title'] = metadata.get('title') or document['original_name']
                     generation = max(int(document['latest_generation'] or 0), int(metadata.get('document_generation', 0))) + 1
@@ -122,11 +147,20 @@ class DocumentReprocessing:
                 batch = self.batches.control(project_id, batch['id'], 'start')
             repo.save_artifact(receipt_kind, {'id': receipt_id, 'project_id': project_id,
                 'document_ids': document_ids, 'extraction_mode': extraction_mode,
+                **overrides, 'requested_concurrency': requested_concurrency,
                 'batch_id': batch['id'] if batch else None, 'accepted_count': len(eligible), 'skipped': skipped})
             return {'batch': batch, 'accepted_count': len(eligible), 'skipped': skipped}
 
-    def _ontology_id(self, project_id, extraction_mode):
-        return self.service.repository.get_ontology(project_id)['id'] if extraction_mode == 'ontology' else None
+    def _ontology_id(self, project_id, extraction_mode, extraction_context=None):
+        if extraction_mode == 'ontology':
+            return self.service.repository.get_ontology(project_id)['id']
+        if extraction_context == 'adaptive':
+            from ..repository import OntologyNotPublished
+            try:
+                return self.service.repository.get_ontology(project_id)['id']
+            except OntologyNotPublished:
+                pass
+        return None
 
     @staticmethod
     def _skip_reason(document):
@@ -139,7 +173,7 @@ class DocumentReprocessing:
         return None
 
     @staticmethod
-    def _settings(document, previous, extraction_mode, ontology_id, *, concurrency='auto'):
+    def _settings(document, previous, extraction_mode, ontology_id, *, concurrency='auto', overrides=None):
         settings = {key: value for key, value in previous.items() if key in IngestBatchSettings.model_fields}
         metadata = deepcopy(document.get('metadata') or {})
         # Preserve applicability and business dates without carrying over previous execution outputs.
@@ -155,6 +189,11 @@ class DocumentReprocessing:
         settings.update(extraction_mode=extraction_mode, requested_concurrency=concurrency, metadata=metadata,
             applicability=metadata.get('applicability'), published_at=metadata.get('published_at'),
             valid_from=document.get('valid_from'), valid_until=document.get('valid_until'), ontology_id=ontology_id)
+        settings.update(overrides or {})
+        if extraction_mode != 'discovery':
+            settings['extraction_context'] = 'chunks'
+        if settings.get('extraction_context', 'chunks') == 'chunks':
+            settings['extraction_window_tokens'] = None
         correction = metadata.get('scope_correction')
         if isinstance(correction, dict) and correction.get('date_overrides'):
             settings['document_time_mode'] = 'manual'

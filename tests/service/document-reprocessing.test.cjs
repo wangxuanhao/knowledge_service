@@ -13,6 +13,50 @@ async function openReprocessing(env){
   return panel;
 }
 
+const adaptiveCapabilities={discovery_context:{default_window_tokens:18000,min_window_tokens:1024,max_window_tokens:262144}};
+
+test('bulk discovery selects and validates the adaptive window before submitting',async()=>{
+  const env=setup({ingestCapabilities:{...adaptiveCapabilities,bulk_reprocessing_concurrency:true,
+    concurrency_choices:['auto',1,2,4,8],server_concurrency_limit:4}});await settle();
+  await env.get('source-batch-select').click();
+  const all=env.get('source-batch-all');all.checked=true;await all.dispatch('change');
+  await env.get('source-batch-review').click();await settle();
+  const mode=env.get('source-batch-extraction-context'),budget=env.get('source-batch-window-tokens');
+  const concurrency=env.get('source-batch-concurrency');
+  assert.deepEqual(concurrency.querySelectorAll('option').map(option=>option.value),['auto','1','2']);
+  concurrency.value='1';
+  assert.equal(mode.value,'chunks');
+  assert.equal(budget.disabled,true);
+  mode.value='adaptive';await mode.dispatch('change');
+  assert.equal(budget.placeholder,'18000');
+  budget.value='100';await env.get('source-batch-submit').click();
+  assert.equal(env.requests.length,0);
+  assert.equal(budget.getAttribute('aria-invalid'),'true');
+  budget.value='24000';
+  const pending=env.get('source-batch-submit').click();await settle();
+  assert.equal(env.requests[0].body.extraction_context,'adaptive');
+  assert.equal(env.requests[0].body.extraction_window_tokens,24000);
+  assert.equal(env.requests[0].body.requested_concurrency,1);
+  env.requests[0].resolve({batch:{id:'configured'},accepted_count:2,skipped:[]});await pending;
+});
+
+test('single document can test adaptive discovery and old servers withhold its options',async()=>{
+  const env=setup({ingestCapabilities:adaptiveCapabilities});await settle();await env.rows()[0].click();
+  const panel=await openReprocessing(env),mode=panel.querySelector('select');
+  mode.value='discovery';await mode.dispatch('change');await settle();
+  const context=env.get('source-reprocess-extraction-context');
+  context.value='adaptive';await context.dispatch('change');
+  const pending=panel.querySelector('button').click();await settle();
+  assert.equal(env.requests[0].body.extraction_context,'adaptive');
+  assert.equal(env.requests[0].body.extraction_window_tokens,undefined);
+  env.requests[0].resolve({batch:{id:'b'},item:{id:'i'}});await pending;
+  const old=setup();await settle();await old.rows()[0].click();
+  const oldPanel=await openReprocessing(old),oldMode=oldPanel.querySelector('select');
+  oldMode.value='discovery';await oldMode.dispatch('change');await settle();
+  assert.equal(old.get('source-reprocess-extraction-context').disabled,true);
+  assert.match(oldPanel.textContent,/当前服务版本.*只支持逐片抽取/);
+});
+
 test('saved source offers three explicit reprocessing modes and explains the OCR rebuild boundary',async()=>{
   const env=setup(),destinations=[];env.context.LibraryWorkspace.openBatch=options=>destinations.push(options);await settle();await env.rows()[0].click();
   assert.equal(env.get('source-meta').querySelector('.source-run-tools').hidden,true);

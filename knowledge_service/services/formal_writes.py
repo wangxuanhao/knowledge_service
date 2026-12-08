@@ -1045,6 +1045,10 @@ class FormalFactWriter:
         }
         if snapshot.get('document_completion'):
             plan['document_completion'] = True
+        if 'ledger_record_ids' in snapshot:
+            plan['ledger_record_ids'] = snapshot['ledger_record_ids']
+        if 'discovery_record_ids' in snapshot:
+            plan['discovery_record_ids'] = snapshot['discovery_record_ids']
         plan['fingerprint'] = _fingerprint(plan)
         return plan
 

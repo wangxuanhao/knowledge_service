@@ -338,7 +338,7 @@
       const route=path==='/add-selection'?path+'?view=receipt':path;
       return bounded(api('/api/projects/'+encodeURIComponent(project)+'/ontology-discovery'+route,body,method),
         method==='GET'||path==='/selection-preview'?'读取或预览超时，请重试；尚未确认保存。':'请求超时；确认动作可能已完成，请用原请求重试核对。',
-        path==='/selection-preview'?90000:25000);
+        path==='/selection-preview'?90000:path.startsWith('/term-groups?')?60000:25000);
     }
     const run=action=>{const serial=openSerial;return Promise.resolve().then(action).catch(error=>{if(serial!==openSerial||!controller.state.open)return;if(!controller.state.error)controller.state.error=error.message;render();});};
     let storage;try{storage=root.sessionStorage;}catch{storage=null;}
@@ -350,6 +350,117 @@
       host=node('div','ontology-intake');drawer=root.WorkspaceDrawers.create({id:'ontology-intake-drawer',title:'按资料核对候选',dismissOnBackdrop:false,
         description:'选择来源范围，批量核对类型和证据，再预览确认。',content:host,onClose:()=>{preparing=false;++openSerial;controller.close();}});
       drawer.dialog.classList.add('ontology-intake-drawer');
+    }
+    let termDrawer, termSerial=0;
+    function openTermGroups(trigger){
+      const project=context().project;if(!project||context().preview)return;
+      const content=node('div','ontology-intake oi-term-browser');
+      const listView=node('section'),detailView=node('section'),sourceHeader=node('div','oi-term-detail');
+      const groups=node('div','oi-term-results'),sources=node('div','oi-term-results');
+      const filters=node('div','oi-term-filters'),form=node('form','oi-term-search');
+      const search=node('input'),submit=node('button','om-btn primary','搜索');
+      search.type='search';search.maxLength=200;search.placeholder='输入平台、商品类目等名称';search.setAttribute('aria-label','搜索术语名称或别名');
+      submit.type='submit';form.append(search,submit);
+      const rules=node('details','oi-term-rules');
+      rules.append(node('summary',null,'分组规则'),
+        node('p',null,'先区分实体类型、关系类型和属性。用候选名称核对正式名称和别名，也核对术语标识（IRI）。只有一个同类匹配时，归入该正式术语组。'),
+        node('p',null,'核对过的历史映射随固定版本原文保留。其余候选按规范化名称同名分组。比较时统一全角半角、空白和英文大小写。'));
+      filters.setAttribute('role','group');filters.setAttribute('aria-label','按匹配结果筛选');
+      listView.append(form,filters,rules,groups);detailView.append(sourceHeader,sources);detailView.hidden=true;
+      content.append(listView,detailView);
+      termDrawer?.close({restoreFocus:false});
+      termDrawer=root.WorkspaceDrawers.create({id:'ontology-term-groups-drawer',title:'按术语查重',content,
+        description:'查看哪些候选可复用正式术语，点开一组查看原文。',onClose:()=>{
+          ++termSerial;termDrawer.dialog.remove();termDrawer=null;
+        }});
+      termDrawer.dialog.classList.add('ontology-intake-drawer','oi-term-drawer');
+      termDrawer.open({trigger});
+      const action=(label,callback)=>{const item=node('button','om-btn',label);item.type='button';item.onclick=callback;return item;};
+      const kind={class:'实体类型',relation:'关系类型',attribute:'属性'};
+      const labels={published:'已匹配正式术语',review:'待确认对应术语'};
+      const format=value=>value.toLocaleString('zh-CN');
+      let state='',query='',listScroll=0,lastGroupButton=null;
+      const tabs=[['','全部术语组','total'],['published',labels.published,'published'],['review',labels.review,'review']].map(([value,label,key])=>{
+        const tab=action(label,()=>{state=value;query=search.value.trim();renderFilters();return load(groups);});
+        const count=node('span','oi-term-filter-count');tab.append(count);filters.append(tab);
+        return {value,key,tab,count};
+      });
+      let counts=root.OntologyModel?.S?.discovery?.term_group_counts;
+      function renderFilters(){
+        for(const {value,key,tab,count} of tabs){
+          tab.setAttribute('aria-pressed',String(value===state));
+          count.textContent=Number.isInteger(counts?.[key])?format(counts[key]):'';
+        }
+      }
+      function returnToList(){
+        ++termSerial;detailView.hidden=true;listView.hidden=false;
+        termDrawer.body.scrollTop=listScroll;lastGroupButton?.focus({preventScroll:true});
+      }
+      function openGroup(group,entry){
+        lastGroupButton=entry;listScroll=termDrawer.body.scrollTop;
+        listView.hidden=true;detailView.hidden=false;
+        const title=node('h3',null,group.label||'未命名术语');title.tabIndex=-1;
+        sourceHeader.replaceChildren(action('返回术语列表',returnToList),title,
+          node('p','oi-term-meta',`${kind[group.kind]} · ${labels[group.state]} · ${format(group.document_count)} 份资料`),
+          node('p',null,group.state==='published'?'这组候选已对应当前正式术语，可在处理资料时批量采用建议。':'这组候选使用同一规范化名称，请结合原文判断是否可以复用正式术语。'));
+        title.focus({preventScroll:true});
+        return load(sources,0,group);
+      }
+      function termRow(group){
+        const entry=action(undefined,()=>openGroup(group,entry));
+        entry.classList.add('oi-term-row');
+        const label=node('strong',null,group.label||'未命名术语');
+        const detail=node('span','oi-term-meta',`${kind[group.kind]} · ${labels[group.state]}`);
+        const aliases=group.labels.filter(name=>name&&name!==group.label);
+        entry.append(label,node('span','oi-term-volume',`${format(group.candidate_count)} 条候选`),detail,
+          node('span','oi-term-meta oi-term-volume',`${format(group.document_count)} 份资料`));
+        if(aliases.length)entry.append(node('span','oi-term-aliases',`候选名称 ${aliases.join('、')}`));
+        return entry;
+      }
+      function sourceRow(item){
+        const row=node('article','oi-term-source');
+        row.append(node('strong',null,sourceName(item)));
+        if(item.evidence_preview)row.append(node('blockquote',null,item.evidence_preview));
+        const actions=node('div','oi-term-source-actions');
+        if(item.document_version_id&&item.assertion_id&&root.SourceReader?.open)actions.append(action('查看固定版本原文',()=>root.SourceReader.open({
+          projectId:project,versionId:item.document_version_id,assertionId:item.assertion_id,
+          fallbackEvidence:{documentTitle:sourceName(item),documentVersionId:item.document_version_id,
+            quote:item.evidence_preview,quoteTruncated:item.evidence_preview_truncated}})));
+        if(item.document_id)actions.append(action('处理这份资料',()=>{
+          if(context().project!==project)return;
+          termDrawer.close({restoreFocus:false});
+          return root.OntologyIntake.open({projectId:project,documentId:item.document_id,documentTitle:item.document_title,trigger});
+        }));
+        row.append(actions);
+        return row;
+      }
+      async function load(results,offset=0,group=null){
+        const serial=++termSerial;
+        if(group||offset)termDrawer.body.scrollTop=0;
+        const status=node('p','oi-term-status',group?'正在读取这组候选的原文…':'正在汇总项目中的待核对候选…');
+        status.setAttribute('role','status');results.replaceChildren(status);
+        const params=new URLSearchParams({offset,limit:30});
+        if(group)params.set('group_id',group.id);
+        else{
+          if(state)params.set('state',state);
+          if(query)params.set('q',query);
+        }
+        try{
+          const data=await request('/term-groups?'+params,undefined,'GET');
+          if(serial!==termSerial||context().project!==project)return;
+          if(!group){counts=data.counts;renderFilters();}
+          const unit=group?'条原文候选':'个术语组';
+          status.textContent=data.items.length?`第 ${format(offset+1)}–${format(offset+data.items.length)} 项，共 ${format(data.total)} ${unit}`:'当前没有匹配结果。';
+          results.append(...data.items.map(group?sourceRow:termRow));
+          const pagination=node('div','oi-term-pagination');
+          if(offset>0)pagination.append(action('上一页',()=>load(results,Math.max(0,offset-data.limit),group)));
+          if(offset+data.limit<data.total)pagination.append(action('下一页',()=>load(results,offset+data.limit,group)));
+          results.append(pagination);
+        }catch(error){if(serial===termSerial&&context().project===project)results.replaceChildren(
+          node('p','oi-error',error.message),action('重试',()=>load(results,offset,group)));}
+      }
+      form.onsubmit=event=>{event.preventDefault();query=search.value.trim();void load(groups);};
+      renderFilters();void load(groups);
     }
     const sourceName=item=>item.document_title&&item.document_title!==item.document_id?item.document_title:'未命名资料';
     const visibleItems=s=>s.items.filter(item=>((s.filters.status||'pending')==='all'||awaitingDraft(item)===((s.filters.status||'pending')==='draft'))&&(!s.filters.document||item.document_id===s.filters.document)&&(!s.filters.kind||item.kind===s.filters.kind)&&(!s.filters.type||item.proposed_type===s.filters.type)&&
@@ -834,7 +945,7 @@
       if(focused)doc.getElementById(focused)?.focus({preventScroll:true});
       drawer.body.scrollTop=bodyScroll;
     }
-    return {createController,receiptText,state:controller.state,
+    return {createController,receiptText,state:controller.state,openTermGroups,
       async open(scope={}){ensure();drawer.open({trigger:scope.trigger});const serial=++openSerial,openedProject=context().project;preparing=true;
         renderedStage=null;drawer.body.scrollTop=0;
         host.replaceChildren(progressCard('正在读取候选核对工作区','正在读取当前本体、工作草案和候选知识。'));
@@ -849,7 +960,7 @@
           }
         }catch(error){if(serial===openSerial&&openedProject===context().project){host.replaceChildren(node('p','oi-error',error.message),button('重新读取',()=>this.open(scope)));}}
         finally{if(serial===openSerial){preparing=false;if(controller.state.open&&!controller.state.error)render();}}},
-      close:()=>drawer?.close(),projectChanged(){drawer?.close({restoreFocus:false});controller.close();},
+      close:()=>drawer?.close(),projectChanged(){termDrawer?.close({restoreFocus:false});drawer?.close({restoreFocus:false});controller.close();},
     };
   }
   return {createController,createUI,receiptText,describeCandidate,diagnosticText,previewSummary};

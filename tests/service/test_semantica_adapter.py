@@ -10,11 +10,65 @@ def adapter():
     return semantica_adapter
 
 
+def test_dsv4_open_discovery_reads_complete_streamed_facts(monkeypatch):
+    import json
+
+    import httpx
+    import openai
+
+    from knowledge_service.core.llm_config import LLMConfig, bound_llm
+
+    observed = []
+    entity_response = {'entities': [{'text': '平台甲', 'type': '平台'},
+                                    {'text': '商家', 'type': '经营者'}]}
+    fact_response = {'facts': [{'subject': '平台甲', 'predicate': '规范', 'object': '商家',
+                                'fact_kind': 'relation', 'evidence': '平台甲规范商家。'}]}
+
+    def respond(request):
+        body = json.loads(request.content)
+        if not body.get('stream'):
+            observed.append('entities')
+            return httpx.Response(200, json={
+                'id': 'entities', 'object': 'chat.completion', 'created': 1, 'model': 'dsv4',
+                'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
+                    'role': 'assistant', 'content': json.dumps(entity_response, ensure_ascii=False)}}],
+            })
+        assert request.headers['Accept'] == 'text/event-stream'
+        assert body['chat_template_kwargs']['thinking'] is False
+        observed.append('streamed facts')
+        content = json.dumps(fact_response, ensure_ascii=False)
+        events = []
+        for part, finish in ((content[:45], None), (content[45:], 'stop')):
+            chunk = {'id': 'facts', 'object': 'chat.completion.chunk', 'created': 2, 'model': 'dsv4',
+                     'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': part},
+                                  'finish_reason': finish}]}
+            events.append(f'data: {json.dumps(chunk)}\n\n')
+        return httpx.Response(200, headers={'Content-Type': 'text/event-stream'},
+                              text=''.join(events) + 'data: [DONE]\n\n')
+
+    class LocalOpenAI(openai.OpenAI):
+        def __init__(self, **options):
+            if options.get('http_client') is None:
+                options['http_client'] = httpx.Client(transport=httpx.MockTransport(respond))
+            super().__init__(**options)
+
+    monkeypatch.setattr(openai, 'OpenAI', LocalOpenAI)
+    with bound_llm(LLMConfig(base_url='https://dsv4-fact-stream.test/v1', model='dsv4', api_key='test-key')):
+        candidates = adapter().SemanticaExtractor().discover('平台甲规范商家。', include_attributes=True)
+
+    assert observed == ['entities', 'streamed facts']
+    relation, = [item for item in candidates if item['kind'] == 'relation']
+    assert relation['evidence'] == '平台甲规范商家。'
+    assert relation['evidence_status'] == 'exact'
+
+
 def test_missing_llm_configuration_is_explicit(monkeypatch):
     for key in ['KG_LLM_API_KEY', 'KG_LLM_BASE_URL', 'KG_LLM_MODEL']:
         monkeypatch.delenv(key, raising=False)
-    with pytest.raises(RuntimeError, match='KG_LLM_API_KEY'):
-        adapter().SemanticaExtractor().extract('Alice', None)
+    mod = adapter()
+    with pytest.raises(mod.ExtractionModelNotConfigured) as exc:
+        mod.SemanticaExtractor().extract('Alice', None)
+    assert exc.value.code == 'llm_not_configured'
 
 
 def test_snapshot_rejects_invalid_time_before_loading_context_graph(monkeypatch):
@@ -440,7 +494,7 @@ def test_guided_entities_receive_definitions_without_source_contamination(monkey
         def generate_typed(self,prompt,schema,**kw):
             captured['prompt']=prompt
             return schema(entities=[{'text':'测试商户','type':'Merchant','confidence':.96,
-                                     'evidence':'测试商户'}])
+                                     'evidence':'平台审核'}])
     monkeypatch.setattr(providers,'create_provider',lambda *a,**k:FakeProvider())
     summary={'classes':[{'id':'urn:test:Merchant','name':'Merchant','label':'Merchant',
                          'label_zh':'商户','label_en':'Merchant','description':'提供商品或服务的经营主体',
@@ -452,6 +506,7 @@ def test_guided_entities_receive_definitions_without_source_contamination(monkey
     assert 'Use only the allowed types. Omit an entity if none fits.' in captured['prompt']
     assert '提供商品或服务的经营主体' in captured['prompt']
     assert entities[0].metadata['extraction_method']=='llm_typed_guided'
+    assert entities[0].metadata['evidence']=='测试商户'
 
 
 def test_guided_entities_keep_novel_type_for_human_review(monkeypatch):
@@ -499,6 +554,112 @@ def test_guided_relations_map_temporal_fields_into_metadata(monkeypatch):
     assert 'Review every substantive clause and list or table entry' in captured['prompt']
     assert 'Keep distinct supported relations' in captured['prompt']
     assert 'Copy evidence that includes any condition' in captured['prompt']
+
+
+@pytest.fixture
+def machine_inspection(monkeypatch):
+    from semantica.semantic_extract import providers
+
+    for key in ('KG_LLM_API_KEY', 'KG_LLM_BASE_URL', 'KG_LLM_MODEL'):
+        monkeypatch.setenv(key, 'test')
+    source = '晨星视觉站使用巡检机器人 Aster-1204 扫描蓝桥输送线。'
+    turtle = '''
+        @prefix : <https://test/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :Machine a owl:Class ; rdfs:label "机器"@zh .
+        :Conveyor a owl:Class ; rdfs:label "输送线"@zh .
+        :inspects a owl:ObjectProperty ; rdfs:domain :Machine ; rdfs:range :Conveyor .
+    '''
+    facts = []
+
+    class Provider:
+        def generate_typed(self, prompt, schema, **kwargs):
+            if 'ontology_entity_guidance' in prompt:
+                return schema(entities=[
+                    {'text': '晨星视觉站', 'type': 'Machine'},
+                    {'text': '巡检机器人 Aster-1204', 'type': 'Machine'},
+                    {'text': '蓝桥输送线', 'type': 'Conveyor'},
+                ])
+            return schema(relations=[{
+                'subject': subject, 'predicate': 'inspects', 'object': '蓝桥输送线',
+                'evidence': evidence,
+            } for subject, evidence in facts])
+
+    monkeypatch.setattr(providers, 'create_provider', lambda *args, **kwargs: Provider())
+    return source, turtle, facts
+
+
+@pytest.mark.parametrize(('subject', 'evidence', 'outcome'), [
+    ('晨星视觉站', '晨星视觉站使用巡检机器人 Aster-1204 扫描蓝桥输送线。', 'ambiguous_roles'),
+    ('巡检机器人 Aster-1204', '巡检机器人 Aster-1204 扫描蓝桥输送线', 'accepted'),
+    ('巡检机器人 Aster-1204', '巡检机器人 Aster-1204 正在扫描蓝桥输送线', 'unverified_evidence'),
+    ('巡检机器人 Aster-1204', '巡检机器人 Aster-1204 扫描', 'unverified_evidence'),
+    ('巡检机器人 Aster-1205', '巡检机器人 Aster-1204 扫描蓝桥输送线', 'missing_endpoint'),
+])
+def test_guided_relation_requires_grounded_evidence_and_unambiguous_roles(machine_inspection, subject, evidence, outcome):
+    from knowledge_service.services.ontology import Ontology
+
+    source, turtle, facts = machine_inspection
+    facts.append((subject, evidence))
+    extractor = adapter().SemanticaExtractor()
+    rows = extractor.extract(source, Ontology(turtle))
+    assert {row['text'] for row in rows if row['kind'] == 'entity'} == {
+        '晨星视觉站', '巡检机器人 Aster-1204', '蓝桥输送线',
+    }
+    edges = [row for row in rows if row['kind'] == 'relation']
+    if outcome == 'accepted':
+        assert [row['text'] for row in edges] == ['巡检机器人 Aster-1204 inspects 蓝桥输送线']
+        assert edges[0]['metadata']['evidence'] == evidence
+        assert edges[0]['metadata']['evidence_status'] == 'exact'
+        assert extractor.review_candidates == []
+    else:
+        assert edges == []
+        if outcome == 'missing_endpoint':
+            assert extractor.extraction_diagnostics['skipped_missing_relation_endpoint'] == 1
+        else:
+            candidate, = extractor.review_candidates
+            assert (candidate['subject'], candidate['object']) == (subject, '蓝桥输送线')
+            assert candidate['proposed_type'] == 'https://test/inspects'
+            assert candidate['reason_code'] == outcome
+            assert candidate['evidence'] == source
+            assert candidate['evidence_status'] == ('exact' if outcome == 'ambiguous_roles' else 'derived_window')
+
+
+def test_ontology_ingestion_persists_ambiguous_inspection_as_pending(tmp_path, machine_inspection):
+    from fastapi.testclient import TestClient
+    from knowledge_service.api import create_app
+    from knowledge_service.integrations.embeddings import HashingEncoder
+    from ontology_seed import seed_project_ontology
+
+    source, turtle, facts = machine_inspection
+    robot_quote = '巡检机器人 Aster-1204 扫描蓝桥输送线'
+    facts.extend([('晨星视觉站', source), ('巡检机器人 Aster-1204', robot_quote)])
+    with TestClient(create_app(tmp_path / 'inspection.sqlite', HashingEncoder())) as client:
+        created = client.post('/api/projects', json={'name': '设备巡检', 'use_default_ontology': False})
+        assert created.status_code == 201, created.text
+        project = created.json()['id']
+        base = f'/api/projects/{project}'
+        seed_project_ontology(client, base, turtle)
+        profile = client.post('/api/model-profiles', json={
+            'kind': 'llm', 'name': 'Inspection fixture', 'model': 'test',
+            'base_url': 'https://example.invalid/v1', 'api_key': 'test',
+        })
+        assert profile.status_code == 201, profile.text
+        binding = client.patch(base + '/model-config', json={'kind': 'llm', 'model_id': profile.json()['id']})
+        assert binding.status_code == 200, binding.text
+        response = client.post(base + '/documents', json={'title': '设备关系', 'text': source})
+        repository = client.app.state.service.repository
+        assert response.status_code == 201, (response.text, repository.list_ingest_runs(project))
+        relations = [row for row in repository.current_records(project) if row['kind'] == 'relation']
+        assert [row['text'] for row in relations] == ['巡检机器人 Aster-1204 inspects 蓝桥输送线']
+        pending, = [row for row in repository.list_assertions(project, status='pending') if row['kind'] == 'relation']
+        assert pending['payload']['subject'] == '晨星视觉站'
+        assert pending['payload']['reason_code'] == 'ambiguous_roles'
+        assert pending['quote'] == source
+        accepted, = repository.list_assertions(project, canonical_record_id=relations[0]['id'], status='accepted')
+        assert accepted['quote'] == robot_quote
+        start = source.index(robot_quote)
+        assert (accepted['start_char'], accepted['end_char']) == (start, start + len(robot_quote))
 
 
 def test_extracted_validity_promotes_iso_and_guards_phrases_and_intervals():

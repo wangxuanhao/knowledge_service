@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from ..core.time import normalize_time
 
 
-RESOLVER_VERSION = 'document-temporal-v2'
+RESOLVER_VERSION = 'document-temporal-v3'
 TIMEZONE = 'Asia/Shanghai'
 _DATE = (r'\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2})'
          r'(?:[T \t]?\d{1,2}[:：]\d{2}(?:[:：]\d{2}(?:\.\d{1,6})?)?'
@@ -28,7 +28,10 @@ _HEADERS = {'发布日期': 'published_at', '发布时间': 'published_at',
             '失效日期': 'valid_until', '失效时间': 'valid_until',
             '废止日期': 'valid_until', '废止时间': 'valid_until',
             '修订日期': 'revised_at', '修订时间': 'revised_at',
-            '修正日期': 'revised_at', '修正时间': 'revised_at'}
+            '修正日期': 'revised_at', '修正时间': 'revised_at',
+            '版本生效日期': 'valid_from', '版本生效时间': 'valid_from',
+            '本版本生效日期': 'valid_from', '本版本生效时间': 'valid_from',
+            '版本更新日期': 'revised_at', '版本更新时间': 'revised_at'}
 _HEADER = re.compile(r'^[ \t]*(?:[-*]\s+)?(?:\*\*)?('
                      + '|'.join(_HEADERS) + r'|是否生效)(?:\*\*)?\s*[：:]\s*(?:\*\*)?')
 _HEADER_SEPARATOR = re.compile(r'[，,；;、（）()]')

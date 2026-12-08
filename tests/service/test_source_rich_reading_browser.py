@@ -136,6 +136,48 @@ def reader_page(browser, width=1440, include_ocr=False, include_pdf=False, inclu
     return page, calls, errors
 
 
+def test_adaptive_batch_window_is_hidden_until_selected_and_round_trips_from_the_mobile_drawer():
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch(headless=True, executable_path=EDGE)
+        page, _, errors = reader_page(browser, width=390)
+        page.set_default_timeout(8000)
+        page.evaluate("""() => {
+          const oldApi=window.api;
+          window.Auth.isAdmin=()=>true;
+          window.api=(url,body,method)=>{
+            if(url==='/api/ingest/capabilities')return Promise.resolve({discovery_context:{
+              default_window_tokens:18000,min_window_tokens:1024,max_window_tokens:262144}});
+            if(url.endsWith('/documents/reprocess')){
+              window.adaptiveSubmission=body;
+              return Promise.resolve({batch:{id:'adaptive-batch'},accepted_count:1,skipped:[]});
+            }
+            return oldApi(url,body,method);
+          };
+          window.LibraryWorkspace={openBatch:options=>{window.openBatchId=options.batchId;}};
+        }""")
+        page.locator('#source-batch-select').click()
+        page.locator('#source-list input[type="checkbox"]').check()
+        page.locator('#source-batch-review').click()
+        page.locator('#source-batch-confirm[open]').wait_for()
+        choice = page.get_by_label('抽取范围', exact=True)
+        window_limit = page.get_by_label('正文窗口上限', exact=True)
+        assert choice.input_value() == 'chunks'
+        assert not window_limit.is_visible()
+        choice.select_option('adaptive')
+        assert window_limit.is_visible() and window_limit.get_attribute('placeholder') == '18000'
+        window_limit.fill('100')
+        page.get_by_role('button', name='创建处理批次').click()
+        assert window_limit.get_attribute('aria-invalid') == 'true'
+        assert page.evaluate('window.adaptiveSubmission === undefined')
+        window_limit.fill('24000')
+        page.get_by_role('button', name='创建处理批次').click()
+        page.wait_for_function("window.openBatchId === 'adaptive-batch'")
+        assert page.evaluate('window.adaptiveSubmission.extraction_window_tokens') == 24000
+        assert page.evaluate('window.adaptiveSubmission.extraction_context') == 'adaptive'
+        assert not errors
+        browser.close()
+
+
 def test_library_reads_video_transcript_without_opening_a_second_reader():
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=True, executable_path=EDGE)

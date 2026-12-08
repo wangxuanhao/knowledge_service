@@ -15,6 +15,27 @@ from .llm_models import LLMKeyError, LLMModels
 
 KINDS = ('llm', 'ocr', 'embedding', 'asr')
 PROTOCOLS = {'ocr': ('blocks', 'deepseek-chat'), 'asr': ('openai-transcriptions',)}
+LLM_LIMITS = ('context_window', 'max_input_tokens', 'max_output_tokens', 'extraction_concurrency')
+LLM_CAPABILITIES = {'llm_capacity': True, 'llm_extraction_concurrency': True,
+                    'llm_apply_to_projects': True, 'llm_auto_apply_configuration': True}
+
+
+def _llm_settings(kind, stored, changes):
+    if not changes:
+        return stored
+    if kind != 'llm':
+        raise ValueError('上下文、生成额度和抽取并发只适用于 LLM')
+    settings = {**stored, **changes}
+    for key, minimum in (('context_window', 1024), ('max_input_tokens', 512), ('max_output_tokens', 128)):
+        value = settings.get(key)
+        if value is not None and (type(value) is not int or not minimum <= value <= 10_000_000):
+            raise ValueError(f'{key} 必须是在允许范围内的整数')
+    if settings.get('context_window') and (settings.get('max_output_tokens') or 0) >= settings['context_window']:
+        raise ValueError('最大输出额度必须小于总上下文长度')
+    concurrency = settings.get('extraction_concurrency')
+    if concurrency is not None and (type(concurrency) is not int or concurrency < 1):
+        raise ValueError('抽取并发上限必须是正整数')
+    return {key: value for key, value in settings.items() if key not in LLM_LIMITS or value is not None}
 
 
 @dataclass(frozen=True)
@@ -31,8 +52,16 @@ class ModelProfile:
     settings: dict = field(repr=False, default_factory=dict)
 
     def llm_config(self):
+        runtime = runtime_options()
+        context = self.settings.get('context_window')
+        if self.settings.get('max_output_tokens') is not None:
+            runtime['max_tokens'] = self.settings['max_output_tokens']
+        elif context is not None:
+            runtime['max_tokens'] = min(runtime['max_tokens'], context // 4)
         return LLMConfig(profile_id=self.id, name=self.name, base_url=self.base_url,
-                         model=self.model, api_key=self.api_key, expose_endpoint=False, **runtime_options())
+                         model=self.model, api_key=self.api_key, expose_endpoint=False,
+                         context_window=context, max_input_tokens=self.settings.get('max_input_tokens'),
+                         extraction_concurrency=self.settings.get('extraction_concurrency'), **runtime)
 
 
 class ModelProfiles:
@@ -47,15 +76,24 @@ class ModelProfiles:
     def _summary(row):
         return {key: row[key] for key in ('id', 'kind', 'name', 'backend', 'model', 'dimension')}
 
+    def _selection_summary(self, row):
+        summary = self._summary(row)
+        if row['kind'] == 'llm':
+            settings = json.loads(row['settings'])
+            summary.update({key: settings[key] for key in LLM_LIMITS if key in settings})
+            summary['revision'] = row['revision']
+        return summary
+
     def _public(self, row):
-        return self._summary(row) | {
+        return self._selection_summary(row) | {
             'base_url': row['base_url'], 'protocol': row['protocol'],
             'has_api_key': bool(row['api_key_encrypted']), 'enabled': row['enabled'],
             'builtin': row['builtin'], 'projects': self.store.references(row['family_id']),
         }
 
     def list(self):
-        return {'items': [self._public(row) for row in self.store.list()]}
+        return {'items': [self._public(row) for row in self.store.list()],
+                'capabilities': LLM_CAPABILITIES}
 
     def resolve_id(self, ident):
         row = self.store.row(ident)
@@ -121,42 +159,60 @@ class ModelProfiles:
                 'model': model, 'api_key_encrypted': encrypted, 'dimension': dimension, 'protocol': protocol}
 
     def create(self, *, kind, name, base_url, model, api_key='', dimension=None, protocol='',
-               ident=None, settings=None):
+               ident=None, settings=None, **limits):
         if kind not in KINDS:
             raise ValueError('未知模型类型')
         ident = ident or str(uuid4())
         values = self._normalize(kind, name, base_url, model, api_key, dimension, protocol)
-        with self.repository._transaction():
+        settings = _llm_settings(kind, settings or {}, limits)
+        with self.repository.unit_of_work():
             return self._public(self.store.insert({
                 'id': ident, 'family_id': ident, 'revision': 1, 'kind': kind,
-                'backend': 'api', 'enabled': True, 'settings': settings or {}, **values,
+                'backend': 'api', 'enabled': True, 'settings': settings, **values,
             }))
 
-    def update(self, ident, **changes):
-        with self.repository._transaction():
+    def update(self, ident, *, apply_to_projects=None, **changes):
+        with self.repository.unit_of_work():
             row = self.store.row(ident, lock=True)
             if row['builtin'] or not row['latest']:
                 raise ModelConflict('请选择当前可编辑的模型配置')
             enabled = changes.pop('enabled', row['enabled'])
+            if apply_to_projects and (row['kind'] != 'llm' or not enabled):
+                raise ValueError('只有已启用的大语言模型可以应用到项目')
             fields = {key: changes.get(key, row[key])
                       for key in ('name', 'base_url', 'model', 'dimension', 'protocol')}
             values = self._normalize(row['kind'], **fields, api_key=changes.get('api_key', ''),
                                      previous=row['api_key_encrypted'])
-            if all(row[key] == value for key, value in values.items()):
+            changed_connection = any(values[key] != row[key] for key in
+                                     ('base_url', 'model', 'protocol', 'api_key_encrypted'))
+            auto_apply = (apply_to_projects is None and row['kind'] == 'llm' and enabled
+                          and bool(changes) and not changed_connection)
+            current_settings = json.loads(row['settings'])
+            changed_model = any(values[key] != row[key] for key in ('base_url', 'model', 'dimension'))
+            base_settings = ({key: value for key, value in current_settings.items() if key not in LLM_LIMITS}
+                             if changed_model else current_settings)
+            settings = _llm_settings(row['kind'], base_settings,
+                                     {key: changes[key] for key in LLM_LIMITS if key in changes})
+            if settings == current_settings and all(row[key] == value for key, value in values.items()):
                 self.store.db.execute('UPDATE model_profiles SET enabled=? WHERE id=?', (enabled, ident))
-                return self._public(self.store.row(ident))
-            settings = json.loads(row['settings'])
-            if any(values[key] != row[key] for key in ('base_url', 'model', 'dimension')):
-                settings.pop('legacy_identity', None)
-                settings.pop('local_fallback', None)
-            self.store.db.execute('UPDATE model_profiles SET latest=false WHERE id=?', (ident,))
-            return self._public(self.store.insert(row | values | {
-                'id': str(uuid4()), 'revision': row['revision'] + 1,
-                'enabled': enabled, 'settings': settings,
-            }))
+                saved = self.store.row(ident)
+            else:
+                if changed_model:
+                    settings = dict(settings)
+                    settings.pop('legacy_identity', None)
+                    settings.pop('local_fallback', None)
+                self.store.db.execute('UPDATE model_profiles SET latest=false WHERE id=?', (ident,))
+                saved = self.store.insert(row | values | {
+                    'id': str(uuid4()), 'revision': row['revision'] + 1,
+                    'enabled': enabled, 'settings': settings,
+                })
+            result = self._public(saved)
+            if auto_apply or apply_to_projects:
+                result['applied_projects'] = self.store.apply_llm_revision(saved['id'], same_connection=auto_apply)
+            return result
 
     def delete(self, ident):
-        with self._use_lock, self.repository._transaction():
+        with self._use_lock, self.repository.unit_of_work():
             row = self.store.row(ident)
             if row['builtin']:
                 raise ModelConflict('本地内置模型不能删除')
@@ -165,7 +221,7 @@ class ModelProfiles:
     def project(self, project_id, *, dimension=None):
         self.repository.get_project(project_id)
         bindings = self.store.bindings(project_id)
-        selection = {kind: self._summary(self.store.row(bindings[kind]['model_id']))
+        selection = {kind: self._selection_summary(self.store.row(bindings[kind]['model_id']))
                      if kind in bindings else None for kind in KINDS}
         pending = bindings.get('embedding', {}).get('pending_model_id')
         options = {kind: [] for kind in KINDS}
@@ -173,14 +229,15 @@ class ModelProfiles:
             compatible = (row['kind'] != 'embedding' or row['builtin']
                           or (dimension is not None and row['dimension'] == dimension))
             if row['enabled'] and compatible:
-                options[row['kind']].append(self._summary(row))
+                options[row['kind']].append(self._selection_summary(row))
         return {'bindings': selection, 'options': options,
+                'capabilities': LLM_CAPABILITIES,
                 'pending_embedding': self._summary(self.store.row(pending)) if pending else None}
 
     def bind(self, project_id, kind, ident, *, dimension=None, pending_embedding=True):
         if kind not in KINDS or (ident is None and kind != 'llm'):
             raise ValueError('该能力需要选择一个模型配置')
-        with self.repository._transaction():
+        with self.repository.unit_of_work():
             self.repository.get_project(project_id)
             if ident:
                 row = self.store.row(ident, lock=True)

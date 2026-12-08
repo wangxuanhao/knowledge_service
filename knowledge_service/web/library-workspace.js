@@ -53,8 +53,6 @@
     const sections={upload:node('section','library-operation'),batches:node('section','library-operation'),structured:node('section','library-operation')};
     const tabs={};
     tabs.batches=button('处理批次',()=>open('batches',{materialCategory:uploadMaterial}));
-    tabs.drafts=button('上传草稿与解析',()=>open('upload',{progress:true,materialCategory:uploadMaterial}),'secondary admin-only');
-    tabs.upload=button('上传平台规则',()=>open('upload',{materialCategory:uploadMaterial}),'secondary admin-only');
     tabs.structured=button('结构化导入',()=>open('structured',{materialCategory:uploadMaterial}),'secondary admin-only');
     for(const [key,tab] of Object.entries(tabs)){tab.dataset.libraryView=key;nav.append(tab);}
     sections.upload.append(panel);sections.batches.append(batches);
@@ -129,26 +127,22 @@
       if(currentState.step===2)updateSummary();shell.body.scrollTop=0;
     }
     let uploadMaterial='platform_rule';
-    function open(mode,{trigger,progress=false,materialCategory}={}){
+    function open(mode,{trigger,materialCategory}={}){
       try{
         const view=state.open(mode,project());
         mode=view.mode;
         if(materialCategory)uploadMaterial=materialCategory;
-        else if(mode==='upload'&&!progress)uploadMaterial='platform_rule';
+        else if(mode==='upload')uploadMaterial='platform_rule';
         sections.upload.hidden=mode!=='upload';sections.batches.hidden=mode!=='batches';sections.structured.hidden=mode!=='structured';
-        tabs.drafts.hidden=!preparation||!root.Auth?.isAdmin?.();
         tabs.batches.setAttribute('aria-pressed',String(mode==='batches'));
-        tabs.drafts.setAttribute('aria-pressed',String(progress));
         const uploadLabel=uploadMaterial==='regulatory'?'上传监管依据':'上传平台规则';
-        tabs.upload.textContent=uploadLabel;
-        tabs.upload.setAttribute('aria-pressed',String(mode==='upload'&&!progress));
         tabs.structured.setAttribute('aria-pressed',String(mode==='structured'));
-        title.textContent=mode==='batches'||progress?'处理进度':{upload:uploadLabel,structured:'结构化记录导入'}[mode];
-        if(description)description.textContent=mode==='batches'?'查看上传提交和批量重处理的结果。':progress?
-          '查看提交前的文件解析进度。':mode==='upload'?'选好文件后，可配置资料字段和处理方式。':'';
+        title.textContent={upload:uploadLabel,batches:'处理进度',structured:'结构化记录导入'}[mode];
+        if(description)description.textContent=mode==='batches'?'查看上传提交和批量重处理的结果。':
+          mode==='upload'?'选好文件后，可配置资料字段和处理方式。':'';
         context.textContent='当前项目：'+(get('project').selectedOptions?.[0]?.textContent||view.project);
         notice.textContent='';clearTimeout(noticeTimer);host.classList.remove('hidden');shell.open({trigger});if(mode==='upload')setStep(view.step);
-        if(preparation){if(mode==='upload')void preparation.open({progress,materialCategory:uploadMaterial});else preparation.close();}
+        if(preparation){if(mode==='upload')void preparation.open({materialCategory:uploadMaterial});else preparation.close();}
         root.IngestBatches?.visibilityChanged();
         if(mode==='upload'){void root.IngestBatches?.loadCapabilities();void root.loadApplicabilityVocabulary?.();void root.IngestOntology?.refresh();}
         if(mode==='batches')root.IngestBatches?.loadRecent();return true;
@@ -180,11 +174,14 @@
       sections.upload.prepend(preparationHost);
       const slot=get('ingest-mode-slot');
       preparation=root.PreparationView.mount(preparationHost,{project,modeSlot:slot,advanced,
+        createDiscoveryControls:root.SourcesView?.discoveryContextControls,
         settings(){
           const mode=get('extraction-mode').value;
           const parsing=readParseSettings();
           if(uploadMaterial==='regulatory')parsing.chunk_strategy='regulatory';
-          return {...parsing,...root.IngestOntology.settings(project(),mode),extraction_mode:mode};
+          const requested=get('ingest-concurrency').value;
+          const concurrency=requested&&requested!=='auto'?{requested_concurrency:Number(requested)}:{};
+          return {...parsing,...root.IngestOntology.settings(project(),mode),...concurrency,extraction_mode:mode};
         },
         onPublished(result){
           const view=state.snapshot();

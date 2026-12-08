@@ -926,6 +926,15 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     const sourceChunks=result.source_chunks||[];
     const contextChunks=result.context_chunks||[];
     const hits=result.hits||[];
+    const pending=result.index_pending===true;
+    const partial=pending||result.complete===false;
+    const emptyHit=pending?'已同步范围内未命中':partial?'本次检索未命中':'暂无命中';
+    const emptyChannel='<p class="subtle">'+emptyHit+'</p>';
+    const {applied_seq:applied,watermark}=result.index_coverage||{};
+    const checkpoint=Number.isSafeInteger(applied)&&Number.isSafeInteger(watermark)?`（项目变更进度 ${applied} / ${watermark}）`:'';
+    const notice=partial?`<p class="subtle" role="status">${pending?
+      '索引正在同步'+checkpoint+'。当前仅显示已同步且已核验的命中，请在同步完成后重新检索。':
+      '本次检索覆盖不完整，结果可能遗漏匹配项。'}</p>`:'';
     const presentation=window.QaPresentation;
     const isExpansion=presentation?.isExpansionRow||((row)=>['ontology_entity_type','ontology_type'].includes(row?.retrieval_channel));
     const expansion=result.ontology_expansion;
@@ -974,16 +983,16 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
       (sourceChunks.length?`<div class="hit-source-label">命中知识的来源原文</div>`+sourceChunks.map(r=>entry(r,'chunk',true)).join(''):'')+
       (chunkHits.length?`<div class="hit-source-label">检索到的正文片段</div>`+chunkHits.map(r=>entry(r,'chunk')).join(''):'')+
       (contextChunks.length?`<div class="hit-source-label">命中条款的前后文（不参与排名）</div>`+contextChunks.map(r=>entry(r,'chunk',true)).join(''):'')+
-      (chunkTotal?'':'<p class="subtle">暂无命中</p>')+`</section>`;
+      (chunkTotal?'':emptyChannel)+`</section>`;
     const platformSummary=(result.platform_groups||[]).length
       ?`<section><h3 class="hit-kind">按适用范围分组</h3>${result.platform_groups.map(group=>
-        `<p class="subtle">${esc(platformGroupLabel(group))} · ${group.hits?.length||0} 条命中${group.hits?.length?'':'（当前范围无资料）'}</p>`).join('')}</section>`:'';
+        `<p class="subtle">${esc(platformGroupLabel(group))} · ${group.hits?.length||0} 条命中${group.hits?.length?'':`（${partial?emptyHit:'当前范围无资料'}）`}</p>`).join('')}</section>`:'';
     let content=[
       platformSummary,
-      `<section><h3 class="hit-kind">匹配实体 <small>${entities.length} / ${result.channel_quotas?.entity??5}</small></h3>${entities.map(r=>entry(r,'entity')).join('')||'<p class="subtle">暂无命中</p>'}</section>`,
-      `<section><h3 class="hit-kind">属性值 <small>${attributes.length} / ${result.channel_quotas?.attribute??5}</small></h3>${attributes.map(r=>entry(r,'attribute')).join('')||'<p class="subtle">暂无命中</p>'}</section>`,
+      `<section><h3 class="hit-kind">匹配实体 <small>${entities.length} / ${result.channel_quotas?.entity??5}</small></h3>${entities.map(r=>entry(r,'entity')).join('')||emptyChannel}</section>`,
+      `<section><h3 class="hit-kind">属性值 <small>${attributes.length} / ${result.channel_quotas?.attribute??5}</small></h3>${attributes.map(r=>entry(r,'attribute')).join('')||emptyChannel}</section>`,
       chunkSection,
-      `<section><h3 class="hit-kind">关系链路 <small>${relations.length} / ${result.channel_quotas?.relation??5}</small></h3>${relations.map(r=>entry(r,'relation')).join('')||'<p class="subtle">暂无命中</p>'}</section>`,
+      `<section><h3 class="hit-kind">关系链路 <small>${relations.length} / ${result.channel_quotas?.relation??5}</small></h3>${relations.map(r=>entry(r,'relation')).join('')||emptyChannel}</section>`,
     ].join('');
     if(hasExpansion){
       const split=presentation?.partitionExpansion?.(hits)||{direct:hits.filter(row=>!isExpansion(row)),supplemental:hits.filter(isExpansion)};
@@ -1016,7 +1025,7 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
       content=platformSummary+resultSection('direct','直接命中',direct,'','本次检索没有直接命中。')+
         resultSection('supplemental','本体扩展补充',supplemental,summary,empty)+provenance;
     }
-    get('hits').innerHTML=content;
+    get('hits').innerHTML=notice+content;
     get('hits').querySelectorAll('[data-attribute-fact]').forEach(button=>button.onclick=()=>{
       window.EntityAttributePanel?.open({entity:{id:button.dataset.attributeOwner,text:'实体属性'},projectId:current,
         scope:frozenAuthority,predicate:button.dataset.attributePredicate,focusRecordId:button.dataset.attributeFact,
@@ -1077,7 +1086,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
       Array.isArray(value)?value.length:value?.mode==='specific'||window.ApplicabilityUI?.includesUnfilled?.(value));
     const resolvedScope=explicitScope?window.ApplicabilityUI?.describe?.(result.query_scope||result.scope||result):
       body.filters||body.valid_at||body.known_at?'按已设置的 Metadata 条件检索':'全项目 · 未设置 Metadata 限制';
-    get('search-summary').textContent=`${modeLabel} · ${result.candidate_count} 候选 · ${result.hits.length} 命中 · ${(performance.now()-started).toFixed(0)} ms${expansionSummary(result)}${resolvedScope?' · '+resolvedScope:''}`;
+    const coverage=result.index_pending?'已同步范围':result.complete===false?'部分覆盖':'';
+    get('search-summary').textContent=`${modeLabel}${coverage?' · '+coverage:''} · ${result.candidate_count} 候选 · ${result.hits.length} 命中 · ${(performance.now()-started).toFixed(0)} ms${expansionSummary(result)}${resolvedScope?' · '+resolvedScope:''}`;
     updateChip();
   }
   // 图谱渲染器的唯一实现，显式挂到 window（不再依赖非严格模式下的隐式全局赋值）。
@@ -1632,6 +1642,7 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
   mode.innerHTML='<option value="ontology">使用项目本体 · 正式入图</option><option value="discovery">开放本体发现 · 候选暂存</option><option value="documents">仅文档检索 · 不抽取图谱</option>';
   const modeLabel=document.createElement('label');modeLabel.className='extraction-mode-control';modeLabel.innerHTML='<span>解析模式 <b>必选</b></span>';modeLabel.append(mode);
   const help=document.createElement('p');help.id='extraction-mode-help';help.className='extraction-mode-help';
+  mode.setAttribute('aria-describedby',help.id);
   // 2026-10-05：写入页改为纯文件上传，解析模式是\"文件会被怎样处理\"的唯一总开关，
   // 从高级区挪到面板最顶部的占位槽（#ingest-mode-slot）——发送前一眼可见、不会再误操作。
   const slot=document.getElementById('ingest-mode-slot');

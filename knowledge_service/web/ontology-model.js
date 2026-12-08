@@ -990,7 +990,12 @@
     let candidates;
     if(!d)candidates='<p class="om-task-error">候选待办读取失败，数量暂不可用。</p><button type="button" id="om-retry-candidate-tasks" class="om-btn">重新读取待办</button>';
     else if(pending===0)candidates=`<p>暂无待核对候选${d.published===false?' · 尚未发布本体':''}</p>`;
-    else candidates=`<p title="从资料候选补充本体">${pendingCandidateSummary(d)}</p><button type="button" ${candidateControl} class="om-btn primary" title="打开清单与预览不会创建草案；确认加入后仍需审核发布" ${S.preview?'disabled':''}>按资料核对候选</button>`;
+    else {
+      const groups=d.term_group_counts;
+      const grouped=Number.isInteger(groups?.total)&&groups.total>0;
+      candidates=grouped?`<p>${groups.candidate_count} 条候选 · ${groups.total} 个术语组</p><button type="button" id="om-candidate-term-groups" class="om-btn primary" title="查找重复术语和可复用的定义，查看原文" ${S.preview?'disabled':''}>按术语查重</button>`:`<p title="从资料候选补充本体">${pendingCandidateSummary(d)}</p>`;
+      candidates+=`<button type="button" ${candidateControl} class="om-btn${grouped?'':' primary'}" title="按资料选择候选，确认入库或加入草案" ${S.preview?'disabled':''}>${grouped?'按资料处理':'按资料核对候选'}</button>`;
+    }
     const hasDraft=!!S.draft?.id&&OPEN_STATES.includes(S.draft.status);
     const chooseDraft=!hasDraft&&S.draftChoices.length>0;
     let drafts='';
@@ -1002,6 +1007,7 @@
       drafts+=`<button type="button" id="om-view-draft-work" class="om-btn" title="查看草案定义、关联知识和审核发布清单">${hasDraft?'查看草案与关联知识':chooseDraft?'选择草案继续审核':'查找关联草案'}</button>`;
     }else if(included===0)drafts+='<p class="om-task-note">暂无草案关联候选待发布</p>';
     host.innerHTML=heading+candidates+(drafts?`<div class="om-task-draft">${drafts}</div>`:'');
+    document.getElementById('om-candidate-term-groups')?.addEventListener('click',event=>window.OntologyIntake?.openTermGroups(event.currentTarget));
     document.getElementById(candidateId)?.addEventListener('click',()=>openIntake());
     document.getElementById('om-view-draft-work')?.addEventListener('click',()=>openWorkspace(hasDraft?'facts':'definitions'));
     for(const id of ['om-retry-candidate-tasks','om-retry-draft-tasks'])document.getElementById(id)?.addEventListener('click',()=>{void refresh();});

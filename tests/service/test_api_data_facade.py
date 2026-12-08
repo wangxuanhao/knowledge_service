@@ -17,7 +17,7 @@ def active_cursor(**changes):
             'rebuild_state': {'index_version': 1, 'phase': 'ready'}, **changes}
 
 
-def index_app(cursor, watermark=5, *,
+def index_app(cursor, watermark=5, *, published=None,
               projection_sync=SimpleNamespace(schema_version=3, adapters={})):
     calls = []
 
@@ -39,6 +39,18 @@ def index_app(cursor, watermark=5, *,
         calls.append(('index_summary', project, index_version))
         return {'record_counts': {}, 'indexed_record_counts': {}, 'job': None}
 
+    def read_published(project, schema_version):
+        calls.append(('published_index', project, schema_version))
+        return published
+
+    def read_reconciliation(project):
+        calls.append(('reconciliation_job', project))
+        return None
+
+    def read_failures(project, index_version):
+        calls.append(('encoding_failures', project, index_version))
+        return 0, []
+
     def read_job(project):
         calls.append(('index_job', project))
         return None
@@ -53,7 +65,9 @@ def index_app(cursor, watermark=5, *,
 
     repository = SimpleNamespace(get_project=get_project, projections=SimpleNamespace(
         cursor=read_cursor, project_watermark=read_watermark, index_summary=read_summary,
-        index_job=read_job, has_indexable_records=has_indexable_records))
+        index_job=read_job, has_indexable_records=has_indexable_records,
+        published_search_index=read_published, reconciliation_job=read_reconciliation,
+        encoding_failures=SimpleNamespace(summary=read_failures)))
     repository.independent_read_view = lambda: nullcontext(repository)
     service = SimpleNamespace(data=ApplicationData(repository), projection_sync=projection_sync)
     app = FastAPI()
@@ -86,9 +100,17 @@ def test_index_status_preserves_delivery_payload(cursor, state, last_error, coll
                                'automatic': False, 'watermark': 5,
                                'applied_seq': (cursor or {}).get('applied_seq', 0),
                                'index_version': index_version, 'embedding_model': None,
-                               'record_counts': {}, 'indexed_record_counts': {}, 'job': None}
-    assert calls == [('get_project', 'selected'), ('cursor', 'selected', 'milvus'),
-                     ('watermark', 'selected'), ('index_summary', 'selected', index_version)]
+                               'record_counts': {}, 'indexed_record_counts': {}, 'job': None,
+                               'searchable': False, 'search_applied_seq': None, 'verified_seq': None,
+                               'reconciliation': None,
+                               **({'encoding_failure_count': 0, 'encoding_failures': []}
+                                  if index_version else {})}
+    expected = [('get_project', 'selected'), ('cursor', 'selected', 'milvus'),
+                ('watermark', 'selected'), ('index_summary', 'selected', index_version),
+                ('reconciliation_job', 'selected')]
+    if index_version:
+        expected.append(('encoding_failures', 'selected', index_version))
+    assert calls == expected
 
 
 def test_index_status_poll_skips_record_and_receipt_counts():
@@ -99,8 +121,23 @@ def test_index_status_poll_skips_record_and_receipt_counts():
     status = response.json()
     assert status['state'] == 'ready' and status['job'] is None
     assert 'record_counts' not in status and 'indexed_record_counts' not in status
+    assert 'reconciliation' not in status and 'encoding_failures' not in status
     assert calls == [('get_project', 'selected'), ('cursor', 'selected', 'milvus'),
-                     ('watermark', 'selected'), ('index_job', 'selected')]
+                     ('watermark', 'selected'), ('index_job', 'selected'),
+                     ('encoding_failures', 'selected', 1)]
+
+
+def test_index_status_separates_searchable_published_coverage_from_build_progress():
+    sync = SimpleNamespace(schema_version=3, adapters={'milvus': object()})
+    app, calls = index_app(active_cursor(applied_seq=47), watermark=55, projection_sync=sync,
+                           published={'index_version': 1, 'embedding_model': 'test', 'applied_seq': 41})
+    with TestClient(app) as client:
+        response = client.get('/api/projects/selected/indexes/status?include_counts=false')
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert status['state'] == 'building' and status['searchable'] is True
+    assert (status['search_applied_seq'], status['applied_seq'], status['watermark']) == (41, 47, 55)
+    assert ('published_index', 'selected', 3) in calls
 
 
 def test_compact_status_reports_empty_unbuilt_projects_without_counting():

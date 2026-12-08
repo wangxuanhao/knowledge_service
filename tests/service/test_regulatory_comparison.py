@@ -56,6 +56,44 @@ def test_review_queue_filters_exact_match_scope(tmp_path):
         assert len(client.get(url).json()['items']) == 4
 
 
+def test_bulk_link_confirms_current_selected_candidates_only(tmp_path):
+    from knowledge_service.api.regulatory_comparison import install
+    from knowledge_service.repository.core import Repository
+    from knowledge_service.repository.document_scope_correction import COMPARISON_REVIEW_PREFIX
+    from knowledge_service.repository.regulatory_comparison import RegulatoryComparisonStore
+
+    repo = Repository(tmp_path / 'bulk-regulatory-review')
+    project = repo.create_project('批量法规映射')['id']
+    law = repo.put_record(project, {'id': 'law', 'kind': 'chunk', 'source_id': 'law-doc', 'text': '第十条'})
+    rules = [repo.put_record(project, {'id': name, 'kind': 'chunk', 'source_id': 'rules', 'text': name})
+             for name in ('current', 'stale', 'scope-review', 'not-selected')]
+    store = RegulatoryComparisonStore(repo)
+    store.add(project, law, '', '', rules, True)
+    rows = {row['rule_chunk_version']: row['id'] for row in store.listing(project, status='pending')}
+    selected, stale, scope_review, unselected = [rows[rule['version_id']] for rule in rules]
+    repo.put_record(project, {'id': 'stale', 'kind': 'chunk', 'source_id': 'rules', 'text': '新版'},
+                    expected_version=rules[1]['version'])
+    repo.save_artifact('regulatory_comparison_scope_review', {
+        'id': f'{COMPARISON_REVIEW_PREFIX}{project}:{scope_review}', 'project_id': project,
+        'status': 'needs_review',
+    })
+
+    app = FastAPI()
+    app.state.auth_disabled = True
+    install(app, SimpleNamespace(repository=repo))
+    url = f'/api/projects/{project}/regulatory-comparison/reviews/confirm-selected'
+    with TestClient(app) as client:
+        response = client.post(url, json={'ids': [selected, stale, scope_review, selected, 'missing']})
+        assert response.status_code == 200, response.text
+        assert response.json() == {'confirmed_ids': [selected], 'skipped_ids': [stale, scope_review, 'missing']}
+        assert client.post(url, json={'ids': [selected]}).json() == {
+            'confirmed_ids': [], 'skipped_ids': [selected],
+        }
+    confirmed, = store.listing(project, status='confirmed')
+    assert confirmed['id'] == selected and confirmed['reviewed_at'] and confirmed['reviewed_by']
+    assert unselected in {row['id'] for row in store.listing(project, status='pending')}
+
+
 def test_matches_are_reviewed_once_and_readable_from_both_documents(tmp_path):
     from knowledge_service.repository.core import Repository
     from knowledge_service.services.regulatory_comparison import ComparisonConflict, RegulatoryComparison
@@ -142,7 +180,7 @@ def test_reverse_candidates_and_manual_confirmation_use_both_current_versions(tm
     def search(p, request):
         assert p == project
         assert request['query'] == 'rule'
-        assert request['filters']['value'] == 'regulatory'
+        assert request['filters'] == {'field': 'source_id', 'op': 'in', 'value': ['law']}
         return {'hits': [evidence['rule'], evidence['law']], 'complete': True}
 
     app = FastAPI()
@@ -179,11 +217,62 @@ def test_reverse_candidates_and_manual_confirmation_use_both_current_versions(tm
         }
         confirmed = client.get(root + '/reviews', params={'status': 'confirmed', 'platform': '候选确认测试'}).json()['items'][0]
         assert confirmed['reviewed_by'] and confirmed['reviewed_at'] and confirmed['reason'] == ''
+        revoke = root + '/reviews/' + confirmed['id'] + '/revoke'
+        assert client.post(revoke, json={'reason': '  '}).status_code == 422
+        assert client.post(revoke, json={'reason': '关联到错误的规则片段'}).json() == {'status': 'rejected'}
+        assert client.post(revoke, json={'reason': '重复撤销'}).status_code == 409
+        assert client.get(root + '/reviews', params={'status': 'confirmed', 'platform': '候选确认测试'}).json()['items'] == []
+        history = repo.get_artifact('regulatory_comparison_revocation', 'comparison-revocation:' + confirmed['id'])
+        assert history['previous']['reviewed_at'] == confirmed['reviewed_at']
+        assert history['reason'] == '关联到错误的规则片段'
         assert client.post(root + '/manual', json={**manual, 'rule_chunk_version': law}).status_code == 404
         repo.put_record(project, {'id': 'rule-chunk', 'kind': 'chunk', 'source_id': 'rule',
                                   'text': '新版平台规则', 'metadata': evidence['rule']['metadata']},
                         expected_version=evidence['rule']['version'])
         assert client.post(root + '/manual', json=manual).status_code == 409
+
+
+def test_replacing_an_association_preserves_it_when_replacement_is_rejected(tmp_path):
+    from knowledge_service.api.regulatory_comparison import install
+    from knowledge_service.repository.core import Repository
+
+    repo = Repository(tmp_path / 'replace-regulatory-link')
+    project = repo.create_project('更正关联')['id']
+    versions = {}
+    for name, category in [('law', 'regulatory'), ('old', 'platform_rule'),
+                           ('blocked', 'platform_rule'), ('new', 'platform_rule')]:
+        metadata = {'status': 'ready', 'material_category': category, 'title': name,
+                    'applicability': {'platforms': {'mode': 'specific', 'values': ['京东']}}}
+        repo.put_record(project, {'id': name, 'kind': 'document', 'text': name, 'metadata': metadata})
+        versions[name] = repo.put_record(project, {'id': name + '-chunk', 'kind': 'chunk', 'source_id': name,
+                                                   'text': name, 'metadata': metadata})['version_id']
+    app = FastAPI()
+    install(app, SimpleNamespace(repository=repo))
+    app.state.auth_disabled = True
+    root = f'/api/projects/{project}/regulatory-comparison'
+
+    with TestClient(app) as client:
+        def pair(rule):
+            return {'regulation_chunk_version': versions['law'], 'rule_chunk_version': versions[rule]}
+
+        for rule in ('old', 'blocked'):
+            assert client.post(root + '/manual', json=pair(rule)).status_code == 200
+        rows = client.get(root + '/reviews', params={'status': 'confirmed'}).json()['items']
+        assert {row['platform'] for row in rows} == {'京东'}
+        by_rule = {row['rule_document_id']: row for row in rows}
+        blocked, old = by_rule['blocked'], by_rule['old']
+        assert old['can_replace']
+        assert client.post(root + f'/reviews/{blocked["id"]}/revoke', json={'reason': '已有裁决'}).status_code == 200
+        replace = root + f'/reviews/{old["id"]}/replace'
+        assert client.post(replace, json=pair('blocked')).status_code == 409
+        still_confirmed = client.get(root + '/reviews', params={'status': 'confirmed'}).json()['items']
+        assert [row['id'] for row in still_confirmed] == [old['id']]
+        assert client.post(replace, json=pair('new')).json() == {'status': 'confirmed'}
+        confirmed = client.get(root + '/reviews', params={'status': 'confirmed'}).json()['items']
+        assert [(row['rule_document_id'], row['platform']) for row in confirmed] == [('new', '京东')]
+        assert client.post(replace, json=pair('new')).status_code == 409
+        rejected = client.get(root + '/reviews', params={'status': 'rejected'}).json()['items']
+        assert {row['id'] for row in rejected} == {blocked['id'], old['id']}
 
 
 def test_uploaded_regulation_keeps_article_numbers_and_source_locations(tmp_path):

@@ -21,6 +21,14 @@ test('failure CSV quotes formulas, separators and newlines',()=>{
   const csv=ui.failureCsv([{original_name:'=SUM(1,2)',public_error:'a\nb',error_code:'llm_timeout'}]);
   assert.match(csv,/"'=SUM\(1,2\)"/);assert.match(csv,/"a\nb"/);
 });
+test('failure CSV distinguishes adaptive windows from retrieval slices',()=>{
+  const csv=ui.failureCsv([{original_name:'adaptive.md',failed_chunk_ordinal:2048},
+    {original_name:'sliced.md',failed_chunk_ordinal:3,extraction_context:'chunks'}],
+    {extraction_mode:'discovery',extraction_context:'adaptive'});
+  assert.match(csv,/"adaptive\.md","","抽取窗口失败"/);
+  assert.match(csv,/"sliced\.md","","第 4 个切片"/);
+  assert.doesNotMatch(csv,/2048|2049/);
+});
 
 test('partial upload sessions cannot silently retain a different ontology release',()=>{
   assert.throws(()=>ui.assertSessionSettings({extraction_mode:'ontology',ontology_id:'old'},

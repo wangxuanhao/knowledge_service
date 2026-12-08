@@ -83,5 +83,15 @@ def job_handlers(service, uploads):
                                       project_id, payload, progress,
                                       nudge=service.projection_drain)
 
+    def regulatory_sync(payload, project_id, progress, task_id):
+        from .regulatory_sync import RegulatorySync
+        return RegulatorySync(service).run(project_id, payload, progress, task_id)
+
+    def discovery_confirmation(payload, project_id, progress, task_id):
+        from .discovery_auto_confirmation import confirm_batch_discovery
+        with service.repository.independent_writer() as repo:
+            return confirm_batch_discovery(repo, project_id, payload['batch_id'], progress)
+
     return {'ingest': ingest, 'ingest_upload': upload,
-            'semantic_index': semantic_index, 'index_reconciliation': index_reconciliation}
+            'semantic_index': semantic_index, 'index_reconciliation': index_reconciliation,
+            'regulatory_sync': regulatory_sync, 'discovery_confirmation': discovery_confirmation}

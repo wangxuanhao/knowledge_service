@@ -8,6 +8,7 @@ from pathlib import Path
 from ..core.logging import log_context, project_operation
 from ..models import IngestCapabilities, UploadOptions
 from ..integrations.document_parser import SUPPORTED_EXTENSIONS, MAX_TEXT_CHARS
+from ..repository.ingest_batch_store import ITEM_FAILURE_FIELDS
 
 LOG = logging.getLogger(__name__)
 
@@ -27,7 +28,9 @@ def capabilities():
         max_file_bytes=_positive('KNOWLEDGE_INGEST_MAX_FILE_BYTES',25_000_000),
         max_batch_bytes=_positive('KNOWLEDGE_INGEST_MAX_BATCH_BYTES',1_000_000_000),
         concurrency_choices=['auto',1,2,4,8],server_concurrency_limit=_positive('KNOWLEDGE_INGEST_DOCUMENT_CONCURRENCY',4),
-        llm_concurrency_limit=_positive('KNOWLEDGE_LLM_CONCURRENCY',2),ocr_concurrency_limit=_positive('KNOWLEDGE_OCR_CONCURRENCY',1),
+        llm_concurrency_limit=(_positive('KNOWLEDGE_LLM_CONCURRENCY',2)
+                               if os.getenv('KNOWLEDGE_LLM_CONCURRENCY','').strip() else None),
+        ocr_concurrency_limit=_positive('KNOWLEDGE_OCR_CONCURRENCY',1),
         ocr_available=_ocr_available(),ocr_languages=['zh','en'],ocr_image_extensions=['.png','.jpg','.jpeg','.webp','.bmp','.gif','.tif','.tiff'],
         ocr_max_pixels=_positive('KNOWLEDGE_OCR_MAX_PIXELS',40_000_000),asr_available=_asr_available(),
         asr_max_duration_seconds=min(600,_positive('KG_VIDEO_ASR_MAX_DURATION_SECONDS',600)),
@@ -45,6 +48,11 @@ def _asr_available():
 # 条目的公开表示去掉原文件字节、对象存储键和租约信息。界面状态按用户动作命名，例如 failed 显示为 needs_attention。
 def public_item(row):
     row={k:v for k,v in row.items() if k not in ('content','upload_object_id','storage_key','upload_storage_key','lease_owner','lease_token','lease_until')}
+    if row['status'] == 'succeeded':
+        # 早期自动重试成功的条目可能仍带有上一轮的失败信息。
+        for field in ITEM_FAILURE_FIELDS:
+            if field in row:
+                row[field] = None
     row['status']={'pending':'queued','succeeded':'completed','failed':'needs_attention'}.get(row['status'],row['status'])
     return row
 
@@ -65,6 +73,9 @@ class IngestBatches:
         self.service=service;self.store=store;self.limits=limits or capabilities();self.sources=sources
     def create(self,project_id,settings,actor=None):
         self.service.data.get_project(project_id)
+        settings = settings.model_dump() if hasattr(settings, 'model_dump') else dict(settings)
+        if settings.get('extraction_mode') == 'discovery' and not settings.get('ontology_id'):
+            settings['ontology_id'] = self.service.data.current_ontology_id(project_id)
         batch = self.store.create_batch(project_id,settings,actor)
         with log_context(project_id=project_id, batch_id=batch['id']):
             LOG.info('已创建摄取批次')
@@ -139,8 +150,11 @@ class IngestBatches:
             with log_context(project_id=project_id, batch_id=batch_id):
                 LOG.info('已重新排队批次中的失败条目')
             return result
+        from .llm_runtime import pin_project_llm
+        manager = getattr(self.service, 'llm_models', None)
+        pin_llm = (lambda: pin_project_llm(manager, 'ingest-batch:' + batch_id, project_id)) if manager else None
         result = self.store.transition(project_id,batch_id,action,
-                                       server_concurrency_limit=self.limits.server_concurrency_limit)
+                                       server_concurrency_limit=self.limits.server_concurrency_limit, pin_llm=pin_llm)
         with log_context(project_id=project_id, batch_id=batch_id):
             LOG.info('已执行批次状态操作 · 操作=%s 状态=%s', action, (result or {}).get('status', '-'))
         return result

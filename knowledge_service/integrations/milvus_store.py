@@ -18,6 +18,7 @@ from ..core.logging import project_operation
 from ..domain.search_filter_catalog import FilterCatalog, INT64_MAX
 from ..domain.search_projection import _validate_columns, projection_fingerprint
 from .milvus_filters import compile_eligible_source_contexts, compile_scope
+from .milvus_search_batch import search_milvus
 
 LOG = logging.getLogger(__name__)
 UPSERT_BATCH_ROWS = 256
@@ -752,7 +753,7 @@ class MilvusStore:
             # that the caller never reads.
             outputs = [name for name in outputs if name in lexical_outputs]
         dense = retrieval_mode == 'semantic'
-        result = self._search_rpc(self._client.search, collection_name=COLLECTION,
+        result = search_milvus(self, collection_name=COLLECTION,
                      data=self._query_vector(query_vector) if dense else [query],
                      anns_field='embedding' if dense else 'sparse', filter=expression,
                      filter_params=params, limit=k,

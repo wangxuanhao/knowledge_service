@@ -114,6 +114,13 @@ def install(app, service):
     def overview(p:str):
         return workflow.overview(p)
 
+    @router.get('/term-groups')
+    def term_groups(p: str, state: Literal['published', 'review'] | None = None,
+                    q: str = Query('', max_length=200),
+                    group_id: str | None = Query(None, min_length=64, max_length=64),
+                    offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=100)):
+        return workflow.term_groups(p, state=state, query=q, group_id=group_id, offset=offset, limit=limit)
+
     # 列出本项目的候选接收记录。每一轮记录对应用户确认加入草案或复用术语的业务动作，可用于追踪处理结果。
     @router.get('/runs')
     def list_runs(p: str):

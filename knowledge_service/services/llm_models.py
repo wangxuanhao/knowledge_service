@@ -225,7 +225,7 @@ class LLMModels:
         if self.catalog is None:
             sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
             return self.unseal(sealed)
-        with self.repository._transaction():
+        with self.repository.unit_of_work():
             if self.store.revoked(task_id):
                 raise LLMKeyError('该任务使用的模型配置已删除，请重新创建任务')
             if not config.configured:

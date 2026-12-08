@@ -6,6 +6,160 @@ const vm=require('node:vm');
 const {setup,settle}=require('./fixtures/sources-ui.cjs');
 const loadComparison=context=>vm.runInContext(fs.readFileSync(path.resolve(__dirname,'../../knowledge_service/web/regulatory-comparison.js'),'utf8'),context);
 
+test('the library opens project sync and confirmed links can be revoked with a reason',async()=>{
+  const {context,document}=setup();await settle();
+  const host=document.createElement('div');document.body.append(host);
+  const article={document_title:'监管办法',text:'提前五天提醒'};
+  const rule={document_title:'平台规则',text:'到期五日前告知'};
+  let status='not_started',poll,revoke=null;
+  context.setTimeout=callback=>{poll=callback;return 1;};
+  context.clearTimeout=()=>{};
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync')){
+      if(body&&status!=='synced')status='waiting_index';
+      return {status,created_candidates:status==='synced'?1:0};
+    }
+    if(url.endsWith('/reviews/pair/revoke')){revoke=body;return {status:'rejected'};}
+    if(url.includes('/reviews?')){
+      const filter=new URL(url,'http://test').searchParams.get('status');
+      return {items:status==='synced'&&!revoke?
+        [{id:'pair',status:filter,regulation:article,rule}]:[],next_offset:null};
+    }
+    throw Error(url);
+  };
+  loadComparison(context);
+  context.TaskReview={open:({view})=>{
+    assert.equal(view,'regulatory');
+    return context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  }};
+  const entry=document.querySelector('.regulatory-materials').querySelectorAll('button').find(node=>node.textContent==='法规对照');
+  await entry.click();
+  const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text).click();
+  await click('一键发现映射候选');
+  assert.match(host.textContent,/等待检索索引/);
+  status='synced';await poll();
+  assert.match(host.textContent,/确认关联/);
+  await click('一键发现映射候选');
+  assert.match(host.textContent,/当前映射候选已是最新/);
+  const filter=host.querySelector('select');filter.value='confirmed';await filter.dispatch('change');
+  await click('撤销关联');
+  host.querySelector('textarea').value='选错了规则片段';
+  await click('确认撤销');
+  assert.equal(revoke.reason,'选错了规则片段');
+  assert.match(host.textContent,/此状态下暂无对照记录/);
+});
+
+test('pending pairs advance locally after review and can be narrowed to the same regulation',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;
+  context.clearTimeout=()=>{};
+  const host=document.createElement('div');document.body.append(host);
+  const rows=[{id:'one',text:'第一条规则'},{id:'two',text:'第二条规则'}].map(row=>({
+    id:row.id,status:'pending',regulation_document_id:'law',
+    regulation:{document_title:'监管办法',text:'监管条款'},rule:{document_title:'平台规则',text:row.text},
+  }));
+  const reads=[],decisions=[];
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync'))return {status:'synced',created_candidates:2};
+    if(url.includes('/reviews?')){reads.push(url);return {items:rows,next_offset:null};}
+    if(url.endsWith('/reviews/one')){decisions.push(body);return {status:'confirmed'};}
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true,null,{mode:'quick'});
+  const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text).click();
+  assert.match(host.textContent,/第一条规则/);
+  assert.doesNotMatch(host.textContent,/第二条规则/);
+  await click('下一条');
+  assert.match(host.textContent,/第二条规则/);
+  await click('上一条');
+  assert.equal(reads.length,1);
+  await click('确认关联');
+  assert.equal(decisions[0].status,'confirmed');
+  assert.match(host.textContent,/第二条规则/);
+  assert.doesNotMatch(host.textContent,/第一条规则/);
+  assert.equal(reads.length,1);
+  await click('只看此法规');
+  assert.match(reads.at(-1),/[?&]document_id=law(?:&|$)/);
+});
+
+test('batch review sends only selected eligible IDs and reports skipped candidates',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;
+  context.clearTimeout=()=>{};
+  const host=document.createElement('div');document.body.append(host);
+  const candidate={status:'pending',regulation:{document_title:'监管办法',text:'条款原文'},
+    rule:{document_title:'平台规则',text:'规则原文'}};
+  const requests=[];
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync'))return {status:'synced',created_candidates:3};
+    if(url.endsWith('/reviews/confirm-selected')){
+      requests.push(body);return {confirmed_ids:['one'],skipped_ids:['two']};
+    }
+    if(url.includes('/reviews?'))return {items:requests.length?[]:[
+      {...candidate,id:'one'},{...candidate,id:'two'},
+      {...candidate,id:'scope',scope_review:{status:'needs_review'}},
+    ],next_offset:null};
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  const submit=host.querySelectorAll('button').find(node=>node.textContent==='一键关联已选');
+  assert.equal(submit.disabled,true);
+  const all=host.querySelector('.regulatory-select-page');
+  all.checked=true;
+  await all.dispatch('change');
+  assert.equal(submit.disabled,false);
+  await submit.click();
+  assert.equal(JSON.stringify(requests),JSON.stringify([{ids:['one','two']}]));
+  assert.match(host.textContent,/已关联 1 条.*跳过 1 条/);
+});
+
+test('batch review can find a regulation or rule by name before reviewing any candidate',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;
+  const host=document.createElement('div');document.body.append(host);
+  const reads=[],lookups=[];
+  const candidate={id:'pair',status:'pending',regulation:{document_title:'退货办法',text:'法规原文'},
+    rule:{document_title:'七天无理由退货服务规范',text:'规则原文'}};
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync'))return {status:'synced'};
+    const params=new URL(url,'http://test').searchParams;
+    if(url.includes('/sources?')){
+      lookups.push({params,filters:body.filters});
+      return {documents:params.get('query')==='退货办法'
+        ?[{id:'law',metadata:{title:'退货办法'}}]
+        :[{id:'rule',metadata:{title:'七天无理由退货服务规范'}}]};
+    }
+    if(url.includes('/reviews?')){reads.push(params);return {items:[candidate],next_offset:null};}
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  const picker=host.querySelector('.regulatory-review-document-picker');
+  assert.ok(picker,'document search is available in batch review');
+  const search=picker.querySelector('input'),type=picker.querySelector('select');
+  const click=(container,text)=>container.querySelectorAll('button').find(node=>node.textContent===text).click();
+  search.value='退货办法';
+  await click(picker,'查找资料');
+  assert.equal(lookups[0].filters.value,'regulatory');
+  await click(picker,'退货办法');
+  assert.equal(reads.at(-1).get('document_id'),'law');
+  assert.equal(reads.at(-1).get('offset'),'0');
+  assert.ok(host.querySelector('.regulatory-batch-toolbar'));
+  type.value='rule';await type.dispatch('change');
+  search.value='七天无理由';
+  await click(picker,'查找资料');
+  assert.equal(lookups[1].filters.or[0].value,'platform_rule');
+  await click(picker,'七天无理由退货服务规范');
+  assert.equal(reads.at(-1).get('document_id'),'rule');
+  const status=host.querySelector('select');status.value='confirmed';await status.dispatch('change');
+  assert.equal(reads.at(-1).get('document_id'),'rule');
+  assert.equal(reads.at(-1).get('status'),'confirmed');
+  await click(host,'显示项目全部对照');
+  assert.equal(reads.at(-1).has('document_id'),false);
+});
+
 test('a platform rule can be linked to a chosen regulation without running matching',async()=>{
   const env=setup();await settle();
   const {context,document}=env,host=document.createElement('div');
@@ -27,7 +181,8 @@ test('a platform rule can be linked to a chosen regulation without running match
   const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text).click();
   await click('手动关联');
   assert.equal(host.querySelector('.regulatory-auto-panel').parentNode.hidden,true);
-  await click('查找资料');
+  assert.ok(host.querySelector('.regulatory-manual-link').textContent.includes('监管办法'));
+  assert.equal(host.querySelector('.regulatory-platform-input').closest('.regulatory-assisted')?.tagName,'DETAILS');
   await click('监管办法');
   assert.match(host.querySelector('.regulatory-manual-link').textContent,/到期五日前告知/);
   assert.ok(!host.querySelector('.regulatory-manual-link').querySelector('textarea'));
@@ -38,6 +193,36 @@ test('a platform rule can be linked to a chosen regulation without running match
   assert.ok(!calls.some(row=>row.url.endsWith('/match')));
   await click('已关联结果');
   assert.match(host.querySelector('.regulatory-saved').textContent,/已确认对应.*监管办法/);
+});
+
+test('a confirmed mapping can replace its rule with selected evidence in a single request',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;
+  context.clearTimeout=()=>{};
+  const host=document.createElement('div');document.body.append(host);
+  const article={chunk_version_id:'law-1',document_title:'监管办法',article_number:'第一条',text:'监管条款'};
+  const oldRule={chunk_version_id:'rule-old',document_title:'原规则',text:'错误片段'};
+  const newRule={chunk_version_id:'rule-new',document_title:'正确规则',text:'正确片段'};
+  let replacement;
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync'))return {status:'synced'};
+    if(url.includes('/reviews?'))return {items:[{id:'pair',status:'confirmed',can_replace:true,regulation:article,
+      rule:replacement?newRule:oldRule}],next_offset:null};
+    if(url.includes('/sources?'))return {documents:[{id:'new',metadata:{title:'正确规则'}}]};
+    if(url.endsWith('/rule-chunks/new'))return {items:[newRule]};
+    if(url.endsWith('/reviews/pair/replace')){replacement=body;return {status:'confirmed'};}
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true,null,{status:'confirmed'});
+  const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text)?.click();
+  await click('更正关联');
+  assert.ok(host.textContent.includes('更换平台规则'));
+  await click('更换平台规则');
+  await click('正确规则');
+  await click('保存更正');
+  assert.deepEqual(JSON.parse(JSON.stringify(replacement)),{regulation_chunk_version:'law-1',rule_chunk_version:'rule-new'});
+  assert.match(host.textContent,/正确片段/);
 });
 
 test('selecting a law article exposes the matching rule and confirms it in place',async()=>{
@@ -61,8 +246,10 @@ test('selecting a law article exposes the matching rule and confirms it in place
   };
   loadComparison(context);
   await context.RegulatoryComparison.renderDocument(host,{doc:{id:'law',metadata:{material_category:'regulatory'}},project:'project-one',accepts:()=>true});
-  assert.equal(requests.length,1,'the confirmed list is deferred until requested');
+  assert.equal(requests.length,1,'the document opens with the saved results only');
+  assert.match(requests[0].url,/\/documents\//);
   const byText=text=>host.querySelectorAll('button').find(e=>e.textContent===text);
+  await byText('手动关联').click();
   const search=host.querySelector('.regulatory-article-search');
   assert.ok(search,'the article directory includes a search field');
   search.value='第十条';
@@ -87,7 +274,7 @@ test('selecting a law article exposes the matching rule and confirms it in place
   assert.match(host.querySelector('.regulatory-saved').textContent,/平台规则样本/);
 });
 
-test('the regulatory list opens clauses directly and keeps entity duplicate actions out of document-only details',async()=>{
+test('the regulatory list opens its comparison drawer and keeps entity duplicate actions out of document-only details',async()=>{
   const doc={id:'law',version_id:'record-law',metadata:{material_category:'regulatory',title:'法规样本',status:'completed',extraction_mode:'documents'},text:'法规正文'};
   const env=setup({documents:[doc]});await settle();
   const {context}=env,originalApi=context.api,calls=[];
@@ -96,6 +283,7 @@ test('the regulatory list opens clauses directly and keeps entity duplicate acti
   context.api=(url,...rest)=>{
     calls.push(url);
     if(url.includes('/articles/'))return Promise.resolve({items:[{chunk_version_id:'law-1',article_number:'第一条',text:'第一条正文'}]});
+    if(url.includes('/regulatory-comparison/documents/'))return Promise.resolve({items:[],next_offset:null});
     return originalApi(url,...rest);
   };
   await env.refresh.click();
@@ -103,8 +291,10 @@ test('the regulatory list opens clauses directly and keeps entity duplicate acti
   assert.ok(entry);
   const before=calls.length;
   await entry.click();
-  assert.deepEqual(calls.slice(before),['/api/projects/project-one/regulatory-comparison/articles/law']);
-  assert.match(env.document.getElementById('regulatory-reading-drawer').textContent,/第一条正文/);
+  assert.deepEqual(calls.slice(before),['/api/projects/project-one/regulatory-comparison/documents/law?offset=0']);
+  const drawer=env.document.getElementById('regulatory-reading-drawer');
+  await drawer.querySelectorAll('button').find(node=>node.textContent==='手动关联').click();
+  assert.match(drawer.textContent,/第一条正文/);
   await env.rows()[0].click();
   assert.doesNotMatch(env.get('source-meta').textContent,/查找重复实体|查重本文件/);
 });
@@ -124,6 +314,7 @@ test('automatic matching selects all numbered articles and resumes at the first 
   let partial=true;
   context.api=async(url,body)=>{
     if(url.includes('/articles/'))return {items};
+    if(url.includes('/documents/'))return {items:[],next_offset:null};
     if(url.endsWith('/regulatory-comparison/match')){
       calls.push(body);
       if(body.chunk_version_id==='law-2'&&partial)return {complete:false,candidate_count:1};
@@ -138,6 +329,7 @@ test('automatic matching selects all numbered articles and resumes at the first 
   loadComparison(context);
   const options={doc:{id:'law',metadata:{material_category:'regulatory'}},project:'project-one',accepts:()=>true};
   await context.RegulatoryComparison.renderDocument(host,options);
+  await host.querySelectorAll('button').find(node=>node.textContent==='自动匹配').click();
   const runButton=()=>host.querySelector('.regulatory-auto-start');
   const platform=host.querySelector('.regulatory-auto-platform');
   assert.ok(runButton());

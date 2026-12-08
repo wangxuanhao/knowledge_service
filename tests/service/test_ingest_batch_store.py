@@ -1,6 +1,8 @@
-import pytest
 from concurrent.futures import ThreadPoolExecutor
+import json
 from threading import Barrier
+
+import pytest
 
 from knowledge_service.repository import Repository
 
@@ -109,6 +111,39 @@ def test_retry_retains_attempts_and_resets_only_explicit_restart_checkpoints(tmp
     assert checkpoints.get(item['document_id'],0,'fp')
     assert store.list_items(project,batch['id'])['items'][0]['document_generation']==1
     assert repo._db.execute('SELECT COUNT(*) FROM ingest_item_attempts WHERE item_id=?',(item['id'],)).fetchone()[0] == 2
+
+
+def test_automatic_retry_success_clears_current_failure_but_keeps_attempt_history(tmp_path):
+    repo, store, _ = stores(tmp_path)
+    project = repo.create_project('automatic retry')['id']
+    batch_id = store.create_batch(project, {})['id']
+    store.add_item(project, batch_id, 'a.txt', b'x', 'h', 'a', 1000, 1000)
+    store.transition(project, batch_id, 'start')
+    item = store.claim(batch_id, 'worker', 60)
+    code = 'entity_resolution_unavailable'
+    message = 'Entity resolution is temporarily unavailable'
+    assert store.finish(item['id'], 'worker', item['lease_token'], 'retry_wait',
+                        error_code=code, error_message=message, public_error=message,
+                        failed_chunk_ordinal=3, auto_retry_count=1,
+                        next_retry_at='2000-01-01T00:00:00Z')
+    waiting = store.list_items(project, batch_id)['items'][0]
+    assert waiting['status'] == 'retry_wait' and waiting['next_retry_at']
+    assert waiting['public_error'] == message
+
+    retried = store.claim(batch_id, 'worker', 60)
+    assert retried['attempt'] == 2
+    assert store.finish(item['id'], 'worker', retried['lease_token'], 'succeeded',
+                        result={'recovered': True}, stage='completed', progress=100)
+    current = store.list_items(project, batch_id)['items'][0]
+    assert current['status'] == 'succeeded' and current['auto_retry_count'] == 1
+    for field in ('error_code', 'error_message', 'public_error', 'failed_chunk_ordinal', 'next_retry_at'):
+        assert current[field] is None
+    attempts = repo._db.execute('SELECT status,error_code,error_message,result FROM ingest_item_attempts '
+                                'WHERE item_id=? ORDER BY attempt', (item['id'],)).fetchall()
+    assert [(row['status'], row['error_code']) for row in attempts] == [
+        ('retry_wait', code), ('succeeded', None)]
+    assert attempts[0]['error_message'] == message
+    assert json.loads(attempts[0]['result'])['failure']['failed_chunk_ordinal'] == 3
 
 
 def test_options_and_transactional_batch_concurrency_limit(tmp_path):

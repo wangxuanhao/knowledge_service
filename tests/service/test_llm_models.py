@@ -56,6 +56,17 @@ def test_snapshot_survives_switch_edit_and_reopen(models, tmp_path):
     assert 'secret-one' not in json.dumps(pinned.public_identity())
 
 
+def test_initialized_profile_resolves_inside_read_only_snapshot(models):
+    selected = profile(models)
+    models.activate(selected['id'])
+
+    with models.repository.read_snapshot():
+        resolved = models.resolve()
+
+    assert resolved.profile_id == selected['id']
+    assert resolved.api_key == 'secret-one'
+
+
 def test_activation_reads_one_profile_and_skips_same_selection_write(models, monkeypatch):
     first = profile(models)
     execute = models.store._db.execute

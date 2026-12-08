@@ -1,6 +1,7 @@
 """Application-owned worker pool, lease heartbeat and durable retries."""
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -13,10 +14,11 @@ from .document_ingest_runner import DocumentIngestRunner
 from .ingest_retry import classify_error, retry_delay, should_pause
 
 LOG = logging.getLogger(__name__)
+_UNCONFIGURED_MODEL_LIMIT = 2
 
 
 class IngestBatchRunner:
-    def __init__(self, service, store, checkpoints, sources, *, document_limit=4, llm_limit=2,
+    def __init__(self, service, store, checkpoints, sources, *, document_limit=4, llm_limit=None,
                  ocr_limit=1, lease_seconds=None, clock=None, file_limit=25_000_000):
         lease_seconds = (int(os.getenv('KNOWLEDGE_INGEST_LEASE_SECONDS', '120'))
                          if lease_seconds is None else lease_seconds)
@@ -28,15 +30,74 @@ class IngestBatchRunner:
         self.clock = clock or (lambda:datetime.now(timezone.utc))
         self.pool = ThreadPoolExecutor(max_workers=document_limit, thread_name_prefix='ingest-document')
         # 文档线程池限制同时运行的资料数，模型和 OCR 还有独立资源上限。多份资料并行时，耗时或昂贵的识别过程仍能按单项资源限流。
-        self.llm_semaphore = threading.BoundedSemaphore(llm_limit)
         self.ocr_semaphore = threading.BoundedSemaphore(ocr_limit)
-        service.llm_semaphore = self.llm_semaphore
+        saved = store.llm_concurrency_settings()
+        self.llm_limit = saved['shared_limit'] if saved is not None else llm_limit
+        self.llm_limit_source = ('system' if saved is not None else
+                                 'legacy_environment' if llm_limit is not None else 'default')
+        self._llm_slots_changed = threading.Condition()
+        self._llm_slots_active = Counter()
+        self._llm_slot_limits = {}
+        service.llm_extraction_slot = self.llm_extraction_slot
         self.active = {}
         self.prefer_small = True
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.document_runner = DocumentIngestRunner(service,store,checkpoints,sources,self.ocr_semaphore,self.stop,file_limit)
         self.thread = None
+
+    def llm_concurrency_settings(self):
+        with self._llm_slots_changed:
+            return {'shared_limit': self.llm_limit,
+                    'unconfigured_model_limit': _UNCONFIGURED_MODEL_LIMIT,
+                    'source': self.llm_limit_source}
+
+    def configure_llm_concurrency(self, shared_limit):
+        with self._llm_slots_changed:
+            self.store.save_llm_concurrency_settings(shared_limit)
+            self.llm_limit = shared_limit
+            self.llm_limit_source = 'system'
+            self._llm_slots_changed.notify_all()
+            return self.llm_concurrency_settings()
+
+    @contextmanager
+    def llm_extraction_slot(self, config):
+        # Revisions sharing an endpoint and model share slots, including older saved
+        # tasks. Admit work only when both quotas have free slots.
+        key = (config.base_url.rstrip('/'), config.model)
+        limit = config.extraction_concurrency
+        changed = self._llm_slots_changed
+        with changed:
+            limits = self._llm_slot_limits.setdefault(key, Counter())
+            limits[limit] += 1
+        entered = False
+
+        def can_admit():
+            shared = self.llm_limit
+            default = shared or _UNCONFIGURED_MODEL_LIMIT
+            return (self._llm_slots_active[key] < min(value or default for value in limits)
+                    and (shared is None or self._llm_slots_active.total() < shared))
+
+        try:
+            with changed:
+                changed.wait_for(lambda: self.stop.is_set() or can_admit())
+                if self.stop.is_set():
+                    raise InterruptedError('ingest worker shutdown')
+                self._llm_slots_active[key] += 1
+                entered = True
+            yield
+        finally:
+            with changed:
+                if entered:
+                    self._llm_slots_active[key] -= 1
+                    if not self._llm_slots_active[key]:
+                        del self._llm_slots_active[key]
+                limits[limit] -= 1
+                if not limits[limit]:
+                    del limits[limit]
+                if not limits:
+                    del self._llm_slot_limits[key]
+                changed.notify_all()
 
     def _stopped(self):
         if getattr(getattr(self.store,'repo',None),'closed',False):
@@ -147,6 +208,8 @@ class IngestBatchRunner:
 
     def close(self):
         self.stop.set()
+        with self._llm_slots_changed:
+            self._llm_slots_changed.notify_all()
         if self.thread is not None:
             self.thread.join(timeout=5)
         # Wait while retaining the repository and heartbeat, so in-flight commits stay fenced.

@@ -71,6 +71,17 @@ class ModelProfileStore:
                 VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE
                 SET model_id=excluded.model_id,pending_model_id=NULL''', (project_id, kind, ident))
 
+    def apply_llm_revision(self, ident, *, same_connection=False):
+        return self.db.execute('''
+            UPDATE project_model_bindings b
+               SET model_id=?, pending_model_id=NULL
+              FROM model_profiles active, model_profiles target
+             WHERE b.kind='llm' AND b.model_id=active.id
+               AND target.id=? AND active.family_id=target.family_id AND b.model_id<>target.id
+               AND (NOT ? OR (active.base_url, active.model, active.protocol, active.api_key_encrypted)
+                           = (target.base_url, target.model, target.protocol, target.api_key_encrypted))
+        ''', (ident, ident, same_connection)).rowcount
+
     def promote_embedding(self, project_id, ident):
         with self.repo._transaction():
             self.row(ident, lock=True)
@@ -92,9 +103,11 @@ class ModelProfileStore:
                     OR (a.kind='retrieval-experiment' AND s.task_id='experiment:'||a.id)
                 LEFT JOIN ingest_batch_items i
                     ON s.task_id='document:'||i.id||':'||i.document_generation
+                LEFT JOIN ingest_batches b ON s.task_id='ingest-batch:'||b.id
                 WHERE s.identity::jsonb->>'profile_id'=ANY(?)
                   AND (a.payload::jsonb->>'status' IN ('queued','running','retry_wait','cancelling')
-                    OR i.status IN ('pending','running','retry_wait','interrupted'))
+                    OR i.status IN ('pending','running','retry_wait','interrupted')
+                    OR b.status IN ('running','paused'))
             ) AS in_use''', (ids, ids)).fetchone()
         return row['in_use']
 

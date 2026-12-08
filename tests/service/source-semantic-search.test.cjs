@@ -67,3 +67,22 @@ test('semantic empty recall describes this recall only, and mode changes defer d
   await input.dispatch('compositionend');await settle();assert.equal(params(ui.sourceRequests.at(-1)).get('retrieval_mode'),'semantic');assert.equal(params(ui.sourceRequests.at(-1)).get('query'),'正文');
   assert.match(ui.document.querySelector('.source-empty').textContent,/本次.*召回/);assert.doesNotMatch(ui.document.querySelector('.source-empty').textContent,/全项目没有/);
 });
+
+test('empty ranked source search explains index catch-up and refreshes the same query',async()=>{
+  let pending=true;
+  const ui=setup({sourceRead:url=>Promise.resolve(params({url}).get('query')&&pending
+    ?{documents:[],total:0,search_mode:'semantic',complete:false,incomplete_reason:'index_catching_up'}
+    :response('matched'))});
+  await settle();
+  ui.get('source-search-input').value='镜头遮挡';await mode(ui);
+  const empty=ui.document.querySelector('.source-empty');
+  assert.match(empty.textContent,/索引正在同步.*同步完成后/);
+  assert.match(ui.document.querySelector('.source-summary').textContent,/索引正在同步/);
+  assert.doesNotMatch(empty.textContent,/无资料|无结果/);
+  const before=ui.sourceRequests.length;
+  await ui.context.SourcesView.open();
+  assert.equal(ui.sourceRequests.length,before+1,'partial ranked results are not reused on page re-entry');
+  pending=false;await ui.refresh.click();await settle();
+  assert.equal(params(ui.sourceRequests.at(-1)).get('query'),'镜头遮挡');
+  assert.match(ui.rows()[0].textContent,/matched/);
+});

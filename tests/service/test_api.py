@@ -504,10 +504,17 @@ def test_api_persists_across_restart(tmp_path, monkeypatch):
 
 def test_malformed_llm_response_is_service_unavailable(client, monkeypatch):
     import httpx
-    for key in ('KG_LLM_API_KEY','KG_LLM_BASE_URL','KG_LLM_MODEL'):
-        monkeypatch.setenv(key, 'configured')
     p = project(client)
-    client.post(f'/api/projects/{p}/documents', json={
+    profile = client.post('/api/model-profiles', json={
+        'kind': 'llm', 'name': 'Malformed provider fixture', 'base_url': 'https://example.invalid/v1',
+        'api_key': 'test-key', 'model': 'configured',
+    })
+    assert profile.status_code == 201, profile.text
+    binding = client.patch(f'/api/projects/{p}/model-config', json={
+        'kind': 'llm', 'model_id': profile.json()['id'],
+    })
+    assert binding.status_code == 200, binding.text
+    document = client.post(f'/api/projects/{p}/documents', json={
         'title':'证据','text':'退款规则','extraction_mode':'documents',
         'published_at':'2020-01-01',
         'valid_from':'2020-01-01',
@@ -517,9 +524,11 @@ def test_malformed_llm_response_is_service_unavailable(client, monkeypatch):
             'audiences': {'mode': 'all', 'values': []},
         },
     })
+    assert document.status_code == 201, document.text
     ready_keyword_index(client.app.state.service, p, monkeypatch)
     provider_calls = []
-    def malformed(*args, **kwargs):
+    def malformed(_client, url, **kwargs):
+        assert url == 'https://example.invalid/v1/chat/completions'
         provider_calls.append(kwargs['json'])
         return httpx.Response(200, json={'choices':[]},
                               request=httpx.Request('POST','https://example.invalid'))
@@ -527,7 +536,8 @@ def test_malformed_llm_response_is_service_unavailable(client, monkeypatch):
     # TestClient inherits httpx.Client, so invoke the ASGI transport through request.
     response = client.request('POST', f'/api/projects/{p}/qa', json={'query':'退款','retrieval_mode':'keyword','generate':True})
     assert response.status_code == 503
-    assert len(provider_calls) == 1
+    assert [body['model'] for body in provider_calls] == ['configured']
+    assert '无效的回答响应' in response.json()['detail']
 
 
 def test_ingest_failure_does_not_overwrite_concurrent_revision(client, monkeypatch, tmp_path):

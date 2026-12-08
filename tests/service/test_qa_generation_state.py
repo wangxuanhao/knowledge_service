@@ -1,6 +1,71 @@
 from knowledge_service.services import answers
+from knowledge_service.services.qa_policy import DOCUMENT
 from test_rule_document_oag import qa, source, request  # noqa: F401
 import json
+import pytest
+
+
+def test_answer_prompt_explicitly_labels_scope_without_inferring_from_null_platform():
+    rows = [
+        {'citation': 'E1', 'text': '镜头遮挡', 'source_scope': 'all', 'query_platform': None},
+        {'citation': 'E2', 'text': '平台细则', 'source_scope': 'specific', 'query_platform': '美团'},
+        {'citation': 'U1', 'text': '旧版说明', 'source_scope': 'unknown', 'query_platform': None,
+         'document_quote_allowed': True},
+    ]
+    system, material = answers.answer_messages('报警含义是什么？', rows, answer_purpose=DOCUMENT)
+    groups = json.loads(material['content'])['platform_evidence']
+    assert [(g['source_scope'], g['source_scope_label']) for g in groups] == [
+        ('all', '通用规则'), ('specific', '指定平台：美团'), ('unknown', '适用平台待确认')]
+    assert 'platform 为 null' in system['content']
+
+
+def test_scope_validation_preserves_supported_explanation_and_corrects_the_observed_contradiction():
+    evidence = [{'citation': 'E1', 'text': '报警表示镜头遮挡，清洁后复扫。',
+                 'validity_status': 'effective', 'source_scope': 'all', 'query_platform': None}]
+    explanation = '报警表示镜头遮挡 [E1]。清洁镜头后复扫 [E1]。'
+    generated = (explanation + '\n\n由于证据未指定适用平台，该结论仅作为未指定平台的文档说明，'
+                 '不得视为通用规则或归给任一平台。')
+    text, mode, audit = answers.final_answer(generated, 'llm', evidence, {})
+    assert explanation in text
+    assert '通用规则' in text and '[E1]' in text
+    assert '未指定' not in text
+    assert mode == 'llm'
+    assert audit['scope_corrections'] == ['E1']
+
+
+@pytest.mark.parametrize(('scope', 'wrong', 'label'), [
+    ('specific', '此规则适用于所有平台 [E1]。', '指定平台：美团'),
+    ('unknown', '此规则适用于所有平台 [E1]。', '适用平台待确认'),
+])
+def test_scope_validation_does_not_upgrade_narrow_or_unconfirmed_scope(scope, wrong, label):
+    evidence = [{'citation': 'E1', 'text': '退款说明', 'source_scope': scope,
+                 'query_platform': '美团' if scope == 'specific' else None}]
+    text, _, audit = answers.final_answer(wrong, 'llm', evidence, {})
+    assert label in text
+    assert '适用于所有平台' not in text
+    assert audit['scope_corrections'] == ['E1']
+
+
+def test_scope_validation_preserves_separately_cited_general_and_unknown_explanations():
+    evidence = [{'citation': 'E1', 'text': '通用处置', 'source_scope': 'all'}]
+    context = {'answer_purpose': DOCUMENT, '_document_quote_citations': ['U1'],
+               'uncertain_references': [{'citation': 'U1', 'text': '旧版说明', 'source_scope': 'unknown',
+                                         'validity_status': 'unknown'}]}
+    text, mode, audit = answers.final_answer(
+        '通用规则适用于所有平台 [E1]。未指定适用平台的旧版文档另有说明 [U1]。', 'llm', evidence, context)
+    assert '通用规则适用于所有平台 [E1]' in text
+    assert '未指定适用平台的旧版文档另有说明 [U1]' in text
+    assert mode == 'llm'
+    assert 'scope_corrections' not in audit
+
+
+def test_scope_validation_leaves_the_question_scope_and_audience_conditions_intact():
+    evidence = [{'citation': 'E1', 'text': '通用处置', 'source_scope': 'all'}]
+    explanation = '问题未指定适用平台。此步骤仅适用于已登记的操作员 [E1]。'
+    text, mode, audit = answers.final_answer(explanation, 'llm', evidence, {})
+    assert text == explanation
+    assert mode == 'llm'
+    assert 'scope_corrections' not in audit
 
 
 def test_unknown_material_is_found_but_not_eligible():

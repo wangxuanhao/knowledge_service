@@ -68,6 +68,66 @@ def test_warm_queries_prepare_once_even_with_concurrent_platform_groups():
     assert requests[0]['consistency_level'] == 'Strong'
 
 
+def test_native_batch_keeps_query_results_and_filter_groups_separate():
+    from knowledge_service.integrations.milvus_search_batch import MilvusSearchBatch
+
+    store, _ = prepared_store()
+    catalog = default_catalog()
+    store._load_if_needed(catalog=catalog)
+    requests = []
+
+    def search(**request):
+        requests.append(request)
+        return [[{'entity': {'record_id': str(vector.argmax())}, 'distance': .9}]
+                for vector in request['data']]
+
+    store._client.search = search
+    batch = MilvusSearchBatch(wait_seconds=.25)
+
+    def retrieve(item):
+        version, vector = item
+        with batch.activate():
+            hits = store.search('p', '法规', retrieval_mode='semantic', query_vector=vector,
+                                index_version=version, catalog=catalog)
+        return hits[0]['record_id']
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(retrieve, [(2, [1, 0]), (2, [0, 1]), (3, [1, 0])])) == ['0', '1', '0']
+    assert sorted((request['filter_params']['index_version'], request['data'].shape)
+                  for request in requests) == [(2, (2, 2)), (3, (1, 2))]
+
+
+def test_native_batch_retries_single_queries_after_a_batch_failure():
+    from knowledge_service.integrations.milvus_search_batch import MilvusSearchBatch
+
+    store, _ = prepared_store()
+    catalog = default_catalog()
+    store._load_if_needed(catalog=catalog)
+    sizes = []
+
+    def search(**request):
+        data = request['data']
+        sizes.append(len(data))
+        if len(data) > 1 or data[0][0] == 0:
+            raise RuntimeError('search rejected')
+        return [[{'entity': {'record_id': 'match'}, 'distance': .9}]]
+
+    def retrieve(vector):
+        with batch.activate():
+            return store.search('p', '法规', retrieval_mode='semantic', query_vector=vector,
+                                index_version=2, catalog=catalog)
+
+    store._client.search = search
+    batch = MilvusSearchBatch(wait_seconds=.25)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        good = pool.submit(retrieve, [1, 0])
+        bad = pool.submit(retrieve, [0, 1])
+        assert good.result()[0]['record_id'] == 'match'
+        with pytest.raises(RuntimeError, match='search rejected'):
+            bad.result()
+    assert sizes == [2, 1, 1]
+
+
 def test_failed_load_is_not_cached_or_hidden():
     store, calls = prepared_store()
     def fail(name, **kwargs):

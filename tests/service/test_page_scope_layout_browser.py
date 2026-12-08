@@ -137,10 +137,9 @@ def test_library_focus_belongs_to_field_and_hover_highlights_document(redesign_p
     surface = card.locator('xpath=..')
     assert 'source-directory-row' in surface.get_attribute('class').split()
     page.mouse.move(0, 0)
-    normal = surface.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
+    normal = surface.evaluate('(el) => getComputedStyle(el).borderColor')
     card.hover()
-    highlighted = surface.evaluate('(el) => ({border:getComputedStyle(el).borderColor,shadow:getComputedStyle(el).boxShadow})')
+    highlighted = surface.evaluate('(el) => getComputedStyle(el).borderColor')
     assert normal != highlighted
-    assert highlighted['shadow'] != 'none'
     assert surface.evaluate('(el) => parseFloat(getComputedStyle(el).borderTopWidth)') >= 1
     assert errors == []

@@ -22,9 +22,9 @@ def _ready_keyword_index(service, monkeypatch):
     repo = service.repository
     read_index = repo.projections.search_index
 
-    def selected_index(project, schema):
+    def selected_index(project, schema, *, allow_pending=False):
         activate_keyword_index(repo, project)
-        return read_index(project, schema)
+        return read_index(project, schema, allow_pending=allow_pending)
 
     monkeypatch.setattr(repo.projections, 'search_index', selected_index)
     install_keyword_store(service, monkeypatch)

@@ -169,9 +169,8 @@ class DocumentScopeCorrection:
     def apply(self, project_id, document_id, expected_version, changes, fingerprint, reason, actor):
         try:
             with self.repo.ingest_batches.document_reprocessing_guard(project_id, document_id):
-                # Freeze formal dependencies until the plan and its audited revision commit.
-                self.repo._lock_project_write_tables()
-                self.repo._db.execute('LOCK TABLE regulatory_comparisons IN SHARE ROW EXCLUSIVE MODE')
+                store = DocumentScopeStore(self.repo)
+                store.lock_write_dependencies()
                 plan = self._plan(self.repo, project_id, document_id, expected_version, changes)
                 preview = plan['preview']
                 if preview['active_task']:
@@ -181,7 +180,6 @@ class DocumentScopeCorrection:
                 if preview['preview_fingerprint'] != fingerprint:
                     raise ScopeCorrectionError('scope_correction_preview_changed',
                         '影响范围已发生变化，请重新预览。', 409)
-                store = DocumentScopeStore(self.repo)
                 document = store.write_revision(project_id, plan['document'], plan['revision'], plan['chunk_updates'])
                 store.mark_assertions_for_review(project_id, document, plan['assertions_to_review'], reason, actor)
                 store.flag_comparisons(project_id, document, plan['comparisons'], reason, actor)

@@ -215,6 +215,54 @@ def test_question_context_reuses_grouped_native_results_and_excludes_unknown_evi
     assert '禁止把不同平台证据合并' in messages[0]['content']
 
 
+@pytest.mark.parametrize('pending', [True, False])
+def test_keyword_index_coverage_is_distinct_from_an_exhausted_ranker(pending, monkeypatch):
+    catalog = default_catalog()
+    index = {'index_version': 2, 'index_pending': pending, 'watermark': 55,
+             'applied_seq': 41 if pending else 55}
+    engine = RetrievalEngine(VocabularyRepository(), SimpleNamespace(), SimpleNamespace(available=True))
+    monkeypatch.setattr(engine, '_current_index', lambda *_: (index, catalog))
+    monkeypatch.setattr(RetrievalEngine, '_rank_current', lambda *_: ([], 0, True))
+    monkeypatch.setattr(engine, '_fence_search_hits', lambda _, __, hits, ___, ____: hits)
+
+    result = engine.search('project', 'ASTER-1204-R7', retrieval_mode='keyword',
+                           content_channels=['chunk'])
+
+    assert result['hits'] == []
+    assert result['complete'] is not pending
+    if pending:
+        assert result['incomplete_reason'] == 'index_catching_up'
+        assert result['index_coverage'] == {'applied_seq': 41, 'watermark': 55}
+    else:
+        assert 'incomplete_reason' not in result
+        assert 'index_coverage' not in result
+
+
+def test_search_reports_a_partial_published_snapshot_in_a_later_platform_group(monkeypatch):
+    service = native_service(monkeypatch, [])
+    engine = service_module.RetrievalEngine
+    original = engine.search
+
+    def mixed_coverage(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if kwargs['platform_match'] == 'all_only':
+            result.update(index_pending=True, complete=False, incomplete_reason='index_catching_up',
+                          index_coverage={'applied_seq': 41, 'watermark': 55})
+        return result
+
+    monkeypatch.setattr(engine, 'search', mixed_coverage)
+    result = service.search('project', {
+        'query': '直播', 'retrieval_mode': 'keyword',
+        'applicability': {'platforms': {'mode': 'specific', 'values': ['美团']}}})
+
+    assert result['hits']
+    assert result['complete'] is False
+    assert result['index_pending'] is True
+    assert result['index_coverage'] == {'applied_seq': 41, 'watermark': 55}
+    assert result['incomplete_groups'] == [
+        {'platform': None, 'source_scope': 'all', 'reason': 'index_catching_up'}]
+
+
 def test_group_plan_keeps_every_platform_and_bounds_each_group(monkeypatch):
     calls = []
     service = native_service(monkeypatch, calls)

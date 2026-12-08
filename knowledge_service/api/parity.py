@@ -192,7 +192,13 @@ def install(app,service):
     # 图片文字识别 OCR 和视频语音识别 ASR 还取当前适配器的可用性，避免前端写死环境相关的能力。
     @router.get('/ingest/capabilities')
     def ingest_capabilities(project_id: str | None = None):
+        from ..services.discovery_context import window_budget
         result=limits.model_dump()
+        result['llm_concurrency_limit'] = app.state.ingest_batch_runner.llm_concurrency_settings()['shared_limit']
+        result['discovery_context'] = {'default_window_tokens': window_budget(None),
+                                       'min_window_tokens': 1024, 'max_window_tokens': 262144}
+        result['discovery_token_counting'] = True
+        result['bulk_reprocessing_concurrency'] = True
         if project_id is not None:
             service.data.get_project(project_id)
         sources = app.state.source_documents

@@ -924,6 +924,26 @@ def test_sse_starts_retrieval_before_context_and_marks_retrieval_error(provenanc
     assert repo.list_provenance_edges(project) == []
 
 
+def test_sse_reports_catch_up_then_retries_the_same_frozen_evidence_flow(provenance, monkeypatch):
+    from keyword_index_fixture import activate_keyword_index
+    from knowledge_service.services import answers
+
+    repo, _, project = provenance
+    stream, _ = _qa_stream(provenance, monkeypatch)
+    repo.put_record(project, {'id': 'new-index-work', 'kind': 'chunk', 'text': 'new content'})
+    assert list(map(_sse_item, stream)) == [
+        ('error', {'detail': '项目向量索引正在追平，请稍后重试', 'index_state': 'catching_up'})]
+    assert repo.list_provenance_activities(project) == []
+
+    activate_keyword_index(repo, project)
+    retried = answers.stream_events(SimpleNamespace(repository=repo), project,
+                                   {'query': 'evidence', 'retrieval_mode': 'keyword', 'generate': False})
+    events = list(map(_sse_item, retried))
+    assert [name for name, _ in events] == ['evidence', 'delta', 'done']
+    assert events[-1][1]['answer'] == '[E1] evidence'
+    assert events[-1][1]['provenance_complete'] is True
+
+
 @pytest.mark.parametrize('relation', ['offered', 'supported-by'])
 def test_sse_retrieval_write_failure_rolls_back_before_evidence(provenance, monkeypatch, relation):
     repo, _, project = provenance
@@ -1001,6 +1021,23 @@ def test_sse_llm_citations_are_committed_before_done(provenance, monkeypatch):
     cites = [edge for edge in repo.list_provenance_edges(project) if edge['relation'] == 'cites']
     assert len(cites) == 1 and cites[0]['source_ref'] == f"answer:{done['answer_id']}#E1"
     stream.close()
+
+
+def test_sse_persists_the_corrected_scope_with_the_completed_answer(provenance, monkeypatch):
+    repo, _, project = provenance
+    _llm_response(monkeypatch, text='现有证据写明需要复扫 [E1]。资料未指定适用平台。')
+    stream, context = _qa_stream(provenance, monkeypatch, generate=True)
+    context['evidence_rows'][0]['source_scope'] = 'all'
+
+    events = list(map(_sse_item, stream))
+    name, done = events[-1]
+    assert name == 'done'
+    assert '需要复扫 [E1]' in done['answer']
+    assert '适用范围为通用规则' in done['answer']
+    assert '未指定适用平台' not in done['answer']
+    activity = repo.get_provenance_activity(project, done['answer_id'])
+    assert activity['payload']['answer'] == done['answer']
+    assert activity['payload']['eligibility_audit']['scope_corrections'] == ['E1']
 
 
 def test_sse_answer_commit_failure_never_emits_done(provenance, monkeypatch):

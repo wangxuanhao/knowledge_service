@@ -28,6 +28,7 @@ from ..domain.applicability import (
     DIMENSIONS, dimension_mode, dimension_values, normalize_applicability,
     scope_identity,
 )
+from ..domain.formal_facts import SOURCE_METADATA
 from ..domain.ontology_publication import OntologyPublicationConflict
 from .snapshot_validation import validate_restore_snapshot
 from .connection import (
@@ -240,6 +241,15 @@ class Repository:
                 yield reader
             finally:
                 reader.closed = True
+
+    @contextmanager
+    def independent_writer(self):
+        """Use a separate connection for a bounded background write."""
+        writer = Repository(self._db._dsn, bootstrap=False)
+        try:
+            yield writer
+        finally:
+            writer.close()
 
     def _verify_schema(self):
         """确认迁移已应用到最新版本。
@@ -1096,7 +1106,7 @@ class Repository:
                 version_id = str(uuid4())
                 versions.append((project_id, record['id'], 1, version_id, _json(record), now,
                                  *_native_record_fields(record)))
-                if record['kind'] == 'entity' and not record['metadata'].get('_deleted'):
+                if record['kind'] in {'entity', 'chunk'} and not record['metadata'].get('_deleted'):
                     indexed.append((project_id, record['id'], record['kind'], record['text'],
                                     _json(record['metadata'])))
                 saved.append({**record, 'project_id': project_id, 'version': 1,
@@ -1292,24 +1302,41 @@ class Repository:
             if plan.get('document_completion'):
                 actions = plan['actions']
                 if (plan['operation'] != 'extract' or not actions
-                        or any(action['kind'] != 'record_put' for action in actions)):
-                    raise ValueError('资料完成计划只能保存文档和切片')
+                        or actions[0]['kind'] != 'record_put'
+                        or any(action['kind'] not in {'record_put', 'assertion_create'} for action in actions)):
+                    raise ValueError('资料完成计划只能保存文档、切片和待审断言')
                 snapshot = self._document_completion_snapshot(
                     plan['project_id'], actions[0]['record'],
-                    [action['record'] for action in actions[1:]])
+                    [action['record'] for action in actions[1:] if action['kind'] == 'record_put'],
+                    [action['assertion'] for action in actions[1:] if action['kind'] == 'assertion_create'])
+            elif 'ledger_record_ids' in plan:
+                if plan['operation'] != 'manual_write':
+                    raise ValueError('知识台账写入范围只用于手工写入')
+                snapshot = self._formal_write_snapshot_data(
+                    plan['project_id'], ledger_record_ids=plan['ledger_record_ids'])
+            elif 'discovery_record_ids' in plan:
+                if plan['operation'] != 'adopt_discovery':
+                    raise ValueError('候选事实写入范围只用于开放发现接收')
+                snapshot = self._formal_write_snapshot_data(
+                    plan['project_id'], discovery_record_ids=plan['discovery_record_ids'])
             else:
                 snapshot = self._formal_write_snapshot_data(plan['project_id'])
             if snapshot is None or self._formal_write_dependencies(snapshot) != plan['dependencies']:
                 raise ValueError('版本冲突：正式写入依赖已变更')
             return self._execute_formal_write_actions(plan)
 
-    def _document_completion_snapshot(self, project_id, document, chunks):
-        """Load the receipt and every chunk ID touched by a document-only write."""
+    def _document_completion_snapshot(self, project_id, document, chunks, pending_assertions=()):
+        """Load the receipt and the chunk and candidate IDs touched by its completion."""
         document_id = document.get('id')
         metadata = document.get('metadata') or {}
-        if (metadata.get('extraction_mode') != 'documents' or not document_id
+        mode = metadata.get('extraction_mode')
+        if (mode not in {'documents', 'discovery'} or not document_id
                 or document.get('kind') != 'document' or document.get('source_id')
                 or document.get('ontology_id') or metadata.get('_deleted')
+                or (pending_assertions and mode != 'discovery')
+                or any(item.get('document_id') != document_id
+                       or not isinstance(item.get('id'), str) or not item['id']
+                       for item in pending_assertions)
                 or any(chunk.get('kind') != 'chunk' or chunk.get('source_id') != document_id
                        or not chunk.get('id') or chunk['id'] == document_id
                        or chunk.get('ontology_id') for chunk in chunks)):
@@ -1328,9 +1355,13 @@ class Repository:
                     return None
             elif row['kind'] != 'chunk' or row.get('source_id') != document_id or row.get('ontology_id'):
                 return None
+        # Planning compares only candidate origins. Creation still enforces global
+        # ID uniqueness and preserves any existing decision and its event history.
+        assertions = self.get_assertions(project_id, [item['id'] for item in pending_assertions]) if pending_assertions else {}
         snapshot = {
             'project_id': project_id, 'storage_namespace': self.storage_namespace,
-            'document_completion': True, 'records': records, 'assertions': [],
+            'document_completion': True, 'records': records,
+            'assertions': [assertions[key] for key in sorted(assertions)],
             'assertion_events': [], 'record_version_assertions': [], 'fact_keys': [],
             'resolution_reviews': [], 'merge_operations': [],
         }
@@ -1371,9 +1402,23 @@ class Repository:
                 for row in snapshot['resolution_reviews']},
         }
 
-    def _formal_write_snapshot_data(self, project_id):
+    def _formal_write_snapshot_data(self, project_id, *, ledger_record_ids=None, discovery_record_ids=None):
         """Read the complete detached state consulted by formal-write planning."""
         self.get_project(project_id)
+        record_ids = ledger_record_ids if ledger_record_ids is not None else discovery_record_ids
+        if record_ids is not None:
+            records = self._ledger_write_records(project_id, record_ids)
+            # Legacy facts with no binding can put unbound documents in the
+            # ontology validation context. Preserve the complete legacy read.
+            if any(row['kind'] in ('entity', 'relation', 'attribute') and not row.get('ontology_id')
+                   for row in records):
+                return None
+        if ledger_record_ids is not None:
+            touched = set(ledger_record_ids)
+            if any(row['id'] in touched and row['kind'] in ('entity', 'relation', 'attribute')
+                   and (row.get('source_id') or SOURCE_METADATA.intersection(row.get('metadata') or {}))
+                   for row in records):
+                return None
         assertions, events = self._assertions.export(project_id)
         ontology_id = self._latest_ontology_id(project_id)
         snapshot = {
@@ -1382,7 +1427,7 @@ class Repository:
             'ontology_id': ontology_id,
             'ontology': (self.get_ontology(project_id, ontology_id)
                          if ontology_id is not None else None),
-            'records': self.current_records(project_id),
+            'records': self.current_records(project_id) if record_ids is None else records,
             'assertions': assertions,
             'assertion_events': events,
             'record_version_assertions': [dict(row) for row in self._db.execute(
@@ -1425,8 +1470,45 @@ class Repository:
                 (project_id,releases[offset:offset+1000])).fetchall()
             aliases.update({row['id']:json.loads(row['classes']) for row in rows})
         snapshot['ontology_class_aliases']=aliases
+        if ledger_record_ids is not None:
+            snapshot['ledger_record_ids'] = ledger_record_ids
+        if discovery_record_ids is not None:
+            snapshot['discovery_record_ids'] = discovery_record_ids
         snapshot['fingerprint'] = self._publish_fingerprint(snapshot)
         return snapshot
+
+    def _ledger_write_records(self, project_id, record_ids):
+        """Preserve knowledge, ontology-bound inputs and any requested ID collision."""
+        columns = 'project_id,id,version,version_id,recorded_at,superseded_at,payload'
+        with timed('台账写入依赖读取') as stage:
+            rows = self._db.execute(f'''
+                SELECT {columns} FROM record_versions
+                WHERE project_id=? AND superseded_at IS NULL
+                  AND read_kind IN ('entity','relation','attribute')
+                UNION ALL
+                SELECT {columns} FROM record_versions
+                WHERE project_id=? AND superseded_at IS NULL AND read_kind IN ('document','chunk')
+                  AND payload::jsonb->>'ontology_id' IS NOT NULL
+                UNION ALL
+                SELECT {columns} FROM record_versions
+                WHERE project_id=? AND superseded_at IS NULL AND id=ANY(?::text[])
+                  AND read_kind IN ('document','chunk') AND payload::jsonb->>'ontology_id' IS NULL
+                ORDER BY id
+                ''', (project_id, project_id, project_id, record_ids)).fetchall()
+            records = [self._record(row) for row in rows]
+            stage['rows'] = len(records)
+            return records
+
+    def ledger_write_snapshot(self, project_id, record_ids):
+        """Snapshot for a knowledge-only manual write with no raw-source bindings."""
+        with self._transaction(repeatable_read_only=True):
+            return self._formal_write_snapshot_data(project_id, ledger_record_ids=record_ids)
+
+    def discovery_write_snapshot(self, project_id, record_ids):
+        """Retain all formal facts and the selected candidate sources at intake."""
+        with self._transaction(repeatable_read_only=True):
+            scoped = self._formal_write_snapshot_data(project_id, discovery_record_ids=record_ids)
+            return scoped if scoped is not None else self._formal_write_snapshot_data(project_id)
 
     def formal_write_snapshot(self, project_id):
         """Return freshly detached state for service-owned write planning."""

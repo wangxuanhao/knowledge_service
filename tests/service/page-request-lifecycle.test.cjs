@@ -141,13 +141,16 @@ for(const id of ['apply-scope','reset-scope'])test('ledger '+id+' loads once thr
   assert.equal(calls.filter(call=>call.url.endsWith('/records/page')&&call.body.limit===50).length,1);
 });
 
-test('ledger asks for other category totals in one request',async()=>{
+test('ledger requests the page before fetching category totals in one request',async()=>{
   const env=fixture();
   await env.context.window.refreshKnowledgeLedger();
   await settle();
   const counts=env.calls.filter(call=>call.url.endsWith('/records/counts'));
   assert.equal(counts.length,1);
-  assert.deepEqual(Array.from(counts[0].body.kinds),['relation','attribute','chunk']);
+  assert.deepEqual(Array.from(counts[0].body.kinds),['entity','relation','attribute','chunk']);
+  const page=env.calls.find(call=>call.url.endsWith('/records/page')&&call.body.limit===50);
+  assert.equal(page.body.include_total,false);
+  assert.ok(env.calls.indexOf(page)<env.calls.indexOf(counts[0]));
   assert.equal(env.calls.filter(call=>call.url.endsWith('/records/page')&&call.body.limit===1).length,0);
   assert.equal(env.calls.filter(call=>call.url.endsWith('/ontologies?metadata_only=true')).length,1);
 });

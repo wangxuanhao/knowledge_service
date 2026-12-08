@@ -86,6 +86,26 @@ function streamFixture(fetch){
   return {...f,turn,failures};
 }
 
+test('QA index catch-up keeps retry available without prompting index repair',()=>{
+  const created=[],byId={};
+  const make=()=>({dataset:{},hidden:false,append(){},setAttribute(){},focus(){}});
+  for(const id of ['qa-notice','qa-notice-text','qa-build'])byId[id]=make();
+  const f=fixture({busy:false,Auth:{isAdmin:()=>true},$c:id=>byId[id],
+    document:{createElement(){const node=make();created.push(node);return node;}}});
+  const source=read('workbench.js');
+  const code=['showIndexNotice','addFailure'].map(name=>declaration(source,name)).join('\n');
+  vm.runInContext(code+';this.fail=addFailure;',f.context);
+  const turn=make();
+  let retried=false;
+  f.context.fail(turn,'项目向量索引正在追平，请稍后重试',()=>{retried=true;},'catching_up');
+  assert.equal(byId['qa-notice'].hidden,false);
+  assert.equal(byId['qa-build'].hidden,true);
+  assert.match(byId['qa-notice-text'].textContent,/同步完成后重试/);
+  assert.equal(created.find(item=>item.className==='qa-retry').textContent,'重试');
+  created.find(item=>item.className==='qa-retry').onclick();
+  assert.equal(retried,true);
+});
+
 test('QA stream waiting for its first response times out and restores Send with a visible retry error',async()=>{
   let signal;const f=streamFixture((_url,init)=>{signal=init.signal;return never();});
   const pending=f.context.stream({query:'未成年',retrieval_mode:'hybrid'});await flush();

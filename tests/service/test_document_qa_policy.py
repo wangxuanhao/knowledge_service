@@ -61,9 +61,10 @@ def test_document_generation_json_sse_and_frozen_quote_audit(qa, monkeypatch, da
     def provider(*_):
         yield Client()
 
-    for name, value in [('KG_LLM_BASE_URL', 'https://provider.invalid'),
-                        ('KG_LLM_API_KEY', 'test-placeholder'), ('KG_LLM_MODEL', 'test-model')]:
-        monkeypatch.setenv(name, value)
+    profile = service.model_profiles.create(kind='llm', name='Document QA fixture',
+                                            base_url='https://provider.invalid',
+                                            api_key='test-placeholder', model='test-model')
+    service.model_profiles.bind(project, 'llm', profile['id'])
     monkeypatch.setattr(answers, 'external_client', provider)
     monkeypatch.setattr(facade, 'external_client', provider)
     body = {'query': '退款条款是什么', 'generate': True, 'retrieval_mode': 'keyword', 'hops': 0}

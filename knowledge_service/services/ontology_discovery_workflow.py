@@ -2,9 +2,12 @@
 # 本模块提供当前候选的读取视图，加入草案或确认复用由本体接收流程完成。
 from ..repository.discovery_run_store import discovery_result_kind
 from ..repository.page_reads import PageReads
+from ..domain.ontology_names import canonical_name
+from .discovery_term_groups import group_candidate_terms, read_term_bindings, term_group_counts
 from .discovery_vocabulary import audit_formal_vocabulary
 from .ontology_discovery import (
-    NORMAL_CANDIDATE_KINDS, _candidates, _candidate_lifecycle, _candidate_mindmap, _quality_warnings, _summary,
+    NORMAL_CANDIDATE_KINDS, _candidates, _candidate_lifecycle, _candidate_mindmap,
+    _candidate_source_reference, _quality_warnings, _summary,
 )
 
 
@@ -26,6 +29,8 @@ class OntologyDiscoveryWorkflow:
         runs = self._runs(repository, p)
         states, counts = _candidate_lifecycle(candidates, runs, inputs['materialized'])
         ontologies = repository.list_ontologies(p)
+        ontology = ontologies[-1] if ontologies else None
+        groups = self._term_groups(repository, p, candidates, states, ontology)
         latest = next(iter(runs), None)
         return {**_summary(candidates),
             'quality_warnings': _quality_warnings(candidates),
@@ -33,6 +38,7 @@ class OntologyDiscoveryWorkflow:
             'published': bool(ontologies),
             'ontology_id': ontologies[-1]['id'] if ontologies else None,
             'candidate_status_counts': counts,
+            'term_group_counts': term_group_counts(groups),
             'pending_document_count': len({item['document_id'] for item in candidates
                 if item.get('kind') in NORMAL_CANDIDATE_KINDS
                 and states.get(item['id']) == 'pending' and item.get('document_id')}),
@@ -44,6 +50,39 @@ class OntologyDiscoveryWorkflow:
                 'updated_at': latest.get('updated_at')} if latest else None),
             'unpublished_candidate_count': counts['pending'] + counts['included_in_draft'],
             'requires_candidate_review': bool(counts['pending'] + counts['included_in_draft'] + counts['approved'])}
+
+    def term_groups(self, p, *, state=None, query='', group_id=None, offset=0, limit=30):
+        with self.service.repository.independent_read_view() as repository:
+            inputs = PageReads(repository).discovery_inputs(p)
+            candidates = _candidates(inputs['documents'], inputs['assertions'])
+            states, _ = _candidate_lifecycle(candidates, self._runs(repository, p), inputs['materialized'])
+            versions = repository.list_ontologies(p)
+            latest = versions[-1] if versions else None
+            groups = self._term_groups(repository, p, candidates, states, latest)
+
+        if group_id:
+            group = next((row for row in groups if row['id'] == group_id), None)
+            if group is None:
+                raise KeyError(group_id)
+            members = sorted(group['candidates'], key=lambda row: (row['document_id'], row['id']))
+            return {'items': [_candidate_source_reference(row) for row in members[offset:offset + limit]],
+                    'total': len(members), 'offset': offset, 'limit': limit,
+                    'ontology_id': latest['id'] if latest else None}
+
+        name = canonical_name(query)
+        matches = [row for row in groups if (state is None or row['state'] == state)
+            and (not name or any(name in canonical_name(label) for label in [row['label'], *row['labels']]))]
+        return {'items': [{key: value for key, value in row.items() if key != 'candidates'}
+                          for row in matches[offset:offset + limit]],
+                'total': len(matches), 'counts': term_group_counts(groups), 'offset': offset,
+                'limit': limit, 'ontology_id': latest['id'] if latest else None}
+
+    @staticmethod
+    def _term_groups(repository, project, candidates, states, ontology):
+        if ontology is None:
+            return group_candidate_terms(candidates, states, '')
+        bindings = read_term_bindings(repository, project, ontology['id'])
+        return group_candidate_terms(candidates, states, ontology['turtle'], bindings=bindings)
 
     def list_runs(self, p):
         with self.service.repository.independent_read_view() as repository:

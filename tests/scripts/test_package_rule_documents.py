@@ -203,6 +203,47 @@ def test_each_document_has_its_own_zip_and_obeys_exact_stored_zip_bytes(tmp_path
     assert_failed(cli(root, failed, *selected, '--max-zip-bytes', str(single_size - 1)), failed, 'a.md', 'limit')
 
 
+@pytest.mark.parametrize('failure', [
+    'temporary_lock', 'existing_destination', 'permission_denied', 'persistent_windows_error',
+])
+def test_publish_retries_windows_lock_without_overwriting_output(tmp_path, monkeypatch, failure):
+    from scripts import package_rule_documents
+
+    root, output = tmp_path / 'sources', tmp_path / 'packages'
+    put(root, 'rule.md', '# rule')
+    rename = Path.rename
+    attempts = []
+
+    def rename_with_failure(source, target):
+        attempts.append(target)
+        if len(attempts) == 1 or failure == 'persistent_windows_error':
+            if failure == 'existing_destination':
+                put(output, 'keep.txt', 'keep')
+            error = PermissionError('directory rename denied')
+            if failure != 'permission_denied':
+                error.winerror = 5
+            raise error
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, 'rename', rename_with_failure)
+    args = ['--root', str(root), '--output-dir', str(output), '--file', 'rule.md']
+    if failure == 'temporary_lock':
+        assert package_rule_documents.main(args) == 0
+        assert len(report(output)['packages']) == 1
+        assert attempts == [output, output]
+    else:
+        with pytest.raises(SystemExit) as failed:
+            package_rule_documents.main(args)
+        assert failed.value.code == 2
+        assert attempts == [output] * (4 if failure == 'persistent_windows_error' else 1)
+        if failure == 'existing_destination':
+            assert (output / 'keep.txt').read_text(encoding='utf-8') == 'keep'
+            assert not list(output.glob('*.zip'))
+        else:
+            assert not output.exists()
+    assert not list(output.parent.glob(f'.{output.name}-*'))
+
+
 def test_ordered_image_mode_creates_one_v2_document_without_modifying_sources(tmp_path):
     root, output = tmp_path / 'sources', tmp_path / 'images'
     put(root, 'assets/02.png', PNG)

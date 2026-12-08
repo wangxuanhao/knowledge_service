@@ -3,7 +3,7 @@
 (function(root){
   'use strict';
   root.PreparationView={mount};
-  function mount(host,{project,settings=()=>({}),modeSlot,advanced,onPublished=()=>{}}){
+  function mount(host,{project,settings=()=>({}),modeSlot,advanced,createDiscoveryControls,onPublished=()=>{}}){
     const D=root.document,P=root.DocumentPreparation;
     const node=(tag,text,css)=>{const e=D.createElement(tag);if(text!==undefined)e.textContent=text;if(css)e.className=css;return e;};
     const makeButton=(text,fn,css='secondary')=>{const e=node('button',text,css);e.type='button';e.onclick=async()=>{const ticket=generation;e.disabled=true;try{await fn();}catch(error){if(ticket===generation)showError(error);}finally{e.disabled=false;if(e===next||e===retryAll)updateFooter();}};return e;};
@@ -44,13 +44,31 @@
     const drafts=node('details',undefined,'preparation-drafts');drafts.append(node('summary','未提交的文件与解析进度'));
     const draftList=node('div');drafts.append(node('p','查看提交前的解析进度，或继续配置文件。已提交的任务在「处理批次」。','subtle'),draftList);drafts.ontoggle=()=>{if(drafts.open&&active)loadDrafts().catch(error=>{if(active)showError(error);});};
     stages[0].append(drop,instruction,zipHelp,limits,uploadList,drafts);
+    const configFiles=node('section',undefined,'preparation-config-files');
+    const configHeader=node('header',undefined,'preparation-config-header preparation-toolbar');
+    const filesHeading=node('h3','待处理文件','preparation-config-title');filesHeading.id='preparation-config-files-title';
+    configFiles.setAttribute('aria-labelledby',filesHeading.id);configHeader.append(filesHeading);
     const selectionPanel=node('div',undefined,'preparation-selection');
     const configTools=node('div',undefined,'preparation-toolbar');
+    const configCount=node('span',undefined,'preparation-selection-count');configCount.setAttribute('role','status');
     const all=makeButton('全选',()=>{items().filter(i=>i.status!=='published').forEach(i=>selected.add(i.id));render();});
     const none=makeButton('清除选择',()=>{selected.clear();render();});
-    const bulk=makeButton('批量设置所选文件',()=>openEditor(null),'secondary preparation-settings-toggle preparation-bulk-toggle');configTools.append(all,none,bulk);
+    const bulk=makeButton('批量设置所选文件',()=>openEditor(null),'secondary preparation-settings-toggle preparation-bulk-toggle');configTools.append(configCount,all,none,bulk);
     const configList=node('div',undefined,'preparation-files'),configSummary=node('p',undefined,'preparation-selection-summary'),bulkEditorHost=node('div',undefined,'preparation-bulk-editor');
-    selectionPanel.append(configTools,configSummary);stages[1].append(selectionPanel,bulkEditorHost,configList);
+    selectionPanel.append(configTools,configSummary,bulkEditorHost);configFiles.append(configHeader,selectionPanel,configList);
+    const parseConfig=node('section',undefined,'preparation-parse-config');
+    const parseConfigHeading=node('h3','本批解析设置','preparation-config-title');parseConfigHeading.id='preparation-parse-config-title';
+    parseConfig.setAttribute('aria-labelledby',parseConfigHeading.id);parseConfig.append(parseConfigHeading);
+    const modeValue=()=>D.getElementById('extraction-mode')?.value;
+    const discovery=createDiscoveryControls?.({get value(){return modeValue();}},'preparation');
+    if(modeSlot)parseConfig.append(modeSlot);
+    if(discovery){
+      parseConfig.append(discovery.panel);
+      modeSlot?.addEventListener('change',event=>{if(event.target.id==='extraction-mode')void discovery.sync();});
+    }
+    if(advanced)parseConfig.append(advanced);
+    if(modeSlot||advanced)stages[1].append(parseConfig);
+    stages[1].append(configFiles);
     const editor=node('section',undefined,'preparation-editor');editor.id='preparation-settings-editor';editor.hidden=true;bulkEditorHost.append(editor);
     const editorStatus=node('p',undefined,'preparation-editor-status preparation-error');editorStatus.setAttribute('role','status');editorStatus.tabIndex=-1;editorStatus.hidden=true;
     const onEditorChange=()=>{editorStatus.hidden=true;updateFooter();};
@@ -61,9 +79,7 @@
       for(const list of new Set(changes.map(change=>change.target)))vocabularyRefreshers.get(list)?.();
     });
     bulk.setAttribute('aria-controls',editor.id);bulk.setAttribute('aria-expanded','false');
-    if(modeSlot)stages[1].prepend(modeSlot);
     if(advanced){
-      stages[1].append(advanced);
       advanced.append(makeButton('将切片设置应用到所选文件',async()=>{
         if(!finishEditor())return;
         await run(async(target,current)=>{
@@ -77,10 +93,12 @@
       }));
     }
     const parseHeading=node('h3','文件解析','preparation-progress-heading');
+    const parseExplanation=node('p',undefined,'subtle');
+    parseExplanation.hidden=true;
     const progressSummary=node('div',undefined,'batch-counts preparation-progress-summary');progressSummary.setAttribute('role','status');
     const resultList=node('div',undefined,'preparation-files');
     const retryAll=makeButton('重试失败或过期项',()=>reparse(items().filter(retryable).map(i=>i.id)));
-    stages[2].append(parseHeading,progressSummary,retryAll,resultList);
+    stages[2].append(parseHeading,parseExplanation,progressSummary,retryAll,resultList);
     const publishList=node('div',undefined,'preparation-files'),publicationSummary=node('p',undefined,'preparation-counts');
     const confirmationIntro=node('p',undefined,'subtle');stages[3].append(confirmationIntro,publicationSummary,publishList);
     const footer=node('div',undefined,'library-wizard-navigation');
@@ -110,15 +128,16 @@
     previewActions.append(previewDownloadStatus,previewDownload,makeButton('关闭预览',closePreview));
     previewHeader.append(previewTitle,previewActions);overlay.append(previewHeader,previewContent);
     overlay.addEventListener('cancel',event=>{event.preventDefault();closePreview();});
-    const refreshTools=node('div',undefined,'preparation-toolbar');refreshTools.append(makeButton('刷新未完成文件',async()=>{
+    const refreshTools=node('div',undefined,'preparation-toolbar');
+    const refreshButton=makeButton('刷新未完成文件',async()=>{
       if(busy||uploading)throw Error('请先完成当前上传或保存设置。');
       if(!finishEditor())return;
       if(!session)return;const target=session,ticket=generation;await restorePreparation(target);if(ticket!==generation)return;const finished=clearSubmittedSession(target);if(!finished)restoreSettings();render();schedule();message(finished?'文件均已提交，可继续添加新文件；进度请到“处理批次”查看。':'已刷新未完成文件，请核对设置后继续。');
-    }));
+    });
     container.append(nav,notice,...stages,refreshTools,footer,overlay);host.append(container);
     const items=()=>(viewData.items||[]).filter(item=>item.status!=='published');
-    const processing=()=>P.processingCopy(
-      viewData.publication_settings?.extraction_mode||D.getElementById('extraction-mode')?.value||'documents');
+    const processingMode=()=>viewData.publication_settings?.extraction_mode||modeValue()||'documents';
+    const processing=()=>P.processingCopy(processingMode());
     const retryable=item=>['failed','cancelled','stale'].includes(item.status);
     const ready=item=>['completed','reused'].includes(item.status)&&item.result_ready!==false;
     const sameContent=item=>item.file_sha256||item.id;
@@ -165,23 +184,42 @@
       if(busy)throw Error('正在保存操作，请稍候。');const ticket=generation,target=session;busy=operation;render();
       try{return await fn(target,()=>ticket===generation&&target===session);}finally{if(ticket===generation){busy=null;render();}}
     }
+    async function saveSettings(target,current){
+      await discovery?.sync();
+      if(!current())return false;
+      const context=discovery?discovery.values({useDefaultWindow:true}):{};
+      if(!context)return false;
+      await target.configureSettings({...settings(),...context},configurationVersion);
+      if(!current())return false;
+      configurationVersion=target.snapshot().settings_version||0;
+      return true;
+    }
     async function go(value){
       if(busy)throw Error('正在保存操作，请稍候。');
       if(value>0&&!items().length){showError(Error('请先上传有效文件。'));return;}
       if(value>=2&&!items().some(i=>!['staged','cancelled'].includes(i.status))){showError(Error('请先完成配置并开始解析。'));return;}
       if(value===3&&!items().some(ready)){showError(Error('没有解析完整的资料，请先重试失败项。'));return;}
       if(!finishEditor())return;
-      const ticket=generation;if(step===1&&value>1)await run(async(target,current)=>{await target.configureSettings(settings(),configurationVersion);if(current())configurationVersion=target.snapshot().settings_version||0;});if(ticket!==generation)return;
-      if(value===1)configurationVersion=session.snapshot().settings_version||0;
+      const ticket=generation;
+      if(step===1&&value>1&&!(await run(saveSettings)))return;
+      if(ticket!==generation)return;
+      if(value===1){
+        configurationVersion=session.snapshot().settings_version||0;
+        void discovery?.sync();
+      }
       step=Math.max(0,Math.min(3,value));render();schedule();
     }
-    function summary(options={}){
-      const parts=[];
-      for(const [name,label] of [['platforms','平台'],['businesses','业务'],['audiences','受众']]){
-        const scope=(options.applicability||options.metadata?.applicability)?.[name];parts.push(label+'：'+(scope?.mode==='all'?'不限':scope?.mode==='specific'?scope.values.join('、'):'待确定'));
-      }
-      if(options.valid_from)parts.push('生效：'+window.DisplayTime.format(options.valid_from));
-      return parts.join(' · ');
+    function fileSummaryFields(options={}){
+      const metadata=options.metadata||{},applicability=options.applicability||metadata.applicability;
+      const fields=material==='regulatory'?[
+        ['文件类型',root.ScopeFields.regulatoryTypes[metadata.regulatory_type]||'待确定'],
+        ['发布机关',metadata.regulatory_issuer||'待确定'],
+      ]:[['platforms','平台'],['businesses','业务'],['audiences','受众']].map(([name,label])=>{
+        const scope=applicability?.[name];
+        return [label,scope?.mode==='all'?'不限':scope?.mode==='specific'?scope.values.join('、'):'待确定'];
+      });
+      if(options.valid_from)fields.push(['生效',window.DisplayTime.format(options.valid_from)]);
+      return fields;
     }
     function rowFor(item,phase){
       const row=node('article',undefined,'preparation-file');row.dataset.status=item.status;row.dataset.itemId=item.id;
@@ -192,7 +230,7 @@
       const size=item.size_bytes<1024?item.size_bytes+' B':item.size_bytes<1048576?(item.size_bytes/1024).toFixed(1)+' KB':(item.size_bytes/1048576).toFixed(1)+' MB';
       const fileInfo=[item.original_name!==title?item.original_name:null,item.size_bytes?size:null].filter(Boolean);
       if(fileInfo.length)row.append(node('p',fileInfo.join(' · '),'preparation-filename'));
-      if(phase!==0)row.append(node('p',summary(item.options),'preparation-scope'));
+      if(phase>=2)row.append(node('p',fileSummaryFields(item.options).map(([label,value])=>label+'：'+value).join(' · '),'preparation-scope'));
       if(item.reusable||item.duplicate_of)row.append(node('p','检测到相同文件；兼容的解析结果或运行任务将复用。','subtle'));
       if(phase===3&&ready(item)&&(requiresIndependent(item)||item.duplicate_of||independent.has(item.id))){
         row.append(node('p',item.existing_documents?.length?'已有相同内容的资料，默认不重复入库。可查看原资料后修订；需要保留另一份时明确选择独立入库。':'清单中有相同内容，默认只入库一份；需要另一份时明确选择独立入库。','subtle'));
@@ -211,14 +249,22 @@
       actions.append(makeButton('原件预览',()=>previewOriginal(item)));
       if(phase===0)actions.append(makeButton('移除',()=>run(()=>session.remove(item.id))));
       if(phase===1&&item.status!=='published'){
-        const settingsButton=makeButton('设置',()=>openEditor(item),'secondary preparation-settings-toggle');settingsButton.setAttribute('aria-controls',editor.id);settingsButton.setAttribute('aria-expanded','false');actions.append(settingsButton);
+        const settingsButton=makeButton(material==='regulatory'?'设置法规资料':'设置此文件',()=>openEditor(item),'secondary preparation-settings-toggle');settingsButton.setAttribute('aria-controls',editor.id);settingsButton.setAttribute('aria-expanded','false');actions.append(settingsButton);
       }
       if(phase>=2&&ready(item))actions.append(makeButton('查看正文与切片',()=>previewResult(item)),makeButton('重新拆分',()=>rechunk([item.id])));
       if(phase===2&&['queued','running'].includes(item.status))actions.append(makeButton('取消解析',()=>run(()=>session.cancel([item.id]))));
       if(phase>=1&&retryable(item))actions.append(makeButton('重新解析',()=>reparse([item.id])));
       if(item.batch_id)actions.append(makeButton('查看处理进度',()=>onPublished({batch_id:item.batch_id})));
       if(phase===3&&root.SourceReader)for(const original of item.existing_documents||[])if(original.source_version_id)actions.append(makeButton('查看已有资料：'+original.title,()=>{root.LibraryWorkspace?.close({restoreFocus:false});return root.SourceReader.open({projectId:owner,versionId:original.source_version_id});}));
-      row.append(actions);return row;
+      if(phase===1){
+        const config=node('div',undefined,'preparation-file-config');
+        const scope=node('dl',undefined,'preparation-file-scope');
+        for(const [label,value] of fileSummaryFields(item.options)){
+          const field=node('div');field.append(node('dt',label),node('dd',value));scope.append(field);
+        }
+        config.append(scope,actions);row.append(config);
+      }else row.append(actions);
+      return row;
     }
     function render(){
       for(const item of viewData.items||[])if(item.status==='published')selected.delete(item.id);
@@ -227,6 +273,9 @@
       if(!editing){editor.hidden=true;bulkEditorHost.append(editor);}
       bulk.setAttribute('aria-expanded',String(editing?.itemId===null));
       stages.forEach((e,i)=>e.hidden=step!==i);tabs.forEach((e,i)=>e.setAttribute('aria-current',step===i?'step':'false'));
+      const refreshHost=step===1?configHeader:refreshTools;
+      if(refreshButton.parentElement!==refreshHost)refreshHost.append(refreshButton);
+      refreshTools.hidden=step===1;
       for(const [phase,list] of [[0,uploadList],[1,configList],[2,resultList],[3,publishList]]){
         if(phase===1&&step===1&&editing)continue;
         list.replaceChildren();if(phase===step)for(const item of items())list.append(rowFor(item,phase));
@@ -248,8 +297,18 @@
         }));
       }
       const publication=viewData.publication_settings||{};
+      const discoveryMode=processingMode()==='discovery',adaptive=publication.extraction_context==='adaptive';
+      parseExplanation.hidden=!discoveryMode;
+      parseExplanation.textContent=(material==='regulatory'?'此处核对正文和检索条款。':'此处核对正文和检索切片。')+
+        ' 提交处理后才开始知识抽取。';
       confirmationIntro.textContent=processing().description+' 解析结果直接复用，提交后在“处理批次”查看进度。';
-      publicationSummary.textContent='处理方式：'+processing().label+(publication.ontology_id?' · 本体版本：'+publication.ontology_id:'');
+      const windowLimit=publication.extraction_window_tokens;
+      const context=!discoveryMode?'':adaptive?'自适应长上下文 · 正文窗口 '+
+        (Number.isInteger(windowLimit)?windowLimit.toLocaleString('en-US')+'（上限）':'使用服务默认'):'按现有切片抽取';
+      const concurrency=publication.requested_concurrency;
+      publicationSummary.textContent=['处理方式：'+processing().label,context,
+        Number.isInteger(concurrency)?'文件并发 '+concurrency+' 份':items().filter(i=>selected.has(i.id)&&ready(i)).length>1?'文件并发 自动':'',
+        publication.ontology_id?'本体版本：'+publication.ontology_id:''].filter(Boolean).join(' · ');
       updateFooter();
     }
     function updateFooter(){
@@ -260,13 +319,15 @@
       submitStatus.hidden=!submitting&&!unsaved;
       submitStatus.textContent=submitting?'正在创建处理批次，提交成功后将自动打开进度。':unsaved?'有未保存的资料设置':'';
       next.setAttribute('aria-busy',String(submitting));
-      const chosen=items().filter(i=>selected.has(i.id)),parseCount=chosen.length,reusable=chosen.filter(i=>i.reusable).length,
+      const available=items(),chosen=available.filter(i=>selected.has(i.id)),parseCount=chosen.length,reusable=chosen.filter(i=>i.reusable).length,
         pending=chosen.filter(i=>!i.reusable&&['queued','running'].includes(i.existing_task_status||i.status)).length;
       const bulkEditing=editing?.itemId===null;
       all.disabled=none.disabled=bulkEditing;
       bulk.disabled=blocked||!parseCount;
       for(const check of configList.querySelectorAll('.preparation-select input'))check.disabled=bulkEditing;
-      configSummary.textContent=`已选 ${parseCount} 份 · 需要解析 ${parseCount-reusable-pending} 份 · 可复用 ${reusable} 份 · 已有运行任务 ${pending} 份`;
+      configCount.textContent=`已选 ${parseCount} / ${available.length} 份`;
+      configSummary.hidden=!parseCount;
+      configSummary.textContent=[`需要解析 ${parseCount-reusable-pending} 份`,reusable?`可复用 ${reusable} 份`:'',pending?`已有运行任务 ${pending} 份`:''].filter(Boolean).join(' · ');
       const retryCount=items().filter(retryable).length;
       retryAll.textContent=`重试失败或过期项（${retryCount}）`;retryAll.disabled=blocked||retryCount===0;
       const publishCount=items().filter(i=>selected.has(i.id)&&ready(i)).length;
@@ -362,23 +423,28 @@
       if(!item)editor.append(node('p','勾选要修改的字段，再保存到所选文件。','preparation-editor-help'));
       const options=item?.options||{},controls=[],grid=node('div',undefined,'preparation-editor-grid');
       const more=node('details',undefined,'preparation-more'),moreGrid=node('div',undefined,'preparation-editor-grid');more.append(node('summary','时间与识别、切片设置'),moreGrid);
-      const add=(key,label,control,read)=>{
+      const add=(key,label,control,read,host=key==='title'||key.includes('.')?grid:moreGrid)=>{
         const wrap=node('div',undefined,'preparation-edit-field'),enable=node('input');enable.type='checkbox';enable.checked=!!item;enable.setAttribute('aria-label','修改'+label);
         if(!item){const enabled=node('label',undefined,'preparation-enable');enabled.append(enable,node('span','修改'+label));wrap.append(enabled);}
-        wrap.append(control);(key==='title'||key.includes('.')?grid:moreGrid).append(wrap);controls.push({key,enable,read});
+        wrap.append(control);host.append(wrap);controls.push({key,enable,read});
       };
       if(item){const title=field('资料标题',options.title||item.original_name);title.input.id='preparation-edit-title';add('title','标题',title.wrap,()=>title.input.value.trim());}
+      editor.append(grid);
+      let scopeGrid=grid;
       if(material==='regulatory'){
-        const stored=options.metadata||{},type=field('监管文件类型',null,'select');
-        for(const [value,label] of [['law','法律法规'],['policy','政策与规范性文件'],['standard','标准'],['other','其他监管资料']]){
+        const stored=options.metadata||{},type=field('文件类型',null,'select');
+        for(const [value,label] of Object.entries(root.ScopeFields.regulatoryTypes)){
           const option=node('option',label);option.value=value;type.input.append(option);
         }
         type.input.value=stored.regulatory_type||'law';
-        add('metadata.regulatory_type','监管文件类型',type.wrap,()=>type.input.value);
+        add('metadata.regulatory_type','文件类型',type.wrap,()=>type.input.value);
         for(const [name,label] of [['regulatory_issuer','发布机关'],['regulatory_number','文号'],['regulatory_edition','版本说明'],['regulatory_source_url','来源链接']]){
           const control=field(label,stored[name]||'',name.endsWith('_url')?'url':'text');
           add('metadata.'+name,label,control.wrap,()=>control.input.value.trim());
         }
+        const scope=node('details',undefined,'preparation-more');
+        scopeGrid=node('div',undefined,'preparation-editor-grid');
+        scope.append(node('summary','适用范围'),scopeGrid);editor.append(scope);
       }
       for(const [dimension,label,listId] of [
         ['platforms','平台','doc-platform-options'],
@@ -417,7 +483,7 @@
         add('applicability.'+dimension,label,group,()=>{
           const result={mode:mode.input.value,values:mode.input.value==='specific'?readValues():[]};
           if(result.mode==='specific'&&!result.values.length)throw Error('请填写'+label+'值。');return result;
-        });
+        },scopeGrid);
       }
       const time=field('时间识别方式',null,'select');for(const [value,label] of [['auto','从正文识别（填写项优先）'],['manual','手工填写']]){const option=node('option',label);option.value=value;time.input.append(option);}time.input.value=options.document_time_mode||'auto';add('document_time_mode','时间方式',time.wrap,()=>time.input.value);
       const timeHelp=node('span','自动模式逐份识别留空的时间字段。解析完成后，在「查看正文与切片」核对日期和原文依据。','subtle');
@@ -430,7 +496,7 @@
       for(const [key,label,fallback] of [['chunk_size','切片最大字符数',1800],['chunk_overlap','重叠字符数',200]]){
         const control=field(label,options[key]??fallback,'number');control.input.min=key==='chunk_size'?100:0;control.input.max=key==='chunk_size'?10000:2000;add(key,label,control.wrap,()=>Number(control.input.value));
       }
-      editor.append(grid,more);
+      editor.append(more);
       const bulkMode=field('应用方式',null,'select');
       for(const [value,label] of [['fill','只填未设置项'],['overwrite','覆盖所选文件的勾选字段']]){const o=node('option',label);o.value=value;bulkMode.input.append(o);}
       if(!item)editor.append(bulkMode.wrap);
@@ -450,7 +516,7 @@
             if(!Object.keys(fields).length)throw Error('请至少勾选一个要修改的字段。');
             if(item)await target.configure(item.id,P.applyFields(options,fields),item.metadata_version);else await target.bulk(ids,fields,bulkMode.input.value,editorVersions);
             if(!current())return;
-            clearEditor();message('设置已保存。修改平台或时间不会重新识别正文。');
+            clearEditor();message('资料设置已保存。');
           });
           if(ticket===generation)editorToggle(itemId)?.focus();
         }catch(error){
@@ -473,8 +539,7 @@
       if(!ids.length)throw Error('没有需要重新拆分的文件。');
       if(!finishEditor())return;
       await run(async(target,current)=>{
-        await target.configureSettings(settings(),configurationVersion);if(!current())return;
-        configurationVersion=target.snapshot().settings_version||0;
+        if(!(await saveSettings(target,current)))return;
         await target.parse(ids);if(!current())return;
         if(overlay.open)closePreview();
         step=2;message('已按当前切片设置重新拆分；正文与识别结果直接复用，无需重新识别。');schedule();
@@ -484,7 +549,7 @@
       if(!finishEditor())return;
       await run(async(target,current)=>{
         const ids=items().filter(i=>selected.has(i.id)&&i.status!=='published').map(i=>i.id);if(!ids.length)throw Error('请勾选要解析的文件。');
-        await target.configureSettings(settings(),configurationVersion);if(!current())return;configurationVersion=target.snapshot().settings_version||0;
+        if(!(await saveSettings(target,current)))return;
         await target.parse(ids);if(!current())return;step=2;
         message(target.snapshot().items.filter(i=>ids.includes(i.id)).every(i=>i.status==='reused')?'已复用解析结果，无需重复识别；请核对正文与切片。':'解析任务已提交；可离开页面，稍后恢复进度。');schedule();
       });
@@ -624,7 +689,7 @@
         for(const warning of result.warnings||[])previewContent.append(node('p',typeof warning==='string'?warning:(warning.message||warning.code||'解析提示'),warning?.severity==='warning'?'subtle':'preparation-error'));
         const chunks=result.chunks||[];previewContent.append(node('h4',`切片（${chunks.length}）`));
         chunks.forEach((chunk,i)=>{
-          const detail=node('details'),location=P.sourceLabel(chunk);
+          const detail=node('details'),location=[chunk.metadata?.article_number,P.sourceLabel(chunk)].filter(Boolean).join(' · ');
           const text=P.previewText(chunk.text||'',item.original_name);
           const summary=node('summary',`片段 ${i+1} · ${text.length} 字`+(location?' · '+location:''));
           detail.append(summary,node('pre',text));previewContent.append(detail);
@@ -652,21 +717,33 @@
       selected.clear();independent.clear();locals.clear();uploads.clear();clearEditor();
       try{root.localStorage?.removeItem(key());}catch{}
       if(material==='regulatory')selectMode('documents');
+      discovery?.restore();
+      restoreConcurrency();
       return true;
     }
     function reset(){
-      clearTimeout(timer);session?.dispose();session=null;viewData={items:[]};owner=null;generation++;step=0;selected.clear();independent.clear();locals.clear();uploads.clear();uploading=0;busy=null;clearEditor();hideNotice();previewScope?.dispose?.();previewScope=null;if(overlay.open)overlay.close();render();
+      clearTimeout(timer);session?.dispose();session=null;viewData={items:[]};owner=null;generation++;step=0;selected.clear();independent.clear();locals.clear();uploads.clear();uploading=0;busy=null;clearEditor();hideNotice();previewScope?.dispose?.();previewScope=null;if(overlay.open)overlay.close();discovery?.restore();restoreConcurrency();render();
     }
     function selectMode(value){
       const mode=D.getElementById('extraction-mode');
       if(!mode||!value||mode.value===value)return;
       mode.value=value;
-      mode.dispatchEvent(new Event('change'));
+      mode.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    function restoreConcurrency(value='auto'){
+      const select=D.getElementById('ingest-concurrency');
+      if(!select)return;
+      if(!Array.from(select.options).some(option=>option.value===String(value))){
+        const option=node('option',value+' 份');option.value=value;select.append(option);
+      }
+      select.value=String(value);
     }
     function restoreSettings(){
       configurationVersion=session?.snapshot().settings_version||0;
       const saved=session?.snapshot().publication_settings;
       selectMode(saved?.extraction_mode||(material==='regulatory'?'documents':null));
+      discovery?.restore(saved);
+      restoreConcurrency(saved?.requested_concurrency);
       if(!saved)return;
       for(const [key,element] of Object.entries({chunk_strategy:'parse-strategy',chunk_size:'parse-size',chunk_overlap:'parse-overlap',extract_attributes:'parse-attributes',relation_constraint_mode:'parse-relation-constraints',resolve_entities:'parse-resolve',auto_merge:'parse-merge',merge_threshold:'parse-threshold'})){
         const input=D.getElementById(element);if(!input||saved[key]===undefined)continue;if(input.type==='checkbox')input.checked=saved[key];else input.value=saved[key];
@@ -674,7 +751,7 @@
     }
     render();
     return {
-      async open({progress=false,materialCategory=material}={}){
+      async open({materialCategory=material}={}){
         const projectId=project(),projectChanged=owner!==projectId,materialChanged=material!==materialCategory;
         if(projectChanged||materialChanged)reset();
         active=true;owner=projectId;
@@ -697,7 +774,7 @@
         instruction.textContent=material==='regulatory'?'一份文件对应一个法规版本。上传后填写发布机关、文号、来源和生效日期，再检查按条切分的结果。':'文件先暂存，配置后可开始解析。';
         if(!session){let old;try{old=root.localStorage?.getItem(key());}catch{}
           if(old){const restored=attach(old),ticket=generation;try{await restorePreparation(restored);if(ticket!==generation||!active)return;if(!clearSubmittedSession(restored)){restoreSettings();items().forEach(i=>selected.add(i.id));step=hasParseHistory()?2:0;}}catch(error){if(ticket!==generation||!active)return;if([403,404,410].includes(error.status)){try{root.localStorage.removeItem(key());}catch{}session.dispose();session=null;}else showError(error);}}
-        }else if(progress&&!busy&&!uploading&&!editing){
+        }else if(!busy&&!uploading&&!editing){
           clearTimeout(timer);
           const target=session,ticket=generation;
           try{await restorePreparation(target);}
@@ -705,13 +782,7 @@
           if(ticket!==generation||!active)return;
           clearSubmittedSession(target);
         }
-        if(progress&&!busy&&!uploading&&!editing){
-          step=hasParseHistory()?2:0;
-          if(!step){
-            if(drafts.open)loadDrafts().catch(error=>{if(active)showError(error);});
-            else drafts.open=true;
-          }
-        }
+        if(step===0&&drafts.open)loadDrafts().catch(error=>{if(active)showError(error);});
         render();schedule();
       },
       close(){active=false;clearTimeout(timer);clearTimeout(dragTimer);dragging(false);if(overlay.open)closePreview();},

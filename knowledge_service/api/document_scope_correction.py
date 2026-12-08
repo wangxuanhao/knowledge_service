@@ -7,7 +7,7 @@ from pydantic import Field, StringConstraints, field_validator
 
 from .audit_identity import audit_actor
 from ..models import ApplicabilityDimension, Request as Model
-from ..services.document_scope_correction import DocumentScopeCorrection, ScopeCorrectionError
+from ..services.document_scope_correction import ScopeCorrectionError
 
 
 MaterialText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
@@ -45,8 +45,7 @@ class ApplyCorrection(PreviewCorrection):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 
 
-def install(app, service):
-    operations = DocumentScopeCorrection(service.repository)
+def install(app, operations):
     router = APIRouter(prefix='/api/projects/{project_id}/documents/{document_id}/scope-correction')
 
     def invoke(operation, *args):

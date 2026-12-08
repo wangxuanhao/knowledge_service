@@ -106,8 +106,10 @@ def test_batch_item_summary_preserves_legacy_links_without_full_result(tmp_path)
     saved = {'document': {'id': 'doc-old', 'text': 'x' * 100_000, 'metadata': {'run_id': 'run-old'}},
              'records': [{'text': 'y' * 100_000}]}
     with repo._transaction():
-        repo._db.execute("UPDATE ingest_batch_items SET status='succeeded', document_id='', result=?::jsonb WHERE id=?",
-                         (json.dumps(saved), item['id']))
+        repo._db.execute('''UPDATE ingest_batch_items SET status='succeeded', document_id='', result=?::jsonb,
+                            error_code='entity_resolution_unavailable', error_message='old error',
+                            public_error='old error', failed_chunk_ordinal=3, auto_retry_count=1,
+                            next_retry_at=now() WHERE id=?''', (json.dumps(saved), item['id']))
 
     client = TestClient(app)
     url = f'/api/projects/{project}/ingest-batches/{batch["id"]}/items'
@@ -118,11 +120,17 @@ def test_batch_item_summary_preserves_legacy_links_without_full_result(tmp_path)
     (row,) = payload['items']
     assert (row['id'], row['document_id'], row['run_id'], row['status']) == (
         item['id'], 'doc-old', 'run-old', 'completed')
+    assert row['auto_retry_count'] == 1
+    for field in ('error_code', 'public_error', 'failed_chunk_ordinal', 'next_retry_at'):
+        assert row[field] is None
     assert 'result' not in row and 'options_json' not in row
     assert len(summary.content) < 3_000
     detail = client.get(url, params={'item_id': item['id'], 'limit': 1})
     assert detail.status_code == 200, detail.text
-    assert detail.json()['items'][0]['result'] == saved
+    detail_row = detail.json()['items'][0]
+    assert detail_row['result'] == saved
+    for field in ('error_code', 'error_message', 'public_error', 'failed_chunk_ordinal', 'next_retry_at'):
+        assert detail_row[field] is None
 
 
 def test_zip_documents_ocr_spans_and_package_are_fixed(tmp_path):

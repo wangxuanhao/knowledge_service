@@ -50,6 +50,169 @@ def submit_bulk(client, project, document_ids, mode='discovery', key='rebuild-se
         json={'document_ids': document_ids, 'extraction_mode': mode, 'idempotency_key': key})
 
 
+def test_bulk_reprocess_pins_explicit_attribute_setting_to_the_receipt(env):
+    app, client = env
+    project, document, _, _ = saved_document(app)
+    path = f'/api/projects/{project}/documents/reprocess'
+    body = {'document_ids': [document['id']], 'extraction_mode': 'discovery',
+            'idempotency_key': 'with-attributes', 'extract_attributes': True, 'requested_concurrency': 2}
+    response = client.post(path, json=body)
+    assert response.status_code == 202, response.text
+    operation = response.json()
+    batch = operation['batch']
+    assert batch['settings']['requested_concurrency'] == 2
+    items = app.state.service.repository.ingest_batches.list_items(project, batch['id'])['items']
+    assert items[0]['options']['extract_attributes'] is True
+    assert client.post(path, json=body).json() == operation
+    conflict = client.post(path, json={**body, 'extract_attributes': False})
+    assert conflict.status_code == 409, conflict.text
+    conflict = client.post(path, json={**body, 'requested_concurrency': 4})
+    assert conflict.status_code == 409, conflict.text
+
+
+def test_single_reprocess_exposes_window_defaults_and_pins_selected_settings(env):
+    app, client = env
+    project, document, _, _ = saved_document(app)
+    capabilities = client.get('/api/ingest/capabilities').json()['discovery_context']
+    assert capabilities == {'default_window_tokens': 18000, 'min_window_tokens': 1024, 'max_window_tokens': 262144}
+    path = f'/api/projects/{project}/documents/{document["id"]}/reprocess'
+    body = {'extraction_mode': 'discovery', 'idempotency_key': 'adaptive-single',
+            'extraction_context': 'adaptive', 'extraction_window_tokens': 24000}
+    result = client.post(path, json=body)
+    assert result.status_code == 202, result.text
+    assert result.json()['batch']['settings']['extraction_window_tokens'] == 24000
+    assert client.post(path, json=body).json() == result.json()
+    assert client.post(path, json={**body, 'extraction_window_tokens': 32000}).status_code == 409
+    repo = app.state.service.repository
+    repo.ingest_batches.transition(project, result.json()['batch']['id'], 'cancel')
+    body.pop('extraction_window_tokens')
+    body['idempotency_key'] = 'adaptive-default'
+    result = client.post(path, json=body)
+    assert result.status_code == 202, result.text
+    assert result.json()['batch']['settings']['extraction_window_tokens'] is None
+
+
+def test_adaptive_discovery_reuses_evidence_chunks_and_groups_platform_mentions(env, monkeypatch):
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+    from knowledge_service.services.ontology_discovery import _materialize_candidates
+
+    app, client = env
+    text = '快手发布此规则。' + '甲' * 110 + '\n快手提供会员服务。' + '乙' * 100
+    project, doc, _, _ = saved_document(app, text=text)
+    path = f'/api/projects/{project}/documents/reprocess'
+    body = {'document_ids': [doc['id']], 'extraction_mode': 'discovery', 'extract_attributes': True,
+            'idempotency_key': 'adaptive', 'extraction_context': 'adaptive'}
+    response = client.post(path, json=body)
+    assert response.status_code == 202, response.text
+    assert client.post(path, json={**body, 'extraction_context': 'chunks'}).status_code == 409
+    batch = response.json()['batch']
+    repo = app.state.service.repository
+    calls = []
+
+    def discover(self, source, **options):
+        calls.append(source)
+        return [{'id': 'platform', 'kind': 'entity', 'text': '快手', 'proposed_type': '平台',
+                 'evidence': '快手', 'evidence_status': 'exact'},
+                {'id': 'limit', 'kind': 'attribute', 'entity_id': 'platform', 'subject': '快手',
+                 'proposed_type': '会员说明', 'value': '会员服务', 'evidence': '快手提供会员服务。'}]
+
+    monkeypatch.setattr(SemanticaExtractor, 'discover', discover)
+
+    def forbid_project_snapshot(*args, **kwargs):
+        pytest.fail('Open discovery should write back with a document-scoped snapshot')
+
+    monkeypatch.setattr(repo, '_formal_write_snapshot_data', forbid_project_snapshot)
+    item = repo.ingest_batches.claim(batch['id'], 'test-worker', 120)
+    run_item(app, item, batch['settings'])
+    assert len(calls) == 1
+    current = repo.get_record(project, doc['id'])
+    candidates = current['metadata']['discovery_candidates']
+    platforms = [item for item in candidates if item['kind'] == 'entity']
+    assert len(platforms) == 2
+    assert len({item['chunk_id'] for item in platforms}) == 2
+    for item in platforms:
+        assert current['text'][item['start_char']:item['end_char']] == '快手'
+        evidence = client.get(f'/api/projects/{project}/assertions/{item["id"]}/evidence')
+        assert evidence.status_code == 200, evidence.text
+        assert evidence.json()['location']['reason'] == 'stored_quote_verified'
+    assert [item for item in candidates if item['kind'] == 'attribute'][0]['chunk_id'] == platforms[1]['chunk_id']
+    rows, _ = _materialize_candidates(project, {'candidate_snapshot': candidates, 'mappings': {
+        'entity_types': {'平台': 'urn:test:platform'}, 'attributes': {'会员说明': 'urn:test:membership'}}}, 'onto')
+    entity, = [item for item in rows if item['kind'] == 'entity']
+    assert set(entity['metadata']['discovery_candidate_ids']) == {item['id'] for item in platforms}
+
+
+def test_adaptive_discovery_resume_skips_the_split_decision_and_successful_child(env, monkeypatch):
+    from knowledge_service.core.llm_config import ExtractionContextLimit
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+
+    app, client = env
+    text = '甲' * 210 + '\n' + '乙' * 210
+    project, doc, _, _ = saved_document(app, text=text)
+    response = client.post(f'/api/projects/{project}/documents/reprocess', json={
+        'document_ids': [doc['id']], 'extraction_mode': 'discovery', 'idempotency_key': 'split-resume',
+        'extraction_context': 'adaptive'})
+    assert response.status_code == 202, response.text
+    batch = response.json()['batch']
+    repo = app.state.service.repository
+    calls = []
+
+    def discover(self, source, **options):
+        calls.append((len(source.encode()), 'whole' if len(source) >= 400 else 'left' if '甲' in source else 'right'))
+        if calls[-1][1] == 'whole':
+            raise ExtractionContextLimit('context_length_exceeded')
+        if calls[-1][1] == 'right' and sum(kind == 'right' for _, kind in calls) == 1:
+            raise TimeoutError('provider offline')
+        return []
+
+    monkeypatch.setattr(SemanticaExtractor, 'discover', discover)
+    item = repo.ingest_batches.claim(batch['id'], 'test-worker', 120)
+    with pytest.raises(RuntimeError, match='摄取失败'):
+        run_item(app, item, batch['settings'])
+    assert run_item(app, item, batch['settings'])['status'] == 'completed'
+    assert [kind for _, kind in calls] == ['whole', 'left', 'right', 'right']
+    assert calls[1][0] <= calls[0][0] * 4 // 5
+    assert calls[1][0] + calls[2][0] == calls[0][0]
+
+
+def test_dsv4_token_boundaries_are_reused_when_resuming_an_extraction(env, monkeypatch):
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+    from knowledge_service.services import discovery_context
+
+    app, client = env
+    text = '平台规则' * 190
+    project, doc, _, _ = saved_document(app, text=text)
+    service = app.state.service
+    profile = service.model_profiles.create(kind='llm', name='Token test', model='dsv4',
+        base_url='https://token-test.example/v1', api_key='fixture', context_window=16000)
+    service.model_profiles.bind(project, 'llm', profile['id'])
+    response = client.post(f'/api/projects/{project}/documents/reprocess', json={
+        'document_ids': [doc['id']], 'extraction_mode': 'discovery', 'idempotency_key': 'token-resume',
+        'extraction_context': 'adaptive', 'extraction_window_tokens': 1024})
+    assert response.status_code == 202, response.text
+    batch = response.json()['batch']
+    counts, inputs = [], []
+
+    def count_tokens(config, source):
+        counts.append(source)
+        return len(source)
+
+    def discover(self, source, **options):
+        inputs.append(source)
+        if len(inputs) == 1:
+            raise TimeoutError('provider offline')
+        return []
+
+    monkeypatch.setattr(discovery_context, 'vllm_token_count', count_tokens)
+    monkeypatch.setattr(SemanticaExtractor, 'discover', discover)
+    item = service.repository.ingest_batches.claim(batch['id'], 'test-worker', 120)
+    with pytest.raises(RuntimeError, match='摄取失败'):
+        run_item(app, item, batch['settings'])
+    assert run_item(app, item, batch['settings'])['status'] == 'completed'
+    assert counts == [text]
+    assert inputs == [text, text]
+
+
 def test_bulk_reprocess_queues_one_batch_with_each_documents_saved_options(env):
     app, client = env
     project, first, _, _ = saved_document(app, generation=4)

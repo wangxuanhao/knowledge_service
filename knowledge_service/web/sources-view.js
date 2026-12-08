@@ -18,6 +18,10 @@
     button.onclick=()=>{if(materialCategory!==value){setMaterial(value);resetSearch();load();}};
     categoryButtons.set(value,button);materialBar.append(button);
   }
+  const comparison=document.createElement('button');
+  comparison.type='button';comparison.className='secondary admin-only';comparison.textContent='法规对照';
+  comparison.onclick=()=>{if(window.Auth?.isAdmin?.())return window.TaskReview?.open({trigger:comparison,view:'regulatory'});};
+  materialBar.append(comparison);
   page.querySelector('.source-actions-row').after(materialBar);
   function setMaterial(value){
     materialCategory=value;
@@ -41,7 +45,7 @@
   const pageSize=20;
   const directoryPages=new Map(),pageCacheMs=60000;
   let prefetchTimer=null;
-  let pageIndex=0,pageCursors=[null],pageComplete=true;
+  let pageIndex=0,pageCursors=[null],pageComplete=true,indexCatchingUp=false;
   let inFlight=null,nextCursor=null,total=0,directoryCounts=null,appliedQuery='',loadedAt=0,composing=false;
   let retrievalMode='keyword',loadedMode=null,pendingModeChange=false,loadedRelevance=null;
   let searchSteps=[],addingStep=false,searchSucceeded=false,searchLoading=false,boundedBySemantic=false;
@@ -160,7 +164,7 @@
   }
   function resetPager(){
     clearTimeout(prefetchTimer);directoryPages.clear();
-    pageIndex=0;pageCursors=[null];nextCursor=null;total=0;renderPager();
+    pageIndex=0;pageCursors=[null];nextCursor=null;total=0;pageComplete=true;indexCatchingUp=false;renderPager();
   }
   // 相同检索条件下复用目录分页请求，切换项目或条件继续使用新的目录键。
   // 前台翻页和预取可以共用同一 Promise。缓存只留四个目录键，成功页短期复用，不完整的结果或读取失败会被移除。
@@ -322,7 +326,7 @@
     processingFilter.append(modeOption('','全部方式'),...Object.entries(processingModes).map(([value,label])=>modeOption(value,label)));
     processingFilter.onchange=()=>{processingMode=processingFilter.value;return load();};
     modeFilter.append(processingFilter);
-    const typeFilter=detailNode('label','文件类型');
+    const typeFilter=detailNode('label','文件格式');
     fileTypeFilter.id='source-file-type';
     fileTypeFilter.append(...Object.entries(fileTypes).map(([value,label])=>modeOption(value,label)));
     fileTypeFilter.value=fileType;
@@ -392,6 +396,81 @@
     bulkSelecting=false;bulkScope=null;bulkSelected.clear();bulkRequest=null;bulkRetry=null;
     bulkDrawer?.close({restoreFocus:false});
   }
+  let ingestCapabilitiesRequest;
+  function readIngestCapabilities(){
+    if(!ingestCapabilitiesRequest){
+      ingestCapabilitiesRequest=api('/api/ingest/capabilities',undefined,'GET',{timeoutMs:5000})
+        .catch(()=>{ingestCapabilitiesRequest=null;return undefined;});
+    }
+    return ingestCapabilitiesRequest;
+  }
+  function discoveryContextControls(mode,prefix){
+    const panel=detailNode('fieldset',undefined,'source-extraction-context');
+    const select=detailNode('select'),budget=detailNode('input'),hint=detailNode('p',undefined,'source-extraction-hint');
+    const choiceLabel=detailNode('label','抽取范围'),budgetLabel=detailNode('label','正文窗口上限');
+    const error=detailNode('p',undefined,'source-extraction-error');error.setAttribute('role','alert');
+    select.id=prefix+'-extraction-context';budget.id=prefix+'-window-tokens';
+    hint.id=prefix+'-extraction-hint';error.id=prefix+'-extraction-error';
+    select.setAttribute('aria-label','抽取范围');budget.setAttribute('aria-label','正文窗口上限');
+    select.setAttribute('aria-describedby',hint.id);budget.setAttribute('aria-describedby',hint.id+' '+error.id);
+    select.append(modeOption('chunks','按现有切片'),modeOption('adaptive','自适应长上下文'));
+    select.value='chunks';budget.type='number';budget.step='1';budget.inputMode='numeric';
+    choiceLabel.append(select);budgetLabel.append(budget);
+    panel.append(detailNode('legend','抽取设置'),choiceLabel,budgetLabel,hint,error);
+    let capabilities,pending,busy=false;
+    function clearError(){error.textContent='';budget.removeAttribute('aria-invalid');}
+    function render(){
+      panel.hidden=mode.value!=='discovery';select.disabled=busy||!capabilities;
+      const adaptive=Boolean(capabilities)&&select.value==='adaptive';
+      budgetLabel.hidden=!adaptive;budget.disabled=busy||!adaptive;
+      if(panel.hidden)return;
+      if(pending){hint.textContent='正在检查服务支持的抽取方式…';return;}
+      if(!capabilities){hint.textContent=capabilities===null?'当前服务版本只支持逐片抽取。':'暂时无法读取抽取设置，本次可使用现有切片。';return;}
+      hint.textContent=adaptive
+        ?'短文可整篇抽取，长文按窗口处理。留空用 '+capabilities.default_window_tokens.toLocaleString()+'。'+
+          (capabilities.tokenCounting?'DSV4 新批次可按模型 Token 计数，接口不支持时按 UTF-8 字节保守估算。':'上限按 UTF-8 字节估算。')+
+          '正文窗口受模型可用输入预算的 80% 约束。'
+        :'沿用资料当前的切片粒度。两种方式都可从知识记录回查原文。';
+    }
+    function sync(){
+      render();
+      if(panel.hidden||capabilities!==undefined)return;
+      if(pending)return pending;
+      pending=readIngestCapabilities().then(data=>{
+        capabilities=data?(data.discovery_context?{...data.discovery_context,tokenCounting:data.discovery_token_counting}:null):undefined;pending=null;
+        if(capabilities){
+          budget.min=String(capabilities.min_window_tokens);budget.max=String(capabilities.max_window_tokens);
+          budget.placeholder=String(capabilities.default_window_tokens);
+        }
+        render();
+      });
+      render();return pending;
+    }
+    select.onchange=()=>{clearError();render();};budget.oninput=clearError;
+    function values({useDefaultWindow=false}={}){
+      if(mode.value==='discovery'&&pending)return null;
+      if(mode.value!=='discovery'||!capabilities)return {};
+      const settings={extraction_context:select.value};
+      if(select.value!=='adaptive')return settings;
+      if(!budget.value&&!budget.validity?.badInput){
+        if(useDefaultWindow)settings.extraction_window_tokens=capabilities.default_window_tokens;
+        return settings;
+      }
+      const value=Number(budget.value),minimum=capabilities.min_window_tokens,maximum=capabilities.max_window_tokens;
+      if(!Number.isInteger(value)||value<minimum||value>maximum){
+        budget.setAttribute('aria-invalid','true');error.textContent=`输入 ${minimum} 到 ${maximum} 之间的整数。`;
+        budget.focus();return null;
+      }
+      settings.extraction_window_tokens=value;return settings;
+    }
+    render();
+    return {panel,sync,values,setBusy(value){busy=value;render();},
+      restore(settings){
+        select.value=settings?.extraction_context||'chunks';
+        budget.value=settings?.extraction_window_tokens??'';
+        clearError();void sync();
+      }};
+  }
   function openBulkReview(){
     if(!canWrite()||!bulkSelected.size||bulkRequest||bulkScope!==directoryScope)return;
     const content=detailNode('div',undefined,'source-batch-confirm-content');
@@ -401,29 +480,47 @@
     mode.value='discovery';label.append(mode);
     const note=detailNode('p',processingModeNotes[mode.value],'subtle');
     note.id='source-batch-mode-note';mode.setAttribute('aria-describedby',note.id);
-    mode.onchange=()=>{note.textContent=processingModeNotes[mode.value];};
+    const extraction=discoveryContextControls(mode,'source-batch');
+    mode.onchange=()=>{note.textContent=processingModeNotes[mode.value];return extraction.sync();};
+    const concurrency=detailNode('select'),concurrencyLabel=detailNode('label','同时处理文件数');
+    concurrency.id='source-batch-concurrency';
+    concurrencyLabel.append(concurrency);concurrencyLabel.hidden=true;
+    const concurrencyNote=detailNode('p','文件并发受服务上限约束。抽取还会使用所选模型的抽取并发上限。','subtle');
+    concurrencyNote.id='source-batch-concurrency-note';concurrencyNote.hidden=true;
+    concurrency.setAttribute('aria-describedby',concurrencyNote.id);
     const feedback=detailNode('p',undefined,'source-batch-feedback');feedback.setAttribute('role','status');
     const controls=detailNode('div',undefined,'source-batch-confirm-actions');
     const cancel=detailNode('button','取消','secondary'),submit=detailNode('button','创建处理批次');
     cancel.type=submit.type='button';submit.id='source-batch-submit';
-    controls.append(cancel,submit);content.append(description,label,note,feedback,controls);
+    controls.append(cancel,submit);content.append(description,label,note,extraction.panel,concurrencyLabel,concurrencyNote,feedback,controls);
     if(!bulkDrawer)bulkDrawer=window.WorkspaceDrawers.create({id:'source-batch-confirm',title:'批量重处理'});
     bulkDrawer.body.replaceChildren(content);bulkDrawer.open({trigger:bulkReview});
+    submit.disabled=true;
+    const capabilityCheck=Promise.all([extraction.sync(),readIngestCapabilities()]).then(([,capabilities])=>{
+      const maximum=Math.min(bulkSelected.size,capabilities?.server_concurrency_limit??0);
+      if(!capabilities?.bulk_reprocessing_concurrency||maximum<2)return;
+      concurrency.append(...capabilities.concurrency_choices.filter(value=>value==='auto'||value<=maximum)
+        .map(value=>modeOption(String(value),value==='auto'?'自动（最多 '+maximum+' 份）':value+' 份')));
+      concurrency.value='auto';
+      concurrencyLabel.hidden=concurrencyNote.hidden=false;
+    });
     mode.focus();
     cancel.onclick=()=>bulkDrawer.close();
     submit.onclick=async()=>{
-      if(!canWrite()||bulkRequest||!bulkDrawer.dialog.open||bulkScope!==directoryScope||!bulkSelected.size)return;
+      if(submit.disabled||!canWrite()||bulkRequest||!bulkDrawer.dialog.open||bulkScope!==directoryScope||!bulkSelected.size)return;
+      const extractionOptions=extraction.values();if(!extractionOptions)return;
       const project=current,context=directoryScope,names=new Map(bulkSelected),category=materialCategory;
       const ids=[...names.keys()].sort(),extractionMode=mode.value;
-      const fingerprint=JSON.stringify([project,extractionMode,ids]);
+      const concurrencyOptions=concurrency.value&&concurrency.value!=='auto'?{requested_concurrency:Number(concurrency.value)}:{};
+      const fingerprint=JSON.stringify([project,extractionMode,ids,extractionOptions,concurrencyOptions]);
       if(bulkRetry?.fingerprint!==fingerprint)bulkRetry={
         fingerprint,key:window.crypto?.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2),
       };
       const operation={};bulkRequest=operation;
-      mode.disabled=submit.disabled=true;feedback.textContent='正在创建处理批次…';syncBulkSelection();
+      mode.disabled=concurrency.disabled=submit.disabled=true;extraction.setBusy(true);feedback.textContent='正在创建处理批次…';syncBulkSelection();
       try{
         const result=await api('/api/projects/'+encodeURIComponent(project)+'/documents/reprocess',{
-          document_ids:ids,extraction_mode:extractionMode,idempotency_key:bulkRetry.key,
+          document_ids:ids,extraction_mode:extractionMode,idempotency_key:bulkRetry.key,...extractionOptions,...concurrencyOptions,
         });
         if(bulkRequest!==operation||project!==current||directoryScope!==context||bulkScope!==context)return;
         const showBatch=()=>window.LibraryWorkspace?.openBatch?.({
@@ -449,13 +546,14 @@
         }
       }catch(error){
         if(bulkRequest===operation&&bulkDrawer.dialog.open&&directoryScope===context&&bulkScope===context){
-          feedback.textContent='创建失败：'+error.message;mode.disabled=submit.disabled=false;
+          feedback.textContent='创建失败：'+error.message;mode.disabled=concurrency.disabled=submit.disabled=false;extraction.setBusy(false);
         }
       }finally{
         if(bulkRequest===operation)bulkRequest=null;
         syncBulkSelection();
       }
     };
+    return capabilityCheck.finally(()=>{if(submit.isConnected&&bulkDrawer.dialog.open&&!bulkRequest)submit.disabled=false;});
   }
 
   function renderDocumentList(documents){
@@ -472,6 +570,8 @@
     list.replaceChildren(rows);updateCounts();syncBulkSelection();
     if(!allDocuments.size){
       if(appliedQuery){
+        if(indexCatchingUp){message('索引正在同步','已同步范围内暂未命中。请在同步完成后点击“刷新”重试。');return;}
+        if(!pageComplete){message('本次检索范围不完整','已检索范围内暂未命中，请点击“刷新”重试。');return;}
         if(boundedSearch())message('本次召回范围内无资料',`本次最多100片段召回范围内，当前条件和处理状态下没有可展示的资料。可调整条件、切换状态或清空搜索。`);
         else message('没有匹配的资料',`当前范围和处理状态下，搜索“${appliedQuery}”无结果。可调整关键词、切换状态或清空搜索。`);return;
       }
@@ -644,26 +744,31 @@
     select.append(...Object.entries(processingModes).map(([value,text])=>modeOption(value,text)));
     select.value='documents';label.append(select);panel.append(label);
     const modeNote=detailNode('p',processingModeNotes[select.value]);modeNote.id='source-reprocess-mode-note';
-    select.setAttribute('aria-describedby',modeNote.id);select.onchange=()=>{modeNote.textContent=processingModeNotes[select.value];};panel.append(modeNote);
+    const extraction=discoveryContextControls(select,'source-reprocess');
+    select.setAttribute('aria-describedby',modeNote.id);
+    select.onchange=()=>{modeNote.textContent=processingModeNotes[select.value];return extraction.sync();};
+    panel.append(modeNote,extraction.panel);
     const status=detailNode('p','','source-reprocess-status');status.setAttribute('role','status');
     const start=detailNode('button','创建处理任务','secondary');start.type='button';panel.append(start,status);
-    let pending=false,submitted=false,keyMode=null,key=null;
+    let pending=false,submitted=false,requestSettings=null,key=null;
     const accepts=()=>panel.isConnected&&drawer.dialog.open&&selected===doc.id&&sameContext(project,stamp,ticket);
     start.onclick=async()=>{
       if(pending||submitted||!canWrite()||!accepts())return;
       const mode=select.value;
-      if(mode!==keyMode){keyMode=mode;key=window.crypto?.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);}
-      pending=true;start.disabled=true;select.disabled=true;status.textContent='正在创建处理任务…';
+      const extractionOptions=extraction.values();if(!extractionOptions)return;
+      const fingerprint=JSON.stringify([mode,extractionOptions]);
+      if(fingerprint!==requestSettings){requestSettings=fingerprint;key=window.crypto?.randomUUID?.()||Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);}
+      pending=true;start.disabled=true;select.disabled=true;extraction.setBusy(true);status.textContent='正在创建处理任务…';
       try{
         const result=await api('/api/projects/'+encodeURIComponent(project)+'/documents/'+encodeURIComponent(doc.id)+'/reprocess',
-          {extraction_mode:mode,idempotency_key:key});
+          {extraction_mode:mode,idempotency_key:key,...extractionOptions});
         if(!accepts())return;
         submitted=true;status.textContent='已创建处理任务。';
         const task={batch_id:result.batch?.id,batch_item_id:result.item?.id};
         const view=progressButton(doc,project,accepts,task);
         if(view){view.textContent='查看处理任务';panel.append(view);}
       }catch(error){if(accepts())status.textContent='创建失败：'+error.message;}
-      finally{pending=false;if(accepts()){start.disabled=submitted;select.disabled=submitted;}}
+      finally{pending=false;if(accepts()){start.disabled=submitted;select.disabled=submitted;extraction.setBusy(submitted);}}
     };
   }
   function renderReadingControls(doc,project,stamp,ticket){
@@ -1013,7 +1118,7 @@
     const pageKey=after=>JSON.stringify([criteria,after]);
     const key=pageKey(cursor);
     if(!keepDirectory&&inFlight?.key===key&&inFlight.serial===serial)return inFlight.promise;
-    if(reuse&&Date.now()-loadedAt<pageCacheMs&&directoryScope===criteria&&loadedProject===project)return Promise.resolve(true);
+    if(reuse&&pageComplete&&Date.now()-loadedAt<pageCacheMs&&directoryScope===criteria&&loadedProject===project)return Promise.resolve(true);
     const request=++serial,accepts=()=>request===serial&&sameContext(project,stamp,ticket)&&currentFilter===state&&appliedQuery===term&&retrievalMode===mode&&stepsStamp()===chain&&materialCategory===material&&processingMode===extraction&&fileType===type&&JSON.stringify(window.SearchRelevance?.read('source')||{})===relevanceStamp;
     clearTimeout(prefetchTimer);
     searchLoading=true;
@@ -1047,15 +1152,17 @@
       const focusedId=focusedRow?.querySelector('.source-item')?.dataset.source;
       const focusedProgress=focused?.classList.contains('source-item-progress');
       nextCursor=result.next_cursor||null;directoryCounts=result.counts||null;pageComplete=result.complete!==false;
+      indexCatchingUp=result.incomplete_reason==='index_catching_up';
       renderDocumentList(result.documents||[]);total=result.total??allDocuments.size;
       if(focusedId){
         const button=directoryRows.get(focusedId);
         (focusedProgress&&button?.closest('.source-directory-row')?.querySelector('.source-item-progress')||button||refresh).focus();
       }
+      const coverage=indexCatchingUp?' · 索引正在同步，仅覆盖已同步范围':pageComplete?'':' · 召回不完整，请刷新重试';
       summary.textContent=searchSteps.length&&boundedSearch()
-        ?`召回范围内继续检索 · ${searchSteps.length+1} 步条件 · 已命中 ${directoryCounts?.all??total} 份${result.complete===false?' · 召回不完整，请刷新重试':''}`
+        ?`召回范围内继续检索 · ${searchSteps.length+1} 步条件 · 已命中 ${directoryCounts?.all??total} 份${coverage}`
         :semanticSearch()
-        ?`${modeLabel(mode)}召回 · “${term}” · 本次召回 ${directoryCounts?.all??total} 份资料（最多100片段）${result.complete===false?' · 召回不完整，请刷新重试':''}`
+        ?`${modeLabel(mode)}召回 · “${term}” · 本次召回 ${directoryCounts?.all??total} 份资料（最多100片段）${coverage}`
         :(term?`搜索“${term}” · `:'')+`当前范围共 ${total} 份资料${result.complete===false?' · 结果不完整，请刷新重试':''}`;
       if(!term&&nextCursor&&result.complete!==false){
         const upcoming=nextCursor;
@@ -1081,7 +1188,7 @@
     ontology:'使用项目的大语言模型，按已发布的本体抽取和校验事实。',
   };
   const processingFilter=detailNode('select');
-  const fileTypes={'':'全部类型',pdf:'PDF',word:'Word',markdown:'Markdown',text:'纯文本',html:'HTML',image:'图片',video:'视频',zip:'ZIP'};
+  const fileTypes={'':'全部格式',pdf:'PDF',word:'Word',markdown:'Markdown',text:'纯文本',html:'HTML',image:'图片',video:'视频',zip:'ZIP'};
   const fileTypeFilter=detailNode('select');
   const bulkSelected=new Map(),bulkChecks=new Map();
   let bulkSelecting=false,bulkScope=null,directoryScope=null,loadedHistorical=false,bulkDrawer=null,bulkRequest=null,bulkRetry=null;
@@ -1117,6 +1224,7 @@
   createFilterUI();syncBulkSelection();
   window.SourcesView={
     materialCategory:()=>materialCategory,
+    discoveryContextControls,
     refreshProcessing(project){
       if(project!==current||project!==loadedProject||!visible()||!searchSucceeded||inFlight||loadedHistorical)return;
       directoryPages.clear();return load({targetPage:pageIndex,processingRefresh:true});

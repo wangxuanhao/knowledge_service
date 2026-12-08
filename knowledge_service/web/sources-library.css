@@ -71,6 +71,15 @@
 #source-batch-confirm .source-batch-skipped{margin:0;padding-inline-start:22px;overflow-wrap:anywhere}
 #source-batch-confirm .source-batch-confirm-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 #source-batch-confirm .source-batch-confirm-actions button{margin:0}
+.source-extraction-context{display:grid;gap:9px;min-inline-size:0;margin:0;padding:10px 12px 12px;border:1px solid var(--ks-line);border-radius:8px;background:var(--ks-sunken)}
+.source-extraction-context legend{padding-inline:5px;font-size:12px;font-weight:600;color:var(--ks-ink)}
+#source-detail-drawer .source-reprocess .source-extraction-context label{display:grid;gap:5px}
+.source-extraction-context :is(input,select){width:100%;min-width:0;margin:0;box-sizing:border-box}
+.source-extraction-context .source-extraction-hint{margin:0;color:var(--ks-muted);font-size:12px;line-height:1.6}
+.source-extraction-context .source-extraction-error,#source-detail-drawer .source-reprocess .source-extraction-error{margin:0;color:#a1363a;font-size:12px}
+.source-extraction-context[hidden],.source-extraction-context .source-extraction-error:empty,
+#source-batch-confirm label[hidden],#source-detail-drawer .source-extraction-context label[hidden]{display:none}
+.source-extraction-context input[aria-invalid="true"]{border-color:#a1363a}
 #tab-sources .source-result-info{display:flex;flex:1 1 auto;justify-content:flex-end;align-items:center;gap:6px 10px;min-width:0}
 #tab-sources .source-result-info .source-summary{flex:none;max-width:45%;margin:0;overflow-wrap:anywhere}
 #tab-sources .source-pager{display:inline-flex;align-items:center;gap:6px;margin:0;padding:0;min-width:0;max-width:100%}

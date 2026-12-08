@@ -71,8 +71,16 @@ def test_ingestion_policy_isolated_per_document(tmp_path,extraction,mode,status,
     with TestClient(app) as client:
         p=client.post('/api/projects',json={'name':mode,'use_default_ontology':False}).json()['id'];base='/api/projects/'+p
         seed_project_ontology(client, base+'', TTL)
+        profile = client.post('/api/model-profiles', json={
+            'kind': 'llm', 'name': 'Constraint fixture', 'model': 'test',
+            'base_url': 'https://example.invalid/v1', 'api_key': 'test',
+        })
+        assert profile.status_code == 201, profile.text
+        binding = client.patch(base + '/model-config', json={'kind': 'llm', 'model_id': profile.json()['id']})
+        assert binding.status_code == 200, binding.text
         response=client.post(base+'/documents',json={'title':'冲突示例','text':'张三与商品','resolve_entities':False,'relation_constraint_mode':mode})
         assert response.status_code==status,response.text
+        assert extraction == ['张三与商品']
         rows=app.state.service.repository.current_records(p);relations=[r for r in rows if r['kind']=='relation']
         assert len(relations)==edges
         assert bool(relations and relations[0]['metadata'].get('constraint_warning')) is warning

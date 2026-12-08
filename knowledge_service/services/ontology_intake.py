@@ -20,6 +20,7 @@ from httpx import HTTPError
 from rdflib import Literal, RDF, RDFS, URIRef
 from rdflib.namespace import OWL, SKOS
 
+from .discovery_term_groups import PublishedTermIndex, read_term_bindings
 from .intake_vocabulary import IntakeVocabulary, suggest_type_equivalences
 from .ontology import Ontology
 from .ontology_discovery import (
@@ -94,7 +95,11 @@ def prepare_intake_facts(repository, project_id, records, candidates, *, publica
     """Prepare canonical facts and original source assertion acceptances once."""
     from .formal_writes import FormalFactWriter
     if snapshot is None:
-        snapshot = repository.formal_write_snapshot(project_id)
+        record_ids = {record[key] for record in records for key in ('id', 'source_id') if record.get(key)}
+        record_ids.update(candidate[key] for candidate in candidates
+                          for key in ('document_id', 'assertion_document_id', 'assertion_chunk_id')
+                          if candidate.get(key))
+        snapshot = repository.discovery_write_snapshot(project_id, sorted(record_ids))
     existing = {x['id']: x for x in snapshot['records']}
     assertions = {x['id']: x for x in snapshot['assertions']}
     candidates = {x['id']: x for x in candidates}
@@ -427,7 +432,9 @@ class OntologyIntake:
         with self.repository.read_snapshot():
             versions = self.repository.list_ontologies(p)
             parent = versions[-1] if versions else None
-            terms = published_terms(parent['turtle'] if parent else '')
+            turtle = parent['turtle'] if parent else ''
+            terms = published_terms(turtle)
+            term_index = PublishedTermIndex(turtle, read_term_bindings(self.repository, p, parent['id'] if parent else None))
             runs = self.repository.list_intake_runs(p)
             inputs = PageReads(self.repository).discovery_inputs(p)
             processed = _materialized_candidate_ids(inputs['materialized'])
@@ -477,12 +484,7 @@ class OntologyIntake:
                     continue
                 if document_id and candidate.get('document_id') != document_id:
                     continue
-                matches = [x for x in terms if x['kind'] == KINDS[candidate['kind']]
-                    and (x['iri'] == candidate.get('iri')
-                         or x['label'] == candidate.get('proposed_type'))]
-                suggested = ({'target_iri': matches[0]['iri'],
-                    'target_kind': matches[0]['kind'], 'label': matches[0]['label']}
-                    if len(matches) == 1 else None)
+                suggested = term_index.match(candidate)
                 links = linked.get(candidate['id'], [])
                 items.append({**candidate, 'suggested_mapping': suggested,
                               'linked_drafts': links, 'materialized': candidate['id'] in processed,
@@ -564,6 +566,7 @@ class OntologyIntake:
         equivalences = request.get('type_equivalences') or {}
         terms = published_terms(baseline)
         formal = {x['iri']: x for x in terms}
+        term_index = PublishedTermIndex(baseline, read_term_bindings(self.repository, p, parent_id))
         overlay_ontology = Ontology(overlay)
         desired_ontology = Ontology.from_graph(overlay_ontology.graph)
         graph = desired_ontology.graph
@@ -617,6 +620,10 @@ class OntologyIntake:
                     continue
                 binding_kind = 'existing'
             else:
+                if suggested := term_index.match(candidate):
+                    conflicts.append({'candidate_id': candidate['id'], 'code': 'mapping_confirmation_required',
+                        'message': '请核对并明确确认正式术语映射', 'suggested_iri': suggested['target_iri']})
+                    continue
                 raw_label = label
                 possible = vocabulary.resolve(kind, label, equivalences)
                 if len(possible) > 1:

@@ -14,6 +14,11 @@ class DocumentScopeStore:
         self.repo = repository
         self.db = repository._db
 
+    def lock_write_dependencies(self):
+        """Freeze formal records and related comparisons in the caller's transaction."""
+        self.repo._lock_project_write_tables()
+        self.db.execute('LOCK TABLE regulatory_comparisons IN SHARE ROW EXCLUSIVE MODE')
+
     def active_task(self, project_id, document):
         item = self.db.execute("""SELECT id,batch_id,status FROM ingest_batch_items
             WHERE project_id=? AND document_id=?

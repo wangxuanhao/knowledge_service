@@ -439,6 +439,7 @@ class ProjectionWorker:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self.auto_rebuild = None
+        self.after_delivery = None
         self._lock = threading.RLock()
         self.thread = None
 
@@ -577,6 +578,11 @@ class ProjectionWorker:
                 delivered += self.drain_project(project['id'])
             except Exception:
                 LOG.exception('投影投递失败，项目=%s', project['id'])
+        if self.after_delivery is not None:
+            try:
+                self.after_delivery()
+            except Exception:
+                LOG.exception('投影投递后调度任务失败')
         now = time.monotonic()
         if now >= self._next_audit:
             for project in projects:

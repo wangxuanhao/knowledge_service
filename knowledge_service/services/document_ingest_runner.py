@@ -96,12 +96,14 @@ class DocumentCheckpointContext:
             self.guard()
 
     # 按切片序号和输入指纹复用成功的抽取回执，故障恢复时可跳过已完成的模型调用。
-    def execute(self, ordinal, fingerprint, extract):
+    def execute(self, ordinal, fingerprint, extract, *, window=None):
         self.guard()
+        index, total = (window['root'], window['total']) if window else (ordinal, len(self.chunks))
+        text = window['text'] if window else self.chunks[ordinal]['text']
         old = self.checkpoints.get(self.item['document_id'], ordinal, fingerprint)
         if old:
             from copy import deepcopy
-            LOG.debug('已复用切片检查点 · 切片=%d/%d', ordinal+1, len(self.chunks))
+            LOG.debug('已复用抽取检查点 · 范围=%d/%d', index+1, total)
             return deepcopy(old['output'])
         # 同一处理代际下的切片若发现另一配置留下的回执，就要求调用方明确重启或检查设置，避免错用旧输出。
         if self.checkpoints.has_other_configuration(self.item['document_id'],ordinal,
@@ -115,9 +117,9 @@ class DocumentCheckpointContext:
             error.code='checkpoint_pending'
             raise error
         # Report the work already completed before blocking on the model.
-        self.update_progress('extracting', 15 + 60 * ordinal / len(self.chunks))
+        self.update_progress('extracting', 15 + 60 * index / total)
         try:
-            with log_operation(LOG, f'抽取切片 {ordinal+1}/{len(self.chunks)}'):
+            with log_operation(LOG, f'抽取范围 {index+1}/{total}'):
                 output = extract()
         except Exception as exc:
             exc.failed_chunk_ordinal = ordinal
@@ -129,12 +131,26 @@ class DocumentCheckpointContext:
             self.checkpoints.put(self.item['document_id'], ordinal, fingerprint, output,
                 batch_item_id=self.item['id'], attempt=self.item['attempt'],
                 document_generation=self.item.get('document_generation',0),
-                chunk_sha256=hashlib.sha256(self.chunks[ordinal]['text'].encode()).hexdigest())
-            if self.store.lease_valid(self.item['id'],self.owner,self.item['lease_token']):
-                self.update_progress('extracting', 15 + 60 * (ordinal + 1) / len(self.chunks))
-        LOG.debug('已保存切片检查点 · 切片=%d/%d', ordinal+1, len(self.chunks))
+                chunk_sha256=hashlib.sha256(text.encode()).hexdigest())
+            if (window is None or (window['tail'] and not output.get('split_required'))) and self.store.lease_valid(
+                    self.item['id'],self.owner,self.item['lease_token']):
+                self.update_progress('extracting', 15 + 60 * (index + 1) / total)
+        LOG.debug('已保存抽取检查点 · 范围=%d/%d', index+1, total)
         from copy import deepcopy
         return deepcopy(output)
+
+    def discovery_window_plan(self, source_hash, budget, build):
+        item=self.item
+        repo=self.store.repo
+        key=(item['source_version_id'],item['id'],'discovery_window_plan',
+             checkpoint_fingerprint(text=source_hash,budget=budget,generation=item.get('document_generation',0)))
+        saved=repo.get_ingest_stage_output(*key)
+        if saved is not None:
+            return saved
+        self.guard()
+        plan=build()
+        with self.store.checkpoint_guard(item['id'],self.owner,item['lease_token']):
+            return repo.store_ingest_stage_output(item['project_id'],*key,plan)
 
     def map_chunks(self, project_id, saved):
         for row, chunk in zip(saved, self.chunks):
@@ -181,9 +197,16 @@ class DocumentIngestRunner:
                 return self._replay_publication(item, document)
         return self._run(item, settings, owner)
 
+    def _model_task_key(self, item):
+        manager = getattr(self.service, 'llm_models', None)
+        snapshots = getattr(manager, 'store', None)
+        key = 'ingest-batch:' + item['batch_id']
+        if snapshots and (snapshots.snapshot(key) or snapshots.revoked(key)):
+            return key
+        return 'document:' + item['id'] + ':' + str(item.get('document_generation', 0))
+
     @llm_operation(
-        task_key=lambda self, item, settings, owner:
-            'document:' + item['id'] + ':' + str(item.get('document_generation', 0)),
+        task_key=lambda self, item, settings, owner: self._model_task_key(item),
         uses_llm=lambda self, item, settings, owner:
             (item.get('options') or {}).get('extraction_mode', settings.get('extraction_mode', 'ontology')) != 'documents')
     def _run(self, item, settings, owner):
@@ -251,6 +274,8 @@ class DocumentIngestRunner:
         # 保留供内部摄取使用的固定文档 ID、切片与检查点上下文。识别文档时间时还会避开附图等不应参与日期判断的区域。
         payload.update(_document_id=item['document_id'], _checkpoint_context=context, _prepared_chunks=chunks,
             _document_temporal_exclusions=source_temporal_exclusions(source,chunks=chunks))
+        if payload.get('extraction_context')=='adaptive' and current_llm().model=='dsv4':
+            payload['_model_token_windows']=self._model_task_key(item).startswith('ingest-batch:')
         token=ingest_commit_guard.set(context.formal_guard)
         try:
             return self.service.ingest(item['project_id'], payload)

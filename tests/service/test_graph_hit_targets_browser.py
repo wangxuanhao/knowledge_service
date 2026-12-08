@@ -123,7 +123,10 @@ def test_local_graph_nearby_click_opens_the_existing_detail_and_drag_still_pans(
                      box['y']+point['center'][1]+point['normal'][1]*8)
     page.wait_for_function("()=>window.graphTargetEvents.some(event=>event.id==='click-edge-0'&&event.kind==='edge')")
     assert '关系' in page.locator('#graph-detail').inner_text()
-    page.evaluate("()=>GraphWorkbench.locate('click-node-1')")
+    page.evaluate("""async () => {
+      GraphWorkbench.locate('click-node-1');
+      await GraphWorkspaceLayout.settled();
+    }""")
     point = _local_point(page, 'node')
     box = page.locator('#graph-canvas').bounding_box()
     page.mouse.click(box['x']+point['center'][0]+point['normal'][0]*11,

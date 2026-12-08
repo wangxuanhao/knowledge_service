@@ -31,7 +31,7 @@ def _manager(monkeypatch):
     manager = RetrievalExperiments(service, authorize=lambda *_a, **_k: None)
     monkeypatch.setattr(manager, '_snapshot', lambda _p, _s, *, versions=True, reader=None:
         {'watermark': 9, **({'record_versions': []} if versions else {})})
-    monkeypatch.setattr(manager, '_runtime', lambda: {'configured': False})
+    monkeypatch.setattr(manager, '_runtime', lambda _project: {'configured': False})
     monkeypatch.setattr(answer_validity, 'utc_now', clock)
     monkeypatch.setattr(retrieval_experiments, 'utc_now', clock)
     return manager, service, events

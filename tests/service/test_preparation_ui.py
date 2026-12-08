@@ -40,13 +40,56 @@ def progress_workbench(browser):
     page.add_style_tag(content='.hidden { display: none !important }')
     for asset in ('library-workspace.css', 'ingest-batches.css', 'sources-library.css', 'document-preparation.css'):
         page.add_style_tag(path=str(web / asset))
-    for asset in ('display-time.js', 'workspace-drawers.js', 'document-preparation.js', 'document-preparation-view.js',
+    for asset in ('display-time.js', 'workspace-drawers.js', 'scope-fields.js', 'document-preparation.js', 'document-preparation-view.js',
                   'source-content.js', 'source-reader.js', 'ingest-batches.js', 'sources-view.js', 'library-workspace.js'):
         page.add_script_tag(path=str(web / asset))
     try:
         yield SimpleNamespace(page=page, project='p')
     finally:
         page.close()
+
+
+@pytest.mark.parametrize('bulk', [False, True], ids=['single', 'bulk'])
+def test_regulatory_upload_shows_and_saves_filter_fields(progress_workbench, bulk):
+    page = progress_workbench.page
+    page.evaluate("localStorage.setItem('kg_preparation:local:p:regulatory', 'law-draft')")
+    evidence = {'id': 'law', 'original_name': '法规.md', 'status': 'staged', 'metadata_version': 1,
+                'options': {'metadata': {'material_category': 'regulatory', 'regulatory_type': 'law'}}}
+    draft = {'id': 'law-draft', 'items': [evidence]}
+    draft_path = '**/projects/p/preparations/law-draft'
+    page.route(draft_path, lambda route: route.fulfill(json=draft))
+
+    def save(route):
+        data = route.request.post_data_json
+        metadata = data['fields' if bulk else 'options']['metadata']
+        evidence['options']['metadata'].update(metadata)
+        evidence['metadata_version'] += 1
+        route.fulfill(json=draft if bulk else evidence)
+
+    save_path = draft_path + ('/bulk' if bulk else '/items/law')
+    page.route(save_path, save)
+    page.get_by_role('button', name='监管依据', exact=True).click()
+    page.get_by_role('button', name='上传监管依据', exact=True).click()
+    page.get_by_role('button', name='下一步：配置资料', exact=True).click()
+    summary = page.locator('.preparation-file-scope')
+    assert summary.locator('dt').all_text_contents() == ['文件类型', '发布机关']
+    assert summary.locator('dd').all_text_contents() == ['法律法规', '待确定']
+
+    page.get_by_role('button', name='批量设置所选文件' if bulk else '设置法规资料', exact=True).click()
+    editor = page.locator('#preparation-settings-editor')
+    if bulk:
+        editor.get_by_role('checkbox', name='修改文件类型', exact=True).check()
+        editor.get_by_role('checkbox', name='修改发布机关', exact=True).check()
+        editor.get_by_role('combobox', name='应用方式', exact=True).select_option('overwrite')
+    editor.get_by_role('combobox', name='文件类型', exact=True).select_option('policy')
+    editor.get_by_role('textbox', name='发布机关', exact=True).fill('国务院')
+    with page.expect_request(save_path) as saved:
+        editor.get_by_role('button', name='保存设置', exact=True).click()
+    payload = saved.value.post_data_json['fields' if bulk else 'options']['metadata']
+    assert payload['regulatory_type'] == 'policy'
+    assert payload['regulatory_issuer'] == '国务院'
+    page.get_by_text('国务院', exact=True).wait_for()
+    assert summary.locator('dd').all_text_contents() == ['政策与规范性文件', '国务院']
 
 
 @pytest.mark.parametrize(('mode', 'action'), [
@@ -117,6 +160,128 @@ def test_regulatory_upload_saves_the_selected_processing_mode(progress_workbench
     assert submissions[0]['result_versions'] == {'law': 'clauses'}
 
 
+@pytest.mark.parametrize(('category', 'tab', 'strategy', 'width', 'window'), [
+    ('platform_rule', '平台规则', 'fixed', 390, 20000),
+    ('regulatory', '监管依据', 'regulatory', 1100, 18000),
+])
+def test_first_upload_adaptive_discovery_preview_and_batch(progress_workbench, category, tab, strategy, width, window):
+    page = progress_workbench.page
+    page.set_viewport_size({'width': width, 'height': 844})
+    page.evaluate("""() => {
+      const mode = document.createElement('select');
+      mode.id = 'extraction-mode';
+      for (const value of ['documents', 'discovery']) mode.add(new Option(value, value));
+      $('ingest-mode-slot').append(mode);
+      $('parse-strategy').value = 'fixed';
+      window.readParseSettings = () => ({chunk_strategy: $('parse-strategy').value});
+      window.IngestOntology = {refresh() {}, settings() {return {};}};
+    }""")
+    page.route('**/api/ingest/capabilities', lambda route: route.fulfill(json={
+        'supported_extensions': ['.md'], 'max_file_bytes': 25000000,
+        'concurrency_choices': ['auto', 1, 2], 'server_concurrency_limit': 2,
+        'discovery_context': {'min_window_tokens': 1024, 'max_window_tokens': 262144, 'default_window_tokens': 18000},
+    }))
+    draft = {'id': 'first-upload', 'items': [], 'settings_version': 0}
+    item = {'id': 'file', 'original_name': '抽取样本.md', 'status': 'staged', 'metadata_version': 1}
+    calls = []
+
+    def create(route):
+        draft['defaults'] = route.request.post_data_json['defaults']
+        assert draft['defaults']['metadata']['material_category'] == category
+        route.fulfill(status=201, json=draft)
+
+    def stage(route):
+        item['options'] = draft['defaults']
+        draft['items'] = [item]
+        route.fulfill(status=201, json=item)
+
+    def configure(route):
+        draft['publication_settings'] = route.request.post_data_json['settings']
+        draft['settings_version'] += 1
+        route.fulfill(json=draft)
+
+    def parse(route):
+        calls.append('parse')
+        item.update(status='completed', result_ready=True, chunk_version='previewed')
+        route.fulfill(status=202, json=draft)
+
+    def publish(route):
+        calls.append(route.request.post_data_json)
+        item['status'] = 'published'
+        route.fulfill(status=202, json={'batch_id': 'first-batch', 'session': draft})
+
+    root = '**/projects/p/preparations'
+    start = root + '/' + draft['id']
+    page.route(root, create)
+    page.route(start, lambda route: route.fulfill(json=draft))
+    page.route(start + '/files', stage)
+    page.route(start + '/settings', configure)
+    page.route(start + '/parse', parse)
+    page.route(start + '/items/file/result', lambda route: route.fulfill(json={
+        'text': '供核对的资料正文', 'chunks': [{'text': '供核对的资料正文',
+            'metadata': {'article_number': '第一条'} if category == 'regulatory' else {}}],
+    }))
+    page.route(start + '/publish', publish)
+    page.route('**/ingest-batches/first-batch/items?*', lambda route: route.fulfill(json={
+        'batch': {'id': 'first-batch', 'status': 'completed_with_errors', 'total': 1,
+                  'settings': draft['publication_settings'], 'counts': {'needs_attention': 1}},
+        'items': [{'id': 'file', 'original_name': item['original_name'], 'status': 'needs_attention',
+                   'stage': 'extracting', 'error_code': 'llm_timeout', 'public_error': '模型超时',
+                   'failed_chunk_ordinal': 2048}],
+    }))
+    page.get_by_role('button', name=tab, exact=True).click()
+    page.get_by_role('button', name='上传' + tab, exact=True).click()
+    with page.expect_response(start + '/files'):
+        page.locator('#preparation-files').set_input_files({
+            'name': item['original_name'], 'mimeType': 'text/markdown', 'buffer': b'Example document',
+        })
+    page.get_by_role('button', name='下一步：配置资料', exact=True).click()
+    assert page.locator('#parse-strategy').input_value() == strategy
+    assert page.locator('#parse-strategy').is_disabled() == (category == 'regulatory')
+    page.get_by_text('高级解析设置', exact=True).click()
+    page.get_by_label('同时处理文件数').select_option('1')
+    context = page.get_by_label('抽取范围')
+    assert not context.is_visible()
+    page.locator('#extraction-mode').select_option('discovery')
+    context.select_option('adaptive')
+    budget = page.get_by_label('正文窗口上限')
+    budget.fill('1000')
+    page.get_by_role('button', name='开始解析（1 份）', exact=True).click()
+    page.locator('#preparation-window-tokens[aria-invalid="true"]').wait_for()
+    assert calls == []
+    budget.fill('')
+    page.get_by_role('button', name='开始解析（1 份）', exact=True).click()
+    page.get_by_text('提交处理后才开始知识抽取。', exact=False).wait_for()
+    page.get_by_role('button', name='查看正文与切片', exact=True).click()
+    preview = page.locator('#preparation-preview')
+    preview.get_by_text('供核对的资料正文', exact=True).first.wait_for()
+    assert preview.get_by_text('第一条', exact=False).is_visible() == (category == 'regulatory')
+    page.get_by_role('button', name='关闭预览', exact=True).click()
+    drawer = page.locator('#library-workspace-drawer')
+    drawer.get_by_role('button', name='关闭 ×', exact=True).click()
+    page.evaluate("LibraryWorkspace.projectChanged('p')")
+    page.get_by_role('button', name='上传' + tab, exact=True).click()
+    page.get_by_role('button', name='2  配置资料').click()
+    assert context.input_value() == 'adaptive'
+    assert page.locator('#ingest-concurrency').input_value() == '1'
+    if window != 18000:
+        budget.fill(str(window))
+    page.get_by_role('button', name='4  确认处理').click()
+    drawer.get_by_text(f'自适应长上下文 · 正文窗口 {window:,}', exact=False).wait_for()
+    drawer.get_by_text('文件并发 1 份', exact=False).wait_for()
+    assert draft['publication_settings'] == {
+        'chunk_strategy': strategy, 'extraction_mode': 'discovery',
+        'extraction_context': 'adaptive', 'extraction_window_tokens': window, 'requested_concurrency': 1,
+    }
+    page.get_by_role('button', name='开始发现候选（1 份）', exact=True).click()
+    page.get_by_text('失败详情 · 长上下文抽取 · 抽取窗口失败', exact=True).wait_for()
+    assert page.get_by_role('button', name='只重试失败窗口', exact=True).is_visible()
+    assert page.get_by_role('button', name='从断点继续', exact=True).is_visible()
+    assert '2049' not in drawer.inner_text()
+    assert calls[0] == 'parse' and len(calls) == 2
+    assert calls[1]['result_versions'] == {'file': 'previewed'}
+
+
 def test_upload_entry_creates_a_draft_with_its_explicit_material_category(progress_workbench):
     page = progress_workbench.page
     drafts = {}
@@ -182,6 +347,10 @@ def test_library_reopens_the_current_file_progress_without_visiting_jobs(progres
              'total_items': 2, 'requested_concurrency': 'auto', 'effective_concurrency': 1}
     page.route(f'**/projects/{project}/sources?*', lambda r: r.fulfill(json={'documents': [document], 'total': 1}))
     page.route(f'**/projects/{project}/records/receipt', lambda r: r.fulfill(json=document))
+    page.route(f'**/projects/{project}/source-documents/fixed', lambda r: r.fulfill(json={
+        'document_id': 'receipt', 'version': 1, 'original_name': file['original_name'],
+        'chunks': [{'id': 'part', 'version_id': 'part-version', 'text': '本批文件的解析切片'}],
+    }))
     page.route(f'**/projects/{project}/source-documents/fixed/rendered',
                lambda r: r.fulfill(content_type='text/html', body='<p>用于核对的正文</p>'))
     page.route(f'**/projects/{project}/ingest-batches?*', lambda r: r.fulfill(json={'items': [batch]}))
@@ -200,11 +369,16 @@ def test_library_reopens_the_current_file_progress_without_visiting_jobs(progres
         batch_drawer.get_by_text('其他文件.md', exact=True).wait_for()
         batch_drawer.get_by_role('button', name='关闭 ×', exact=True).click()
     progress.click()
-    batch_drawer.get_by_role('button', name='查看资料', exact=True).click()
-    detail = page.locator('#source-detail-drawer')
-    detail.get_by_text('用于核对的正文', exact=True).wait_for()
-    assert detail.get_by_role('button', name='解析', exact=True).is_visible()
-    assert detail.get_by_role('button', name='重新处理', exact=True).is_hidden()
+    file_row = batch_drawer.get_by_role('article').filter(has_text=file['original_name']).last
+    open_file = file_row.get_by_role('button', name='查看资料', exact=True)
+    open_file.wait_for()
+    assert file_row.get_by_role('button').all_text_contents() == ['查看资料']
+    open_file.click()
+    reader = page.locator('#source-reader')
+    reader.get_by_text('用于核对的正文', exact=True).wait_for()
+    reader.get_by_role('button', name='解析视图', exact=True).click()
+    reader.locator('summary').filter(has_text='模型片段').click()
+    reader.get_by_text('本批文件的解析切片', exact=True).wait_for()
 
 
 @pytest.mark.parametrize('width', [390, 1280])
@@ -399,18 +573,21 @@ def test_library_restores_submission_preview_progress_after_closing_the_drawer(p
     draft = {'id': 'draft', 'items': [item]}
     page.route(f'**/projects/{project}/preparations', lambda r: r.fulfill(json={'items': [draft]}))
     page.route(f'**/projects/{project}/preparations/draft', lambda r: r.fulfill(json=draft))
-    entry = page.locator('#tab-sources').get_by_role('button', name='处理进度', exact=True)
-    drafts = drawer.get_by_role('button', name='上传草稿与解析', exact=True)
-    entry.click()
-    drafts.click()
+    sources = page.locator('#tab-sources')
+    upload = sources.get_by_role('button', name='上传平台规则', exact=True)
+    sources.get_by_role('button', name='处理进度', exact=True).click()
+    assert drawer.get_by_role('button', name='上传草稿与解析', exact=True).count() == 0
+    assert drawer.get_by_role('button', name='上传平台规则', exact=True).count() == 0
+    close.click()
+    upload.click()
+    drawer.get_by_text('未提交的文件与解析进度', exact=True).click()
     drawer.get_by_role('button', name='待解析规则.md · 1 份 · 1 份解析中').click()
     progress = drawer.locator('[data-preparation-step="2"] progress')
     progress.wait_for()
     assert progress.get_attribute('value') == '2'
     close.click()
     item['progress']['completed'] = 6
-    entry.click()
-    drafts.click()
+    upload.click()
     drawer.locator('[data-preparation-step="2"] progress[value="6"]').wait_for()
 
 
@@ -455,13 +632,22 @@ def test_upload_configure_parse_and_publish_are_separate(browser, width):
 
         page.route('http://test/api/**', route)
         page.route('http://test/', lambda r: r.fulfill(
-            body='<html><body><datalist id="doc-platform-options"></datalist><div id="host"></div></body></html>',
+            body='''<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <body><datalist id="doc-platform-options"></datalist><div id="host"></div>
+            <div id="ingest-mode-slot"><label for="extraction-mode">解析模式</label>
+            <select id="extraction-mode" aria-describedby="extraction-mode-help">
+                <option value="documents">仅文档检索</option>
+            </select><p id="extraction-mode-help">仅保存原文、切片和向量。</p></div>
+            <details id="advanced"><summary>高级解析设置</summary></details></body></html>''',
             content_type='text/html'))
         page.goto('http://test/')
         page.add_style_tag(path=str(web / 'document-preparation.css'))
         page.add_script_tag(path=str(web / 'document-preparation.js'))
         page.add_script_tag(path=str(web / 'document-preparation-view.js'))
-        page.evaluate("window.view=PreparationView.mount(document.querySelector('#host'),{project:()=> 'p',settings:()=>({extraction_mode:'documents'})}); view.open()")
+        page.evaluate("""window.view=PreparationView.mount(document.querySelector('#host'), {
+            project: () => 'p', settings: () => ({extraction_mode: 'documents'}),
+            modeSlot: document.querySelector('#ingest-mode-slot'), advanced: document.querySelector('#advanced')
+        }); view.open()""")
         help_toggle = page.locator('summary').filter(has_text='ZIP 打包说明')
         help_toggle.wait_for(timeout=3000)
         file_choosers = []
@@ -481,7 +667,22 @@ def test_upload_configure_parse_and_publish_are_separate(browser, width):
         assert not page.get_by_text('ZIP 无需 manifest.json', exact=False).is_visible()
         assert not any(path.endswith('/parse') for _, path in calls)
         page.get_by_role('button', name='下一步：配置资料').click()
-        page.get_by_role('button', name='设置', exact=True).click()
+        batch_settings = page.get_by_role('region', name='本批解析设置')
+        assert batch_settings.get_by_label('解析模式').is_visible()
+        assert batch_settings.get_by_text('仅保存原文、切片和向量。').is_visible()
+        assert batch_settings.get_by_text('高级解析设置', exact=True).is_visible()
+        files = page.get_by_role('region', name='待处理文件')
+        assert files.get_by_role('button', name='刷新未完成文件').is_visible()
+        assert files.get_by_text('已选 1 / 1 份', exact=True).is_visible()
+        file_row = files.get_by_role('article')
+        assert file_row.get_by_text('平台', exact=True).is_visible()
+        file_row.get_by_role('checkbox').uncheck()
+        assert files.get_by_text('已选 0 / 1 份', exact=True).is_visible()
+        assert files.get_by_role('button', name='批量设置所选文件').is_disabled()
+        files.get_by_role('button', name='全选', exact=True).click()
+        assert file_row.get_by_role('checkbox').is_checked()
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        file_row.get_by_role('button', name='设置此文件', exact=True).click()
         assert page.locator('.preparation-editor').evaluate("e => e.closest('.preparation-file')?.dataset.itemId") == 'a'
         page.locator('#preparation-edit-title').fill('美团规则')
         platform_picker = page.get_by_label('添加已有平台', exact=True)
@@ -501,9 +702,8 @@ def test_upload_configure_parse_and_publish_are_separate(browser, width):
         platform_picker.select_option('京东')
         assert platform_value.input_value() == '美团，其他平台，京东'
         assert platform_picker.input_value() == ''
-        page.get_by_role('button', name='设置', exact=True).click()
-        assert page.locator('.preparation-editor').is_hidden()
-        page.get_by_role('button', name='设置', exact=True).click()
+        file_row.get_by_role('button', name='设置此文件', exact=True).click()
+        file_row.get_by_text('请先保存或取消当前设置。', exact=True).wait_for()
         assert page.locator('#preparation-edit-title').input_value() == '美团规则'
         page.get_by_role('button', name='保存设置').click()
         assert item['options']['applicability']['platforms'] == {
@@ -696,7 +896,7 @@ def test_preparation_settings_do_not_leave_hidden_edits(progress_workbench, edit
         page.route(draft_path + '/' + action, write)
     page.locator('#upload-source').click()
     page.get_by_role('button', name='下一步：配置资料', exact=True).click()
-    toggle = page.get_by_role('button', name='批量设置所选文件' if editor_kind == 'bulk' else '设置', exact=True)
+    toggle = page.get_by_role('button', name='批量设置所选文件' if editor_kind == 'bulk' else '设置此文件', exact=True)
     start = page.get_by_role('button', name='开始解析（1 份）', exact=True)
     editor = page.locator('#preparation-settings-editor')
     toggle.click()
@@ -753,7 +953,7 @@ def test_native_same_name_files_and_mixed_platform_bulk_configuration(native_wor
     editor.get_by_label('添加已有业务', exact=True).select_option('到店')
     editor.get_by_role('button', name='保存设置').click()
     editor.wait_for(state='hidden')
-    page.get_by_role('button', name='设置', exact=True).nth(1).click()
+    page.get_by_role('button', name='设置此文件', exact=True).nth(1).click()
     assert editor.evaluate("e => e.closest('.preparation-file') === document.querySelectorAll('[data-preparation-step=\"1\"] .preparation-file')[1]")
     editor.get_by_label('平台值（逗号分隔）', exact=True).fill('抖音')
     editor.get_by_role('button', name='保存设置').click()
@@ -1109,7 +1309,7 @@ def test_partial_parse_and_publication_allow_more_uploads_during_progress(browse
         page.get_by_role('button', name='1  上传核对').click()
         hold_read = True
         with page.expect_request(lambda request: request.method == 'GET' and request.url.endswith('/preparations/s')):
-            page.evaluate('() => { window.poll = view.open({progress:true}); }')
+            page.evaluate('() => { view.close(); window.poll = view.open(); }')
         upload_names('third')
         assert len(held_reads) == 1
         old_read, snapshot = held_reads.pop()
@@ -1120,7 +1320,8 @@ def test_partial_parse_and_publication_allow_more_uploads_during_progress(browse
         page.locator('.preparation-file[data-item-id="second"][data-status="staged"]').wait_for()
 
         items['first'].update(status='completed', result_ready=True)
-        page.evaluate('() => view.open({progress:true})')
+        page.evaluate('() => { view.close(); return view.open(); }')
+        page.get_by_role('button', name='3  解析与检查').click()
         page.get_by_role('button', name='下一步：确认处理').click()
         assert page.get_by_role('checkbox', name='选择 third.md').is_disabled()
         page.get_by_role('button', name='开始建立检索索引（1 份）').click()

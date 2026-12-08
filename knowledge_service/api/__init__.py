@@ -385,7 +385,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     from .document_reprocessing import install as install_document_reprocessing
     install_document_reprocessing(app, service)
     from .document_scope_correction import install as install_document_scope_correction
-    install_document_scope_correction(app, service)
+    from ..services.document_scope_correction import DocumentScopeCorrection
+    install_document_scope_correction(app, DocumentScopeCorrection(repository))
     install_neo4j(app, service)
     projection_adapters = {}
     cleanup_handlers = {'neo4j': app.state.neo4j.delete_project}
@@ -462,6 +463,8 @@ def create_app(dsn=None, encoder=None, upload_temp=None, auth_disabled=None):
     if 'milvus' in projection_adapters:
         # 后台发现项目需要构建索引时，复用持久化任务队列。运行页面可以用同一套进度和失败状态追踪自动任务。
         projection_worker.auto_rebuild = lambda project: app.state.jobs.enqueue_index(project, automatic=True)
+        from ..services.regulatory_sync import RegulatorySync
+        projection_worker.after_delivery = RegulatorySync(service).schedule_delivered
     from .workspace import install as install_workspace
     install_workspace(app, service)
     from .search_indexes import install as install_search_indexes

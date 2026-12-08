@@ -147,9 +147,9 @@ def test_label_shacl_revision_keeps_full_validation(tmp_path, monkeypatch):
     reads = []
     original_snapshot = repository._formal_write_snapshot_data
 
-    def snapshot(project_id):
+    def snapshot(project_id, **scope):
         reads.append(project_id)
-        return original_snapshot(project_id)
+        return original_snapshot(project_id, **scope)
 
     monkeypatch.setattr(repository, '_formal_write_snapshot_data', snapshot)
     with pytest.raises(OntologyValidationError):
@@ -193,9 +193,9 @@ def test_unrelated_bad_endpoint_still_rejects_text_revision(tmp_path, monkeypatc
     reads = []
     original_snapshot = repository._formal_write_snapshot_data
 
-    def snapshot(project_id):
+    def snapshot(project_id, **scope):
         reads.append(project_id)
-        return original_snapshot(project_id)
+        return original_snapshot(project_id, **scope)
 
     monkeypatch.setattr(repository, '_formal_write_snapshot_data', snapshot)
     with pytest.raises(ValueError, match='缺少实体端点'):

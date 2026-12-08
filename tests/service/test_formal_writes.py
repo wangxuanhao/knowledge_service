@@ -1,6 +1,7 @@
 from ontology_seed import seed_ontology
 from datetime import datetime, timedelta
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread
 
 import pytest
@@ -103,6 +104,155 @@ def test_formal_write_plan_rechecks_ontology_snapshot_before_execution(tmp_path)
 
     with pytest.raises(KeyError):
         repo.get_record(project_id, 'planned-person')
+
+
+@pytest.mark.parametrize('revision', [False, True])
+def test_ledger_write_can_commit_after_unrelated_document_ingest(tmp_path, monkeypatch, revision):
+    repo, service, project = _system(tmp_path)
+    repo.put_record(project, {'id': 'earlier-document', 'kind': 'document', 'text': 'Unrelated text'})
+    person = {'id': 'person', 'kind': 'entity', 'type': 'Person', 'text': 'Person'}
+    expected = None
+    if revision:
+        previous, _ = service.write(project, [
+            person,
+            {'id': 'age', 'kind': 'attribute', 'type': 'age', 'text': 'Age', 'subject_id': 'person',
+             'value': 25, 'datatype': 'http://www.w3.org/2001/XMLSchema#integer'},
+        ])
+        expected = previous['version']
+        person = {**person, 'text': 'Edited person'}
+    execute = repo.execute_formal_write
+
+    def ingest_before_commit(plan):
+        repo.put_record(project, {'id': 'new-document', 'kind': 'document', 'text': 'Arrived during planning'})
+        repo.put_record(project, {'id': 'new-chunk', 'kind': 'chunk', 'source_id': 'new-document',
+                                  'text': 'New chunk'})
+        result = execute(plan)
+        assert 'earlier-document' not in plan['dependencies']['records']
+        return result
+
+    monkeypatch.setattr(repo, 'execute_formal_write', ingest_before_commit)
+    saved, = service.write(project, [person], revision=revision, expected_version=expected)
+    assert saved['text'] == person['text']
+    assert saved['version'] == (expected or 0) + 1
+    assert repo.get_record(project, 'new-chunk')['source_id'] == 'new-document'
+
+
+def test_ledger_write_rechecks_record_id_even_if_concurrent_collision_is_a_document(tmp_path, monkeypatch):
+    repo, service, project = _system(tmp_path)
+    execute = repo.execute_formal_write
+
+    def collide_before_commit(plan):
+        repo.put_record(project, {'id': 'shared', 'kind': 'document', 'text': 'Concurrent creation'})
+        return execute(plan)
+
+    monkeypatch.setattr(repo, 'execute_formal_write', collide_before_commit)
+    with pytest.raises(ValueError, match='版本冲突'):
+        service.write(project, [{'id': 'shared', 'kind': 'entity', 'type': 'Person', 'text': 'New person'}])
+    assert repo.get_record(project, 'shared')['kind'] == 'document'
+
+
+@pytest.mark.parametrize('bind_ontology', [False, True])
+def test_ledger_write_retains_attached_and_ontology_bound_documents(tmp_path, monkeypatch, bind_ontology):
+    repo, service, project = _system(tmp_path)
+    document = {'id': 'source', 'kind': 'document', 'text': 'Referenced text'}
+    if bind_ontology:
+        document['ontology_id'] = repo.get_ontology(project)['id']
+    previous = repo.put_record(project, document)
+    entity = {'id': 'person', 'kind': 'entity', 'type': 'Person', 'text': 'Person'}
+    if not bind_ontology:
+        entity['source_id'] = document['id']
+    execute = repo.execute_formal_write
+
+    def revise_before_commit(plan):
+        repo.put_record(project, {**document, 'text': 'Concurrent source revision'},
+                        expected_version=previous['version'])
+        return execute(plan)
+
+    monkeypatch.setattr(repo, 'execute_formal_write', revise_before_commit)
+    with pytest.raises(ValueError, match='版本冲突'):
+        service.write(project, [entity])
+    with pytest.raises(KeyError):
+        repo.get_record(project, entity['id'])
+
+
+def test_new_document_plan_allows_ledger_write_before_commit(tmp_path, monkeypatch):
+    repo, service, project = _system(tmp_path)
+    plan_ready, ledger_saved = Event(), Event()
+    prepare = FormalFactWriter.prepare
+
+    def pause_document_plan(writer, operation, *args, **kwargs):
+        plan = prepare(writer, operation, *args, **kwargs)
+        if operation == 'extract' and plan.get('document_completion'):
+            assert not repo._db.in_transaction, 'document planning held a write transaction'
+            plan_ready.set()
+            assert ledger_saved.wait(5), 'document planning held the service write lock'
+        return plan
+
+    monkeypatch.setattr(FormalFactWriter, 'prepare', pause_document_plan)
+    with ThreadPoolExecutor(2) as workers:
+        ingest = workers.submit(service.ingest, project, {
+            'title': 'Document with no extracted facts', 'text': '正文适用条款。' * 100,
+            'extraction_mode': 'documents', 'chunk_size': 300, 'chunk_overlap': 0,
+        })
+        # Surface an early worker failure instead of reporting a barrier timeout.
+        if not plan_ready.wait(5):
+            ingest.result(timeout=5)
+            pytest.fail('document completion did not use the scoped plan')
+        ledger = workers.submit(service.write, project, [
+            {'id': 'manual-person', 'kind': 'entity', 'type': 'Person', 'text': 'Manual entry'},
+        ])
+        try:
+            entry, = ledger.result(timeout=3)
+            assert entry['version'] == 1
+        finally:
+            ledger_saved.set()
+        result = ingest.result(timeout=10)
+
+    document = result['document']
+    assert result['status'] == 'completed'
+    assert len(result['records']) > 1
+    assert all(row['source_id'] == document['id'] for row in result['records'])
+
+
+def test_document_completion_batches_fresh_chunks_and_preserves_index_order(tmp_path, monkeypatch):
+    from knowledge_service.services.projection_runtime import MilvusProjectionAdapter
+    from knowledge_service.services.projection_sync import ProjectionSync
+    from test_projection_sync import Encoder, MemoryMilvus
+
+    repo, service, project = _system(tmp_path)
+    sync = ProjectionSync(repo.projections, {'milvus': MilvusProjectionAdapter(
+        MemoryMilvus(), encoder=Encoder())}, schema_version=3)
+    generation = sync.rebuild(project, 'milvus')['index_version']
+    insert = repo._put_new_formal_records
+    batches = []
+
+    def record_batch(project_id, records, operation):
+        batches.append([row['id'] for row in records])
+        return insert(project_id, records, operation)
+
+    monkeypatch.setattr(repo, '_put_new_formal_records', record_batch)
+    result = service.ingest(project, {
+        'title': 'Batch chunk publication', 'text': 'searchable test evidence. ' * 50,
+        'extraction_mode': 'documents', 'chunk_size': 300, 'chunk_overlap': 0,
+    })
+    chunks = result['records']
+    assert len(chunks) > 1
+    assert batches == [[row['id'] for row in chunks]]
+    version_ids = [row['version_id'] for row in chunks]
+    events = repo._db.execute('''SELECT seq AS projection_sequence,operation,version_id FROM projection_outbox
+        WHERE project_id=? AND version_id=ANY(?::text[]) ORDER BY seq''',
+        (project, version_ids)).fetchall()
+    assert [(row['operation'], row['version_id']) for row in events] == [('upsert', key) for key in version_ids]
+    first = events[0]['projection_sequence']
+    assert [row['projection_sequence'] for row in events] == list(range(first, first + len(chunks)))
+    indexed = repo._db.execute('SELECT record_id,text FROM record_fts WHERE project_id=? AND kind=?',
+                               (project, 'chunk')).fetchall()
+    assert {row['record_id']: row['text'] for row in indexed} == {row['id']: row['text'] for row in chunks}
+    assert repo.keyword_candidates(project, 'searchable', kinds=['chunk'])
+    assert int(sync.drain_once(project, 'milvus')) > 0
+    receipts = repo.projections.receipts.for_record_ids(project, generation, batches[0])
+    assert {key: row['version_id'] for key, row in receipts.items()} == {
+        row['id']: row['version_id'] for row in chunks}
 
 
 def test_document_only_ingest_uses_scoped_write_checks_and_fences_replaced_chunks(tmp_path, monkeypatch):

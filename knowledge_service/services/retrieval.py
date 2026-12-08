@@ -228,10 +228,11 @@ class RetrievalEngine:
             self._index = index
         return index, FilterCatalog.from_dict(index['catalog'])
 
-    def _fence_search_hits(self, project, index, hits, message):
+    def _fence_search_hits(self, project, index, hits, message, pending_coverage):
         projections = self.repository.projections
         if 'applied_seq' in index:
-            return projections.confirm_published_search_rows(project, self.schema_version, index, hits)
+            return projections.confirm_published_search_rows(project, self.schema_version, index, hits,
+                                                              pending_coverage=pending_coverage)
         if not projections.search_index_is_current(project, index['index_version'],
                                                    self.schema_version, index['watermark']):
             raise RuntimeError(message)
@@ -321,6 +322,7 @@ class RetrievalEngine:
         expanded_query = query if entity_guided else ' '.join([query, *terms])
         batches = [([kind], quotas[kind]) for kind in channels] if quotas is not None else [(channels, k)]
         qualified_batches = False
+        pending_coverage = {}
         # 指定系统历史时刻时需要读取当时有效的记录修订。当前代际索引只覆盖在线版本，因此历史视图由 PostgreSQL 做关键词检索。
         if page_scope.get('known_at') is not None and not current_qa:
             if retrieval_mode != 'keyword':
@@ -338,6 +340,8 @@ class RetrievalEngine:
             if self.milvus is None or not self.milvus.available:
                 raise RuntimeError('Milvus 索引不可用，请连接服务并在项目页面向量化')
             index, catalog = self._current_index(project_id, expected_index if current_qa else None)
+            if index.get('index_pending'):
+                pending_coverage.update(applied_seq=index['applied_seq'], watermark=index['watermark'])
             if 'attribute' in channels and 'attributes_v1' not in index.get('search_capabilities',[]):
                 raise RuntimeError('当前索引尚未包含属性，请在项目页面重新向量化')
             native_scope = dict(page_scope)
@@ -377,7 +381,8 @@ class RetrievalEngine:
                     retrieval_mode, kinds, target, native_scope, pg_scope, platform_match, index, catalog, vector)
                 hits.extend(rows); candidates += checked; complete = complete and finished
             # 查询可能分成多路或多页。返回前再校验索引代际与水位，防止另一轮构建刚切换时交付旧代际的结果。
-            hits = self._fence_search_hits(project_id, index, hits, '检索期间项目索引已变化，请稍后重试')
+            hits = self._fence_search_hits(project_id, index, hits, '检索期间项目索引已变化，请稍后重试',
+                                           pending_coverage)
             backend = 'milvus'
         direct_hits = list(hits)
         original_hits = direct_hits
@@ -446,17 +451,19 @@ class RetrievalEngine:
                     if (row.get('version_id') or row['id']) not in original_versions else row
                     for row in hits]
         if (type_iris or entity_guided or compare_original) and backend == 'milvus':
-            hits = self._fence_search_hits(project_id, index, hits, '本体补召回期间项目索引已变化，请稍后重试')
+            hits = self._fence_search_hits(project_id, index, hits, '本体补召回期间项目索引已变化，请稍后重试',
+                                           pending_coverage)
         from ..domain.search_projection import supports_material_incident_contexts
         material_index_pending = (backend == 'milvus' and page_scope.get('source_material') and
                                   any(kind != 'chunk' for kind in channels) and
                                   not supports_material_incident_contexts(index))
-        if material_index_pending:
-            complete = False
+        reason = ('index_catching_up' if pending_coverage else
+                  'material_source_index_refresh' if material_index_pending else
+                  'authority_refill_budget' if not complete else None)
         result = {'hits': hits, 'candidate_count': candidates,
             'filter_stage': 'before_ranking', 'requested_mode': retrieval_mode,
             'active_mode': retrieval_mode, 'degraded': False, '_backend': backend,
-            'complete': complete, 'content_channels': channels, 'channel_quotas': quotas,
+            'complete': reason is None, 'content_channels': channels, 'channel_quotas': quotas,
             'ranking_strategy': ('keyword_candidates_semantic_order' if retrieval_mode == 'hybrid' and policy['hybrid_strategy'] == 'keyword_rerank' else
                                  'milvus_scoped_batches' if qualified_batches else
                                  'milvus_grouped_rrf' if retrieval_mode == 'hybrid' else backend),
@@ -467,11 +474,11 @@ class RetrievalEngine:
                                if retrieval_mode in {'keyword', 'hybrid'} else None,
             'valid_at': page_scope.get('valid_at'), 'known_at': page_scope.get('known_at'),
             'backends': {backend: {'active': True, 'hits': len(hits)}}}
-        if backend == 'milvus' and index.get('index_pending'):
+        if pending_coverage:
             result['index_pending'] = True
-        if not complete:
-            result['incomplete_reason'] = ('material_source_index_refresh' if material_index_pending
-                                           else 'authority_refill_budget')
+            result['index_coverage'] = pending_coverage
+        if reason:
+            result['incomplete_reason'] = reason
         if expansion:
             result['backends']['ontology'] = {'active': bool(type_hits or related_hits), 'hits': len(type_hits) + len(related_hits)}
             result['ontology_expansion'] = {

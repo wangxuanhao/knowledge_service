@@ -134,9 +134,11 @@ def test_hybrid_requires_milvus_and_explicit_keyword_prefilters(tmp_path, monkey
     assert result['filter_stage'] == 'before_ranking'
 
     repo.put_record(project_id, {'id': 'no-vector', 'kind': 'chunk', 'text': '精确标识 Z-42'})
-    with pytest.raises(RuntimeError, match='追平'):
-        engine.search(project_id, 'Z-42', retrieval_mode='keyword',
-                      scope={}, content_channels=['chunk'], k=5)
+    pending = engine.search(project_id, 'Z-42', retrieval_mode='keyword',
+                            scope={}, content_channels=['chunk'], k=5)
+    assert pending['hits'] == []
+    assert pending['complete'] is False
+    assert pending['incomplete_reason'] == 'index_catching_up'
     keyword = keyword_engine(repo, project_id, monkeypatch).search(
         project_id, 'Z-42', retrieval_mode='keyword', scope={},
         content_channels=['chunk'], k=5)

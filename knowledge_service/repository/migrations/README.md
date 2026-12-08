@@ -32,3 +32,21 @@ python -m knowledge_service.repository.source_directory_fields <项目ID> --incl
 ## 0058 资料更正的原文定位索引
 
 迁移 0058 并发建立按项目和切片版本查找原文定位的索引。资料更正复制定位记录时直接匹配本次修订的切片版本，同时保留这些切片关联的各个原文版本。
+
+## 0061 导入结果引用
+
+迁移为批次条目增加固定尝试号和列表使用的 ID。兼容版本读取旧条目的内联值和新条目的引用。重启兼容版本的工作器后，新成功结果默认只写一份，按条目和尝试号存放。若旧 API 仍在线，先将工作器的 `KG_INGEST_RESULT_REFERENCES` 设为 `0`，等读取端升级后再启用单份写入。DDL 不执行历史回填。
+
+历史处理每次扫描一个指定项目的有界页面。默认预览，`--compact` 只转换已结束批次中规范化 JSON 文本完全相同的成功结果。返回的 `next_after` 可用作下一页的 `--after`。锁冲突会跳过该行，完成一轮后可从头复查。
+
+```powershell
+python -m knowledge_service.repository.ingest_result_maintenance <项目ID>
+python -m knowledge_service.repository.ingest_result_maintenance <项目ID> --compact --limit 128
+python -m knowledge_service.repository.ingest_result_maintenance <项目ID> --restore-inline --limit 128
+```
+
+回退旧版本前，先关闭单份写入并排空在途任务，再逐项目、逐页执行 `--restore-inline`。核对引用已全部恢复，且批次列表和详情一致后，再回退应用。按项目核对原件、知识版本和来源资产计数。
+
+## 0062 知识台账写入依赖索引
+
+普通台账新增和编辑复核当前知识、本体绑定记录、输入编号及治理依赖。与计划无关的未绑定资料和切片由目录与入库流程独立维护。迁移并发建立当前绑定本体的资料及切片索引，为台账读取保留这些例外记录。源引用、旧版未绑定知识和特殊治理操作继续完整读取。迁移不回填业务记录。

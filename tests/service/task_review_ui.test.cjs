@@ -6,8 +6,8 @@ const path=require('node:path');
 
 function fixture(reviewRows=[],options={}){
   const nodes=new Map(),calls=[],created=[],requests=[];
-  function element(){const buttons=new Map();const el={innerHTML:'',textContent:'',value:'',className:'',dataset:{},onclick:null,events:{},children:[],
-    append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},setAttribute(){},
+  function element(){const buttons=new Map();const el={innerHTML:'',textContent:'',value:'',className:'',dataset:{},onclick:null,events:{},children:[],attributes:{},
+    append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},setAttribute(name,value){this.attributes[name]=value;},
     isConnected:true,showModal(){this.open=true;},close(){this.open=false;},remove(){this.isConnected=false;},after(){},prepend(){throw Error('review must not be prepended to jobs');},
     insertAdjacentHTML(){},querySelector(){return element();},querySelectorAll(selector){
       if(selector==='[data-open-review]')return [...this.innerHTML.matchAll(/<button data-open-review/g)].map((_,index)=>{
@@ -57,6 +57,20 @@ function fixture(reviewRows=[],options={}){
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../knowledge_service/web/task-review.js'),'utf8'),context);
   return {context,get,calls,requests,created,opened,intake,setActor:value=>{actor=value;},setWriter:value=>{writer=value;}};
 }
+
+test('the regulatory drawer selects its own tab and explains its review scope',async()=>{
+  const f=fixture(),opened=[];
+  f.context.window.RegulatoryComparison={renderReviews:(...args)=>opened.push(args)};
+  await f.context.window.TaskReview.open({view:'regulatory'});
+  assert.equal(f.get('review-view-regulatory').attributes['aria-pressed'],'true');
+  assert.equal(f.get('review-view-facts').attributes['aria-pressed'],'false');
+  assert.equal(f.get('review-view-facts').className,'secondary');
+  assert.equal(f.get('review-ontology').hidden,true);
+  assert.match(f.get('knowledge-review-drawer-description').textContent,/法规条款.*平台规则/);
+  assert.ok(f.created.some(node=>node.id==='knowledge-review-drawer-title'&&node.textContent==='法规映射审核'));
+  await f.get('refresh-reviews').click();
+  assert.equal(opened.length,2);
+});
 
 test('unified conflict review reloads exact set and submits no winner until all values are reviewed',async()=>{
   const set={id:'set',entity_id:'owner',predicate:'count',state:'open',version:4,members:[

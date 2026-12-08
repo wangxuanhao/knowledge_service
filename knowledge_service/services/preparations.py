@@ -28,6 +28,12 @@ from ..integrations.markdown_parser import parse_markdown
 from ..integrations.pdf_preview import render_immutable_pdf_page
 
 LOG = logging.getLogger(__name__)
+_IMAGE_UPLOAD_MIMES = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+}
 
 
 class PreparationConflict(ValueError):
@@ -68,9 +74,9 @@ def validate_file(data,name):
                 if '[Content_Types].xml' not in files or 'word/document.xml' not in files:
                     raise ValueError('DOCX 缺少 Word 文档结构')
         except zipfile.BadZipFile as exc:raise ValueError('DOCX 容器损坏，请检查原件') from exc
-    elif suffix in ('.png','.jpg','.jpeg','.webp'):
+    elif suffix in _IMAGE_UPLOAD_MIMES:
         from ..integrations.document_media import inspect_image
-        try:inspect_image(data,mimetypes.guess_type(name)[0])
+        try:inspect_image(data, _IMAGE_UPLOAD_MIMES[suffix])
         except (OSError,SyntaxError) as exc:raise ValueError('图片结构损坏，请检查原件') from exc
     elif suffix in ('.mp4','.webm'):
         from ..integrations.video_asr import inspect_video
@@ -699,6 +705,13 @@ class Preparations:
                     publication_fields={'extraction_mode','ontology_id','extract_attributes','attribute_max_per_entity',
                         'attribute_max_total','relation_constraint_mode','resolve_entities','auto_merge','review_threshold','merge_threshold'}
                     config.update({k:v for k,v in settings.items() if k in publication_fields})
+                    # Staged item defaults override batch settings in the worker. Copy the
+                    # confirmed discovery plan into the item, including a reset to the default window.
+                    if 'extraction_context' in settings:
+                        config.update(extraction_context=settings['extraction_context'],
+                                      extraction_window_tokens=settings.get('extraction_window_tokens'))
+                    elif config.get('extraction_mode')!='discovery':
+                        config.update(extraction_context='chunks',extraction_window_tokens=None)
                     UploadOptions.model_validate(config)
                     row=self.batches.store.add_item(project,batch['id'],item['original_name'],self.store.file(item['id']),item['file_sha256'],
                         'preparation:'+item['id'],self.batches.limits.max_batch_items,self.batches.limits.max_batch_bytes,options=config)

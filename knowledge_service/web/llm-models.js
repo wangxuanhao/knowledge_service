@@ -9,6 +9,12 @@ const protocols={
  ocr:[['blocks','OCR 文字块接口'],['deepseek-chat','DeepSeek-OCR 对话接口']],
  asr:[['openai-transcriptions','OpenAI 兼容转写接口']]
 };
+const capacityFields=[
+ ['context_window','总上下文',1024],
+ ['max_input_tokens','最大输入',512],
+ ['max_output_tokens','最大输出',128],
+];
+const formatCapacity=new Intl.NumberFormat('en-US');
 const gate=Promise.resolve(window.__authReady).then(()=>{ready=true;syncNavigation();});
 let ready=false,catalog=null,activeDialog=null,dialogSerial=0;
 
@@ -58,7 +64,22 @@ function setBusy(page,busy){
  });
 }
 function displayModel(item){
- return [item.name,item.model&&item.model!==item.name?item.model:'',item.dimension?item.dimension+' 维':''].filter(Boolean).join(' · ');
+ return [item.name,item.model&&item.model!==item.name?item.model:'',item.dimension?item.dimension+' 维':'',
+  item.kind==='llm'&&item.revision?'版本 '+item.revision:''].filter(Boolean).join(' · ');
+}
+function capacitySummary(item,extractionSupported,serviceLimit,modelDefault){
+ const limits=capacityFields.filter(([key])=>Number.isInteger(item?.[key]))
+  .map(([key,label])=>label+' '+formatCapacity.format(item[key]));
+ const context=limits.length?limits.join(' · ')+' tokens':'上下文额度未配置';
+ const extraction=Number.isSafeInteger(item?.extraction_concurrency)
+  ?'抽取并发上限 '+item.extraction_concurrency+' 路':'抽取并发沿用服务上限';
+ if(!extractionSupported)return context;
+ if(serviceLimit===null&&Number.isSafeInteger(modelDefault)){
+  return context+' · 本模型当前最多 '+(item.extraction_concurrency??modelDefault)+' 路';
+ }
+ const shared=Number.isSafeInteger(serviceLimit)
+  ?' · 服务共享上限 '+serviceLimit+' 路 · 本模型当前最多 '+Math.min(item.extraction_concurrency??serviceLimit,serviceLimit)+' 路':'';
+ return context+' · '+extraction+shared;
 }
 
 async function open(){
@@ -72,10 +93,11 @@ async function open(){
  const root=node('section','llm-page'),header=node('div','llm-head');
  const description=node('p','llm-sub','模型配置可供各项目选择。项目的当前模型在「项目设置」里切换。');
  const actions=node('div','llm-actions'),flash=node('p','llm-flash'),list=node('div','llm-catalog');
- const page={root,list,flash,busy:false};
+ const concurrency=node('div','llm-extraction-settings');
+ const page={root,list,flash,concurrency,busy:false};
  actions.append(button('刷新',()=>loadCatalog(page)),button('新增模型',()=>editModel(page),''));
  header.append(description,actions);
- root.append(header,flash,list);
+ root.append(header,flash,concurrency,list);
  host.replaceChildren(root);
  catalog=page;
  await loadCatalog(page);
@@ -88,6 +110,13 @@ async function loadCatalog(page,{keepMessage=false}={}){
  try{
   const result=await api(catalogPath,undefined,'GET');
   if(catalog!==page)return;
+  page.capacitySupported=result.capabilities?.llm_capacity===true;
+  page.extractionConcurrencySupported=result.capabilities?.llm_extraction_concurrency===true;
+  page.applyToProjectsSupported=result.capabilities?.llm_apply_to_projects===true;
+  page.autoApplyConfiguration=result.capabilities?.llm_auto_apply_configuration===true;
+  page.extractionServiceLimit=result.capabilities?.llm_service_concurrency;
+  page.extractionConcurrencySettings=result.capabilities?.llm_concurrency_settings;
+  renderExtractionConcurrency(page);
   const items=result.items||[];
   page.list.replaceChildren(...Object.entries(labels).map(([kind,label])=>renderGroup(page,label,items.filter(item=>item.kind===kind))));
   if(!keepMessage)announce(page.flash,'');
@@ -96,6 +125,66 @@ async function loadCatalog(page,{keepMessage=false}={}){
  }finally{
   setBusy(page,false);
  }
+}
+function renderExtractionConcurrency(page){
+ const settings=page.extractionConcurrencySettings;
+ const section=page.concurrency;
+ section.hidden=!settings;
+ section.replaceChildren();
+ if(!settings)return;
+ const title=node('div','');
+ const summary=settings.shared_limit===null?'仅按模型上限':'服务共享上限 '+settings.shared_limit+' 路';
+ title.append(node('h2','','文档抽取并发'),
+  node('p','llm-sub',summary+(settings.source==='legacy_environment'?' · 沿用启动配置':'')));
+ section.append(title,button('设置抽取并发',()=>editExtractionConcurrency(page)));
+}
+
+function editExtractionConcurrency(page){
+ if(page.busy||catalog!==page||!canAccess())return;
+ const settings=page.extractionConcurrencySettings;
+ const dialog=openDialog('设置抽取并发');
+ const form=node('form','llm-form'),feedback=node('p','llm-flash');
+ const mode=node('select');
+ mode.name='extraction_capacity_mode';
+ mode.append(option('model','仅按模型上限'),option('shared','设置服务共享上限'));
+ mode.value=settings.shared_limit===null?'model':'shared';
+ const limit=input('shared_limit','number',0,settings.shared_limit);
+ limit.min='1';limit.step='1';limit.inputMode='numeric';
+ const limitField=field('共享上限（路）',limit);
+ const hint=node('p','llm-sub','');
+ function sync(){
+  limitField.hidden=limit.disabled=mode.value==='model';
+  hint.textContent=limit.disabled
+   ?'各模型按自己的额度运行。留空的模型使用默认 '+settings.unconfigured_model_limit+' 路。'
+   :'所有模型的抽取共享这个额度，每个模型还受自身上限约束。';
+ }
+ mode.onchange=sync;sync();
+ const save=button('保存设置',null,'');save.type='submit';
+ const actions=node('div','llm-dialog-actions');
+ actions.append(button('取消',()=>dialog.close()),save);
+ form.append(field('调度方式',mode),limitField,hint,
+  node('p','llm-sub','保存后影响后续等待的抽取，进行中的抽取会继续。'),actions);
+ dialog.append(feedback,form);
+ form.onsubmit=async event=>{
+  event.preventDefault();
+  if(save.disabled||catalog!==page||!canAccess())return;
+  const value=mode.value==='model'?null:Number(limit.value);
+  if(value!==null&&(!Number.isSafeInteger(value)||value<1)){
+   announce(feedback,'请输入正整数。','error');limit.focus();return;
+  }
+  save.disabled=true;
+  try{
+   await api(catalogPath+'/extraction-concurrency',{shared_limit:value},'PATCH');
+   if(dialog.open)dialog.close();
+   if(catalog===page)announce(page.flash,'抽取并发设置已生效。','success');
+   await loadCatalog(page,{keepMessage:true});
+  }catch(error){
+   if(dialog.open)announce(feedback,error.message,'error');
+  }finally{
+   save.disabled=false;
+  }
+ };
+ dialog.showModal();mode.focus();
 }
 function renderGroup(page,label,items){
  const section=node('section','llm-group'),heading=node('div','llm-list-head'),list=node('div','llm-list');
@@ -112,8 +201,12 @@ function renderProfile(page,item){
  if(!item.enabled)title.append(node('span','llm-badge is-muted','已停用'));
  identity.append(title);
  const metadata=[item.model&&item.model!==item.name?item.model:'',item.dimension?item.dimension+' 维':''];
+ if(item.kind==='llm'&&item.revision&&!page.autoApplyConfiguration)metadata.push('版本 '+item.revision);
  if(!item.builtin&&item.backend==='api')metadata.push(item.has_api_key?'API Key 已设置':'API Key 未设置');
  if(metadata.some(Boolean))identity.append(node('p','llm-model-name',metadata.filter(Boolean).join(' · ')));
+ if(item.kind==='llm'&&(page.capacitySupported||page.extractionConcurrencySupported))
+  identity.append(node('p','llm-sub llm-capacity-readout',capacitySummary(item,page.extractionConcurrencySupported,
+   page.extractionServiceLimit,page.extractionConcurrencySettings?.unconfigured_model_limit)));
  if(item.base_url)identity.append(node('p','llm-url',item.base_url));
  const projects=item.projects||[];
  if(projects.length){
@@ -199,6 +292,38 @@ function editModel(page,item=null){
  const dimension=input('dimension','number',0,item?.dimension,'例如：1024');
  dimension.min='1';dimension.max='65536';dimension.step='1';
  const dimensionField=field('向量维度',dimension),protocolField=field('接口协议',protocol);
+ const capacity=node('fieldset','llm-capacity'),capacityGrid=node('div','llm-capacity-grid');
+ const capacityNote=node('p','llm-sub',page.capacitySupported
+  ?'单位为 tokens。填写供应商确认的额度，留空沿用服务默认设置。'
+  :'当前服务版本未开放上下文额度配置。');
+ const capacityInputs=page.capacitySupported?capacityFields.map(([key,label,minimum])=>{
+  const control=input(key,'number',0,item?.[key],'未设置');
+  control.min=String(minimum);control.max='10000000';control.step='1';control.inputMode='numeric';
+  capacityGrid.append(field(label,control));return {key,label,minimum,maximum:10000000,control};
+ }):[];
+ capacity.append(node('legend','','上下文与抽取容量'),capacityGrid,capacityNote);
+ if(page.extractionConcurrencySupported){
+  const key='extraction_concurrency',label='抽取并发上限';
+  const serviceLimit=page.extractionServiceLimit;
+  const modelDefault=serviceLimit??page.extractionConcurrencySettings?.unconfigured_model_limit;
+  const fallback=serviceLimit===null?'使用默认 '+modelDefault+' 路':'沿用服务上限';
+  const control=input(key,'number',0,item?.[key],fallback);
+  const shared=Number.isSafeInteger(serviceLimit)?'当前服务共享上限 '+serviceLimit+' 路。':'';
+  const help=node('p','llm-sub',shared+'同一接口地址和模型名共用抽取名额。留空沿用服务上限。');
+  function showEffective(){
+   const requested=Number(control.value);
+   const selected=requested||modelDefault;
+   const active=Number.isSafeInteger(selected)&&(!control.value||Number.isSafeInteger(requested)&&requested>0);
+   const actual=Number.isSafeInteger(serviceLimit)?Math.min(selected,serviceLimit):selected;
+   const effective=active?' 本模型最多 '+actual+' 路。':'';
+   help.textContent=shared+'同一接口地址和模型名共用抽取名额。留空'+fallback+'。'+effective;
+  }
+  control.oninput=showEffective;showEffective();
+  help.id='llm-extraction-concurrency-help';control.setAttribute('aria-describedby',help.id);
+  control.min='1';control.step='1';control.inputMode='numeric';
+  capacity.append(field(label,control),help);
+  capacityInputs.push({key,label,minimum:1,maximum:Number.MAX_SAFE_INTEGER,control});
+ }
  const urlLabel=node('span','');
  const urlField=node('label','llm-field');
  urlField.append(urlLabel,url);
@@ -211,6 +336,8 @@ function editModel(page,item=null){
   protocolField.hidden=protocol.disabled=!supported.length;
   dimensionField.hidden=dimension.disabled=!hasDimension;
   dimension.required=hasDimension;
+  capacity.hidden=type!=='llm';
+  capacityInputs.forEach(({control})=>{control.disabled=capacity.hidden;});
   model.required=type!=='ocr';
   key.required=!item&&['llm','embedding'].includes(type);
  }
@@ -228,7 +355,30 @@ function editModel(page,item=null){
   key.setAttribute('aria-describedby',hint.id);
   keyField.append(hint);
  }
- form.append(field('能力类型',kind),field('配置名称',name),urlField,field('模型名',model),dimensionField,protocolField,keyField,actions);
+ const applyToProjects=item?.kind==='llm'&&item.enabled&&item.projects?.length&&page.applyToProjectsSupported
+  ?input('apply_to_projects','checkbox',0):null;
+ const connectionChanged=()=>Boolean(item&&(key.value.trim()||model.value.trim()!==item.model||
+  url.value.trim().replace(/\/+$/,'')!==item.base_url.replace(/\/+$/,'')));
+ form.append(field('能力类型',kind),field('配置名称',name),urlField,field('模型名',model),dimensionField,protocolField,keyField,capacity);
+ if(applyToProjects){
+  const label=node('label','llm-apply-projects');
+  label.append(applyToProjects,node('span','','应用到正在使用此模型的 '+item.projects.length+' 个项目'));
+  const applyPanel=node('div','');
+  applyPanel.append(label);
+  const hint=node('p','llm-sub','');
+  function syncProjectApplication(){
+   const automatic=page.autoApplyConfiguration&&!connectionChanged();
+   applyPanel.hidden=applyToProjects.disabled=automatic;
+   if(automatic)applyToProjects.checked=false;
+   hint.textContent=automatic
+    ?'保存后，使用同一连接的项目会自动收到这些设置。已启动的批次继续使用原配置。'
+    :'已启动的批次继续使用原配置。应用到项目后，新批次使用新的模型连接。';
+  }
+  for(const control of [url,model,key])control.addEventListener('input',syncProjectApplication);
+  syncProjectApplication();
+  form.append(applyPanel,hint);
+ }
+ form.append(actions);
  dialog.append(feedback,form);
  form.onsubmit=async event=>{
   event.preventDefault();
@@ -252,16 +402,36 @@ function editModel(page,item=null){
     announce(feedback,'请输入 1 到 65536 之间的整数维度。','error');return;
    }
   }
+  if(!capacity.hidden){
+   for(const {key:fieldName,label,minimum,maximum,control} of capacityInputs){
+    const raw=String(control.value??'').trim();
+    if(!raw&&!control.validity?.badInput){if(item?.[fieldName]!=null)body[fieldName]=null;continue;}
+    const value=Number(raw);
+    if(!Number.isSafeInteger(value)||value<minimum||value>maximum){
+     const instruction=fieldName==='extraction_concurrency'?'请输入正整数。':`请输入 ${minimum} 到 ${maximum} 之间的整数。`;
+     announce(feedback,label+instruction,'error');control.focus();return;
+    }
+    body[fieldName]=value;
+   }
+   if(body.context_window!=null&&body.max_output_tokens!=null&&body.max_output_tokens>=body.context_window){
+    announce(feedback,'最大输出必须小于总上下文。','error');
+    capacityInputs.find(({key:fieldName})=>fieldName==='max_output_tokens').control.focus();return;
+   }
+  }
   if(secret)body.api_key=secret;
+  if(applyToProjects?.checked&&(!page.autoApplyConfiguration||connectionChanged()))body.apply_to_projects=true;
   save.disabled=true;
   announce(feedback,'正在保存…');
   const pending=api(catalogPath+(item?'/'+encodeURIComponent(item.id):''),body,item?'PATCH':'POST');
   key.value='';
   delete body.api_key;
   try{
-   await pending;
+   const saved=await pending;
    if(dialog.open)dialog.close();
-   if(catalog===page)announce(page.flash,'模型配置已保存','success');
+   if(catalog===page)announce(page.flash,saved?.applied_projects>0
+    ?'已保存配置并应用到 '+saved.applied_projects+' 个项目。'
+    :saved?.applied_projects===undefined&&item?.projects?.length&&saved?.id&&saved.id!==item.id
+     ?'已保存为新版本。到「项目设置 → 模型配置」选择新版本后生效。':'模型配置已保存','success');
    await loadCatalog(page,{keepMessage:true});
   }catch(error){
    if(dialog.open)announce(feedback,error.message,'error');
@@ -334,11 +504,22 @@ async function openProject(id,name,returnFocus){
    for(const item of options)select.append(option(item.id,displayModel(item)));
    if(!options.length&&kind!=='llm')select.append(option('','暂无可用配置'));
    select.value=initial;
+   const extractionSupported=config.capabilities?.llm_extraction_concurrency===true;
+   const limits=kind==='llm'&&(config.capabilities?.llm_capacity===true||extractionSupported)?node('p','llm-sub llm-capacity-readout'):null;
+   if(limits)info.append(limits);
    const save=button('保存',()=>{
     if(!dialog.open||busy||save.disabled)return;
     return load({kind,model_id:select.value||null});
    });
-   const syncSave=()=>{save.disabled=select.value===initial||(!select.value&&kind!=='llm');};
+   const syncSave=()=>{
+    save.disabled=select.value===initial||(!select.value&&kind!=='llm');
+    if(limits){
+     const selected=options.find(item=>item.id===select.value);
+     limits.textContent=selected?(select.value!==initial?'选择后 · ':'')+
+      capacitySummary(selected,extractionSupported,config.capabilities?.llm_service_concurrency,
+       config.capabilities?.llm_concurrency_settings?.unconfigured_model_limit):'';
+    }
+   };
    select.onchange=syncSave;
    syncSave();
    controls.append(select,save);

@@ -1,4 +1,5 @@
 import pytest
+from psycopg.errors import QueryCanceled
 
 from knowledge_service.services.ingest_retry import classify_error, retry_delay, should_pause
 
@@ -11,6 +12,7 @@ class CodedError(RuntimeError):
 
 @pytest.mark.parametrize('exc,code,retryable,stage',[
     (TimeoutError('secret'), 'llm_timeout', True, 'extraction'),
+    (QueryCanceled('canceling statement due to statement timeout'), 'commit_failed', True, 'committing'),
     (CodedError('429'), 'llm_rate_limited', True, 'extraction'),
     (CodedError('502'), 'llm_unavailable', True, 'extraction'),
     (CodedError('503'), 'llm_unavailable', True, 'extraction'),

@@ -9,10 +9,16 @@
     }));return results;
   }
   const retryLabels={resume_checkpoint:'从断点继续',retry_failed_chunks:'只重试失败切片',restart_document:'整份重新处理'};
-  function failureCsv(items){
+  const adaptiveDiscovery=(item,settings)=> (item.extraction_mode??settings?.extraction_mode)==='discovery'&&
+    (item.extraction_context??settings?.extraction_context)==='adaptive';
+  function failureLocation(item,adaptive){
+    if(item.failed_chunk_ordinal==null)return '';
+    return adaptive?'抽取窗口失败':'第 '+(item.failed_chunk_ordinal+1)+' 个切片';
+  }
+  function failureCsv(items,settings){
     const cell=value=>'"'+String(value??'').replace(/^[=+@-]/,"'$&").replace(/"/g,'""')+'"';
-    return '\uFEFF'+[['文件','阶段','切片','错误码','原因','重试次数','下次重试'],...items.map(x=>[
-      x.original_name,x.stage,x.failed_chunk_ordinal,x.error_code,x.public_error,x.auto_retry_count,x.next_retry_at])]
+    return '\uFEFF'+[['文件','阶段','失败范围','错误码','原因','重试次数','下次重试'],...items.map(x=>[
+      x.original_name,x.stage,failureLocation(x,adaptiveDiscovery(x,settings)),x.error_code,x.public_error,x.auto_retry_count,x.next_retry_at])]
       .map(row=>row.map(cell).join(',')).join('\r\n');
   }
   function assertSessionSettings(previous,current){
@@ -65,7 +71,18 @@
       capabilityError=null;
       window.DocumentUploadQueue?.setCapabilities?.(capabilities);
       const select=document.getElementById('ingest-concurrency');
-      if(select){select.replaceChildren();for(const c of capabilities.concurrency_choices){const o=node('option',c==='auto'?'自动推荐':c+' 个文档');o.value=c;select.append(o);}}
+      if(select){
+        const requested=select.value||'auto';
+        const choices=capabilities.concurrency_choices||['auto'];
+        const maximum=capabilities.server_concurrency_limit;
+        select.replaceChildren();
+        for(const choice of choices){
+          if(choice!=='auto'&&choice>maximum&&String(choice)!==requested)continue;
+          const label=choice==='auto'?(maximum?'自动（最多 '+maximum+' 份）':'自动'):choice+' 份';
+          const option=node('option',label);option.value=choice;select.append(option);
+        }
+        select.value=choices.some(choice=>String(choice)===requested)?requested:'auto';
+      }
       return capabilities;
     }catch(error){capabilityError=error;const help=document.getElementById('doc-upload-limits');if(help)help.textContent='未取得服务能力，暂不能提交批次。'+error.message;return null;}
     finally{capabilityRead=null;}})();return capabilityRead;
@@ -177,7 +194,9 @@
     const key=project+':'+batch.id,card=node('section','','ingest-batch-card');
     const overview=node('div','','batch-overview'),identity=node('div','','batch-identity');
     const heading=node('h3'),created=node('p','','batch-created'),badge=node('span','','batch-status');
-    const description=node('div','','batch-identification');description.append(heading,created);
+    const extraction=node('p','','batch-created batch-extraction-context');
+    const confirmation=node('p','','batch-created');confirmation.hidden=true;confirmation.setAttribute('role','status');
+    const description=node('div','','batch-identification');description.append(heading,created,extraction,confirmation);
     const counts=node('div','','batch-counts'),progress=node('progress'),progressLabel=node('span'),progressRow=node('div','','batch-progress');
     const detail=node('div','','batch-detail');detail.id='batch-detail-'+(++overviewSequence);detail.hidden=true;
     const toggle=button('查看批次详情',()=>{
@@ -193,6 +212,29 @@
     function update(value){
       batch=value;
       heading.textContent=modeLabels[batch.settings?.extraction_mode]||'文档处理批次';
+      const settings=batch.settings||{};
+      extraction.hidden=settings.extraction_mode!=='discovery'||!settings.extraction_context;
+      if(!extraction.hidden){
+        const upperLimit=settings.extraction_window_tokens;
+        extraction.textContent=settings.extraction_context==='adaptive'
+          ?'自适应长上下文 · 正文窗口 '+(Number.isInteger(upperLimit)?upperLimit.toLocaleString('en-US')+'（上限）':'使用服务默认')
+          :'按现有切片抽取';
+      }
+      const admission=batch.discovery_confirmation;
+      confirmation.hidden=!admission;
+      if(admission){
+        const result=admission.result||{};
+        if(result.status==='needs_review'){
+          confirmation.textContent='本体版本已变化 · 本批需重新核对';
+        }else if(admission.status==='completed'){
+          const confirmed=Number(result.confirmed||0)+Number(result.already_confirmed||0);
+          confirmation.textContent='已确认入图 '+confirmed+' 条 · 待复核 '+Number(result.needs_review||0)+' 条';
+        }else if(pollingStates.has(admission.status)){
+          confirmation.textContent=admission.status==='running'?'正在核对本批知识':'等待核对本批知识';
+        }else{
+          confirmation.textContent='自动确认需检查 · 可在后台任务中重试';
+        }
+      }
       const time=window.DisplayTime.format(batch.created_at,'');
       created.textContent=['批次 #'+String(batch.id).slice(0,8),time].filter(Boolean).join(' · ');
       created.setAttribute('title',batch.id);
@@ -240,7 +282,7 @@
     const start=button('开始处理',()=>action('start')),pause=button('暂停',()=>action('pause')),resume=button('继续',()=>action('resume'));
     const retry=button('重试全部失败',()=>action('retry-failed',{mode:'resume_checkpoint'})),cancel=button('取消未开始文件',()=>action('cancel')),download=button('下载失败明细',async()=>{
       allFailures=[];let c='';do{const r=await request(url+'/items?status=needs_attention&limit=100&summary_only=true'+(c?'&cursor='+encodeURIComponent(c):''));allFailures.push(...(r.items||[]));c=r.next_cursor;}while(c);
-      const blob=new Blob([failureCsv(allFailures)],{type:'text/csv;charset=utf-8'}),link=node('a');link.href=URL.createObjectURL(blob);link.download='批次失败明细.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+      const blob=new Blob([failureCsv(allFailures,batch.settings)],{type:'text/csv;charset=utf-8'}),link=node('a');link.href=URL.createObjectURL(blob);link.download='批次失败明细.csv';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
     });
     const review=button('核对本批次候选',async()=>{
       requireWriter();window.WorkspaceDrawers?.close({restoreFocus:false});await window.KnowledgeNavigation.open('ontology-model',{projectId:project});
@@ -283,10 +325,11 @@
         for(const item of list.items||[]){
           const previous=renderedItems.get(item.id);
           const documentId=item.document_id||item.result?.document?.id||item.result?.document_id;
-          const hasDocument=Boolean(documentId&&item.source_version_id&&window.selectSource);
+          const adaptive=adaptiveDiscovery(item,batch.settings);
+          const stage=adaptive&&['extracting','extraction'].includes(item.stage)?'长上下文抽取':states[item.stage]||item.stage;
           const signature=JSON.stringify([item.original_name,item.status,item.stage,item.progress,item.error_code,
             item.failed_chunk_ordinal,item.public_error,item.auto_retry_count,item.next_retry_at,
-            documentId,item.source_version_id,hasDocument,batch.settings?.extraction_mode]);
+            documentId,item.source_version_id,batch.settings?.extraction_mode,adaptive]);
           if(previous?.signature===signature){
             previous.item=item;
             nextItems.set(item.id,previous);visibleRows.push(previous.row);
@@ -298,7 +341,7 @@
           heading.append(node('strong',item.original_name),node('span',states[item.status]||item.status,'batch-file-status'));row.append(heading);
           if(item.stage&&!item.error_code){
             const percent=item.status==='running'&&Number.isFinite(item.progress)?' · '+Math.round(item.progress)+'%':'';
-            row.append(node('p','当前阶段：'+(states[item.stage]||item.stage)+percent,'batch-file-stage'));
+            row.append(node('p','当前阶段：'+stage+percent,'batch-file-stage'));
             if(percent){const track=node('div','','batch-progress batch-progress--file'),progress=node('progress');
               progress.max=100;progress.value=item.progress;progress.setAttribute('aria-label',item.original_name+'处理进度');
               track.append(progress);row.append(track);}
@@ -306,27 +349,21 @@
           const rowActions=node('div','','batch-item-actions');
           if(item.error_code){const diagnostics=node('details','','batch-item-details');diagnostics.open=previous?.diagnostics?.open??true;
             entry.diagnostics=diagnostics;
-            diagnostics.append(node('summary',['失败详情',states[item.stage]||item.stage,
-              item.failed_chunk_ordinal!=null?'第 '+(item.failed_chunk_ordinal+1)+' 个切片':null].filter(Boolean).join(' · ')),
+            diagnostics.append(node('summary',['失败详情',stage,failureLocation(item,adaptive)].filter(Boolean).join(' · ')),
               node('p',item.public_error||item.error_code,'batch-error'));
             if(item.auto_retry_count||item.next_retry_at)diagnostics.append(node('small','自动重试 '+(item.auto_retry_count||0)+' 次'+(item.next_retry_at?' · 下次 '+window.DisplayTime.format(item.next_retry_at):'')));
             const tools=node('div','','batch-actions admin-only');
             for(const [mode,label] of Object.entries(retryLabels)){
               if(mode==='retry_failed_chunks'&&(item.failed_chunk_ordinal==null||item.error_code==='llm_not_configured'))continue;
-              tools.append(button(label,()=>{requireWriter();return request(url+'/items/'+encodeURIComponent(item.id)+'/retry',{mode}).then(reload);}));
+              const retryLabel=adaptive&&mode==='retry_failed_chunks'?'只重试失败窗口':label;
+              tools.append(button(retryLabel,()=>{requireWriter();return request(url+'/items/'+encodeURIComponent(item.id)+'/retry',{mode}).then(reload);}));
             }
             diagnostics.append(tools);row.append(diagnostics);
           }
-          if(hasDocument){
-            rowActions.append(button('查看资料',async()=>{
-              if(project!==currentProject())return;
-              if(!pageVisible('tab-sources'))await window.KnowledgeNavigation.open('sources',{projectId:project});
-              if(project===currentProject()&&pageVisible('tab-sources'))await window.selectSource(documentId);
-            }));
-          }
-          if(item.source_version_id)rowActions.append(button(hasDocument?'查看解析':'查看原文与解析',()=>{
+          if(item.source_version_id)rowActions.append(button('查看资料',()=>{
+            if(project!==currentProject())return;
             window.WorkspaceDrawers?.close({restoreFocus:false});
-            return window.SourceReader?.open({projectId:project,versionId:item.source_version_id,...(hasDocument?{location:{tab:'parsed'}}:{})});
+            return window.SourceReader?.open({projectId:project,versionId:item.source_version_id});
           }));
           if(item.status==='completed'&&documentId){
             if(batch.settings?.extraction_mode!=='documents')rowActions.append(button('查看本次抽取结果',()=>{
@@ -372,7 +409,7 @@
         }
         nextCursor=list.next_cursor;pages.replaceChildren();if(cursor)pages.append(button('回到首页',()=>{cursor='';return reload();}));if(nextCursor)pages.append(button('下一页',()=>{cursor=nextCursor;return reload();}));
       }catch(e){if(accepts()&&e.name!=='AbortError')error.textContent='批次更新失败：'+(e.message==='Failed to fetch'?'无法连接服务，请检查连接后重试。':e.message);}
-      finally{if(read===inFlight){inFlight=null;if(visible()&&pollingStates.has(batch.status))timer=setTimeout(refresh,2000);}}
+      finally{if(read===inFlight){inFlight=null;if(visible()&&(pollingStates.has(batch.status)||pollingStates.has(batch.discovery_confirmation?.status)))timer=setTimeout(refresh,2000);}}
       })();return read.promise;
     }
     function abortRead(){generation++;clearTimeout(timer);inFlight?.controller?.abort();inFlight=null;}

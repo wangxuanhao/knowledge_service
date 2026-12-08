@@ -212,7 +212,7 @@ class PreparationStore:
         with self.repo._transaction():
             self.db.execute("UPDATE preparation_tasks SET status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=? AND status='cancelling'",(task['id'],task['lease_token']))
 
-    def claim(self,lease_seconds=120):
+    def claim(self,lease_seconds=120,*,excluded_extensions=()):
         with self.repo._transaction():
             # Expired workers cannot publish late results after this token changes.
             now=monotonic()
@@ -220,7 +220,12 @@ class PreparationStore:
                 self.db.execute("UPDATE preparation_tasks SET status='queued',stage='recovered',lease_token=NULL WHERE status='running' AND lease_until<now()")
                 self.db.execute("UPDATE preparation_tasks SET status='cancelled',stage='cancelled',lease_token=NULL WHERE status='cancelling' AND lease_until<now()")
                 self._last_recovery=now
-            row=self.db.execute("SELECT id FROM preparation_tasks WHERE status='queued' AND file_id IS NOT NULL ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+            candidates = "SELECT id FROM preparation_tasks WHERE status='queued' AND file_id IS NOT NULL"
+            params = ()
+            if excluded_extensions:
+                candidates += ' AND NOT (lower(original_name) LIKE ANY(?))'
+                params = (['%' + extension for extension in sorted(excluded_extensions)],)
+            row = self.db.execute(candidates + ' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1', params).fetchone()
             if not row:return None
             token=uuid4().hex
             self.db.execute("UPDATE preparation_tasks SET status='running',stage='parsing',lease_token=?,lease_until=now()+(? * interval '1 second'),heartbeat_at=now(),started_at=COALESCE(started_at,now()) WHERE id=?",(token,lease_seconds,row['id']))

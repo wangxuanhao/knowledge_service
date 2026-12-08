@@ -23,6 +23,34 @@ test('ledger loads server pages and exact totals while searching and changing ki
   const tab=created.find(node=>node.dataset.ledgerView==='attribute');await tab.onclick();
   assert.equal(calls.filter(call=>call.body?.limit===50).at(-1).body.kinds[0],'attribute');
 });
+test('ledger pages stay usable while exact counts load and keep the count after turning the page',async()=>{
+  let finishCounts;
+  const counts=new Promise(resolve=>{finishCounts=resolve;});
+  const {get,calls}=fixture({recordCounts:()=>counts});
+  await get('load-records').onclick();
+  const first=calls.find(call=>call.url.endsWith('/records/page'));
+  assert.equal(first.body.include_total,false);
+  assert.match(get('record-count').textContent,/总数统计中/);
+  assert.equal(get('records-next').disabled,false);
+  await get('records-next').onclick();
+  finishCounts({counts:{entity:150001}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(get('record-count').textContent,/150001/);
+  assert.equal(calls.filter(call=>call.url.endsWith('/records/counts')).length,1);
+});
+test('ledger ignores old counts when a fresh search fails to count without losing its rows',async()=>{
+  let finishOld;
+  const old=new Promise(resolve=>{finishOld=resolve;});
+  const {get}=fixture({recordCounts:body=>body.query?Promise.reject(Error('timeout')):old});
+  await get('load-records').onclick();
+  get('record-search').value='新查询';
+  await get('record-search-submit').onclick();
+  finishOld({counts:{entity:123}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(get('record-count').textContent,/总数暂不可用.*本页 1 条/);
+  assert.doesNotMatch(get('record-count').textContent,/123/);
+  assert.equal(get('records-next').disabled,false);
+});
 test('knowledge review and structured creation have stable toolbar entries; writes are admin-only',()=>{
   const {created,context}=fixture();
   const review=created.find(node=>node.id==='ledger-open-reviews');assert.ok(review);review.onclick();assert.equal(context.reviewOpened,true);

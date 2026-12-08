@@ -14,9 +14,9 @@ class ProjectEmbeddingModels:
         self.local_documents = cached_document_encoder(local_encoder, cache_root)
         self.dimension = dimension if dimension is not None else getattr(local_encoder, 'dimension', None)
 
-    def resolve(self, project, *, pending=False, document=False):
+    def resolve(self, project, *, pending=False, document=False, allow_fallback=True):
         profile = self.profiles.resolve(project, 'embedding', pending=pending)
-        return profile, self.for_profile(profile, document=document)
+        return profile, self.for_profile(profile, document=document, allow_fallback=allow_fallback)
 
     def for_profile(self, profile, *, document=False, allow_fallback=True):
         if profile is None or profile.id == 'local-embedding':

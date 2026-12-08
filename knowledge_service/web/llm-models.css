@@ -21,6 +21,9 @@ aside [data-tab="llm-models"][hidden]{display:none!important}
 .llm-references summary{cursor:pointer}
 .llm-references ul{margin:4px 0 0;padding-left:19px}
 .llm-actions{flex-shrink:0;flex-wrap:wrap;gap:8px}
+.llm-extraction-settings{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:16px;padding:12px 14px;border:1px solid var(--ks-line,#d5e4e4);border-radius:7px;background:var(--ks-sunken,#eef5f5)}
+.llm-extraction-settings[hidden]{display:none}
+.llm-extraction-settings h2{margin:0;font-size:14px;font-weight:600}
 .llm-empty{padding:12px 16px;margin:0;color:var(--ks-muted,#688585)}
 .llm-flash{padding:10px 12px;margin:12px 0 0;border:1px solid var(--ks-line,#d5e4e4);border-radius:6px;background:var(--ks-sunken,#eef5f5);overflow-wrap:anywhere}
 .llm-flash:empty{display:none}
@@ -37,7 +40,14 @@ aside [data-tab="llm-models"][hidden]{display:none!important}
 .llm-form{display:grid;gap:14px;margin-top:16px}
 .llm-field{display:grid;gap:5px;font-size:13px;font-weight:500;margin:0}
 .llm-field[hidden]{display:none}
+.llm-capacity{min-inline-size:0;margin:0;padding:10px 12px 12px;border:1px solid var(--ks-line,#d5e4e4);border-radius:8px;background:var(--ks-sunken,#eef5f5)}
+.llm-capacity[hidden],.llm-capacity-grid:empty{display:none}
+.llm-capacity legend{padding-inline:5px;font-weight:600}
+.llm-capacity-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:7px}
+.llm-capacity .llm-sub,.llm-capacity-readout{margin:0;font-variant-numeric:tabular-nums}
 .llm-field :is(input,select),.llm-binding-controls select{width:100%;min-width:0;min-height:40px;margin:0;padding:8px 11px;box-sizing:border-box;border:1px solid var(--ks-line-strong,#bed0d0);border-radius:6px;background:var(--ks-surface,#fff);color:var(--ks-ink,#124242);font:inherit;box-shadow:none}
+.llm-apply-projects{display:flex;align-items:center;gap:8px}
+.llm-apply-projects input{width:auto;min-height:0;margin:0;flex:none}
 .llm-dialog-actions{justify-content:flex-end;margin-top:8px;padding-top:14px;border-top:1px solid var(--ks-line,#d5e4e4)}
 .llm-confirmation{margin:12px 0 20px;overflow-wrap:anywhere}
 .llm-project-dialog{width:min(700px,calc(100vw - 32px))}
@@ -55,3 +65,4 @@ aside [data-tab="llm-models"][hidden]{display:none!important}
  .llm-dialog{padding:20px}
  .llm-project-binding{grid-template-columns:1fr;gap:8px}
 }
+@media(max-width:400px){.llm-capacity-grid{grid-template-columns:1fr}}

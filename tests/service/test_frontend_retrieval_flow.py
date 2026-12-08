@@ -195,6 +195,20 @@ def _channel_sections(page):
             has_text=re.compile(r'^(' + '|'.join(map(re.escape, CHANNEL_LABELS)) + r')')))
 
 
+def _create_picker_project(page, name):
+    return page.evaluate("""async name => {
+      const response = await fetch('/api/projects', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name}),
+      });
+      if (!response.ok) throw Error('创建测试项目失败：' + response.status);
+      const created = await response.json();
+      await projects({refresh: true});
+      return created.id;
+    }""", name)
+
+
 @pytest.fixture
 def keyword_index_ready(workbench, monkeypatch):
     ready_keyword_index(workbench.service, workbench.project, monkeypatch)
@@ -321,11 +335,7 @@ def test_ontology_preview_sets_ephemeral_version_context_and_project_change_rese
         release,
     )
 
-    other = page.evaluate(
-        "async () => {const created = await (await fetch('/api/projects', {method: 'POST', "
-        "headers: {'Content-Type': 'application/json'}, "
-        "body: JSON.stringify({name: '版本上下文切换'})})).json(); "
-        "await projects(); return created.id;}")
+    other = _create_picker_project(page, '版本上下文切换')
     assert other != workbench.project
     assert page.evaluate('current') == workbench.project
     page.select_option('#project', other)
@@ -1641,11 +1651,7 @@ def test_knowledge_chat_keyboard_ime_and_scope_change(workbench):
 
     # The project selector is the visible owner of QA scope. Changing it clears the
     # conversation without reaching into the hidden search-only scope controls.
-    other = page.evaluate(
-        "async () => {const created = await (await fetch('/api/projects', {method: 'POST', "
-        "headers: {'Content-Type': 'application/json'}, "
-        "body: JSON.stringify({name: '问答范围'})})).json(); "
-        "await projects(); return created.id;}")
+    other = _create_picker_project(page, '问答范围')
     assert page.locator('#project').is_visible()
     assert other != workbench.project
     page.select_option('#project', other)

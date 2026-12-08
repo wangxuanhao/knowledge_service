@@ -3,10 +3,20 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from uuid import uuid4
 
 _CLAIMABLE = """((status IN ('pending','interrupted') AND (lease_until IS NULL OR lease_until<=clock_timestamp()))
                   OR (status='retry_wait' AND next_retry_at<=clock_timestamp()))"""
+ITEM_FAILURE_FIELDS = ('error_code', 'error_message', 'public_error', 'failed_chunk_ordinal', 'next_retry_at')
+_RESULT_REFERENCE_FIELDS = ('result_attempt', 'result_document_id', 'result_run_id')
+_RESULT_DOCUMENT = "COALESCE(NULLIF(result#>>'{document,id}',''),NULLIF(result->>'document_id',''))"
+_RESULT_RUN = "COALESCE(NULLIF(result->>'run_id',''),NULLIF(result#>>'{document,metadata,run_id}',''))"
+DISCOVERY_CONFIRMATION_JOB = 'discovery_confirmation'
+
+
+def discovery_confirmation_id(batch_id, completed_at):
+    return f'{DISCOVERY_CONFIRMATION_JOB}:{batch_id}:{completed_at}'
 
 
 def _json(value):
@@ -17,6 +27,8 @@ def _row(row):
     if row is None:
         return None
     value = dict(row)
+    for name in _RESULT_REFERENCE_FIELDS:
+        value.pop(name, None)
     for name in ('settings_json', 'options_json', 'result', 'metadata'):
         if isinstance(value.get(name), str):
             value[name] = json.loads(value[name])
@@ -35,6 +47,18 @@ class IngestBatchStore:
     def __init__(self, repository):
         self.repo = repository
         self.db = repository._db
+
+    def llm_concurrency_settings(self):
+        with self.repo._lock:
+            row = self.db.execute('SELECT value FROM service_settings WHERE key=?',
+                                  ('ingest_llm_concurrency',)).fetchone()
+        return json.loads(row['value']) if row else None
+
+    def save_llm_concurrency_settings(self, shared_limit):
+        with self.repo._transaction():
+            self.db.execute('''INSERT INTO service_settings(key,value) VALUES (?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value''',
+                ('ingest_llm_concurrency', _json({'shared_limit': shared_limit})))
 
     # 建批次时把配置序列化并计算指纹，保存用户启动处理时采用的参数。
     # 后台可从持久化批次读取设置，即使接手工作的是另一进程，仍能使用本批配置。
@@ -79,6 +103,50 @@ class IngestBatchStore:
             batch['counts'][row['status']] = row['count']
             batch['total'] += row['count']
             batch['total_bytes'] += row['total_bytes']
+        job_batches = {discovery_confirmation_id(batch['id'], batch['completed_at']): batch
+                       for batch in batches if batch.get('completed_at')
+                       and batch['settings'].get('extraction_mode') == 'discovery'}
+        if job_batches:
+            for row in self.db.execute("""SELECT id, payload::jsonb->>'status' AS status,
+                    payload::jsonb->'result' AS result FROM artifacts
+                    WHERE kind='job' AND id=ANY(?::text[])""", (list(job_batches),)):
+                result = row['result']
+                job_batches[row['id']]['discovery_confirmation'] = {
+                    'status': row['status'], 'result': json.loads(result) if isinstance(result, str) else result}
+
+    def discovery_confirmation_sources(self, project_id, batch_id):
+        """Read successful item receipts and their frozen document identities."""
+        with self.repo._lock:
+            return [dict(row) for row in self.db.execute(f'''
+                SELECT DISTINCT r.document_id,r.document_version_id,r.id AS run_id
+                FROM ingest_batch_items i JOIN ingest_runs r ON r.project_id=i.project_id
+                  AND r.id=COALESCE(i.result_run_id,{_RESULT_RUN})
+                  AND r.document_id=COALESCE(i.result_document_id,{_RESULT_DOCUMENT},i.document_id)
+                JOIN record_versions v ON v.project_id=r.project_id AND v.id=r.document_id
+                  AND v.version_id=r.document_version_id AND v.read_kind='document'
+                  AND v.payload::jsonb#>>'{{metadata,batch_item_id}}'=i.id
+                  AND v.payload::jsonb#>>'{{metadata,batch_id}}'=i.batch_id
+                WHERE i.project_id=? AND i.batch_id=? AND i.status='succeeded'
+                ORDER BY r.document_id,r.id
+            ''', (project_id,batch_id)).fetchall()]
+
+    def queue_discovery_confirmation(self, project_id, batch_id):
+        """Create the follow-on job once per completed batch generation."""
+        with self.repo._transaction():
+            batch = _row(self.db.execute('''SELECT id,project_id,status,settings_json,completed_at
+                 FROM ingest_batches WHERE project_id=? AND id=? FOR UPDATE''',
+                 (project_id,batch_id)).fetchone())
+            if (not batch or batch['status'] != 'completed' or not batch['completed_at']
+                    or batch['settings'].get('extraction_mode') != 'discovery'
+                    or not batch['settings'].get('ontology_id')):
+                return None
+            job_id = discovery_confirmation_id(batch_id, batch['completed_at'])
+            job = {'id': job_id, 'kind': DISCOVERY_CONFIRMATION_JOB, 'project_id': project_id,
+                   'status': 'queued', 'progress': 0, 'attempts': 0, 'logs': ['等待核对本批知识'],
+                   'created_at': str(batch['completed_at']), 'payload': {'batch_id': batch_id}}
+            self.db.execute("""INSERT INTO artifacts(id,kind,project_id,payload)
+                VALUES (?,'job',?,?) ON CONFLICT(id) DO NOTHING""", (job_id,project_id,_json(job)))
+            return job_id
 
     def list_batches(self, project_id, limit=50, offset=0):
         limit, offset = self._page(limit, offset)
@@ -130,7 +198,7 @@ class IngestBatchStore:
                         or options.get('metadata',{}).get('package_sha256') == content_hash)
                 if old['file_sha256'] != content_hash or old['original_name'] != filename or not same_content or _json(_row(old)['options']) != _json(options):
                     raise ValueError('idempotency key conflicts with existing file')
-                return _row(old)
+                return self._items_with_results([old])[0]
             if batch['status'] != 'draft':
                 raise ValueError('batch accepts files only while draft')
             totals = self.db.execute('SELECT COUNT(*),COALESCE(SUM(size_bytes),0) FROM ingest_batch_items WHERE batch_id=?', (batch_id,)).fetchone()
@@ -221,10 +289,13 @@ class IngestBatchStore:
 
     def reprocessing_operation(self, project_id, document_id, key):
         with self.repo._transaction():
-            item = _row(self.db.execute('''SELECT * FROM ingest_batch_items
+            row = self.db.execute('''SELECT * FROM ingest_batch_items
                 WHERE project_id=? AND document_id=? AND idempotency_key=?''',
-                (project_id, document_id, 'document-reprocess:'+key)).fetchone())
-            return {'batch': self.get_batch(project_id, item['batch_id']), 'item': item} if item else None
+                (project_id, document_id, 'document-reprocess:'+key)).fetchone()
+            if row is None:
+                return None
+            item = self._items_with_results([row])[0]
+            return {'batch': self.get_batch(project_id, item['batch_id']), 'item': item}
 
     def latest_document_settings(self, project_id, document_id):
         with self.repo._transaction():
@@ -248,17 +319,19 @@ class IngestBatchStore:
 
     def active_document_item(self, project_id, document_id):
         with self.repo._transaction():
-            return _row(self.db.execute('''SELECT * FROM ingest_batch_items
+            rows = self.db.execute('''SELECT * FROM ingest_batch_items
                 WHERE project_id=? AND document_id=?
                 AND status IN ('pending','running','retry_wait','interrupted')
                 ORDER BY document_generation DESC,created_at DESC LIMIT 1''',
-                (project_id, document_id)).fetchone())
+                (project_id, document_id)).fetchall()
+            return next(iter(self._items_with_results(rows)), None)
 
     def document_item(self, project_id, document_id, item_id):
         with self.repo._transaction():
-            return _row(self.db.execute('''SELECT * FROM ingest_batch_items
+            rows = self.db.execute('''SELECT * FROM ingest_batch_items
                 WHERE project_id=? AND document_id=? AND id=?''',
-                (project_id, document_id, item_id)).fetchone())
+                (project_id, document_id, item_id)).fetchall()
+            return next(iter(self._items_with_results(rows)), None)
 
     # 重新处理为已有文档登记新的任务代次，并指向同项目、同文档已经保存的源文件版本。
     # 按文档加锁后核对活动任务并分配新代次，避免两个操作为同一文档并行建立互相竞争的任务。
@@ -292,6 +365,20 @@ class IngestBatchStore:
                  generation,source['original_name'],source['size_bytes'],source['sha256'],
                  'document-reprocess:'+idempotency_key,_json(options or {}),source['source_object_id'])).fetchone())
 
+    def _items_with_results(self, rows):
+        rows = list(rows)
+        references = {row['id']: row['result_attempt'] for row in rows
+                      if row['result_attempt'] is not None}
+        results = {}
+        if references:
+            saved = self.db.execute('''SELECT a.item_id,a.result
+                FROM unnest(?::text[],?::integer[]) AS ref(item_id,attempt)
+                JOIN ingest_item_attempts a USING (item_id,attempt)''',
+                (list(references), list(references.values()))).fetchall()
+            results = {row['item_id']: row['result'] for row in saved}
+        return [_row({**dict(row), 'result': results[row['id']]}) if row['id'] in references
+                else _row(row) for row in rows]
+
     def list_items(self, project_id, batch_id, limit=50, offset=0, status=None, *,
                    item_id=None, include_batch=False, summary_only=False):
         limit,offset = self._page(limit,offset)
@@ -313,26 +400,27 @@ class IngestBatchStore:
                 total = self.db.execute('SELECT COUNT(*) FROM ingest_batch_items WHERE '+where, values).fetchone()[0]
             if summary_only:
                 # Older results may link to documents and discovery runs only inside the result JSON.
-                columns = """id,batch_id,project_id,original_name,source_version_id,status,stage,progress,
+                columns = f"""id,batch_id,project_id,original_name,source_version_id,status,stage,progress,
                     auto_retry_count,next_retry_at,error_code,public_error,failed_chunk_ordinal,
-                    COALESCE(NULLIF(document_id,''),NULLIF(result#>>'{document,id}',''),
-                             NULLIF(result->>'document_id','')) AS document_id,
-                    COALESCE(NULLIF(result->>'run_id',''),
-                             NULLIF(result#>>'{document,metadata,run_id}','')) AS run_id"""
+                    options_json->>'extraction_mode' AS extraction_mode,
+                    options_json->>'extraction_context' AS extraction_context,
+                    COALESCE(NULLIF(document_id,''),result_document_id,{_RESULT_DOCUMENT}) AS document_id,
+                    COALESCE(result_run_id,{_RESULT_RUN}) AS run_id"""
             else:
                 columns = '''id,batch_id,project_id,document_id,source_document_id,source_version_id,source_restart_of,document_generation,original_name,size_bytes,file_sha256,
                 status,stage,progress,attempt,auto_retry_count,next_retry_at,error_code,error_message,public_error,
-                failed_chunk_ordinal,result,options_json,created_at,updated_at,completed_at'''
+                failed_chunk_ordinal,result,result_attempt,options_json,created_at,updated_at,completed_at'''
             rows = self.db.execute('SELECT '+columns+' FROM ingest_batch_items WHERE '+where
                                    +' ORDER BY created_at,id LIMIT ? OFFSET ?', (*values,limit,offset))
-            page = {'items': [_row(row) for row in rows], 'total':total,'limit':limit,'offset':offset}
+            items = [_row(row) for row in rows] if summary_only else self._items_with_results(rows)
+            page = {'items': items, 'total':total,'limit':limit,'offset':offset}
             if include_batch:
                 page['batch'] = batch
             return page
 
     # 开始、恢复、暂停和取消都先锁批次再验证状态，避免控制请求与后台领取读取不同的批次状态。
     # 批次行、受影响的文档任务和尝试记录在同一事务中更新，进度界面可以用同一套状态解释当前结果。
-    def transition(self, project_id, batch_id, action, *, server_concurrency_limit=None):
+    def transition(self, project_id, batch_id, action, *, server_concurrency_limit=None, pin_llm=None):
         targets = {'start':'running','resume':'running','pause':'paused','cancel':'cancelled'}
         if action not in targets:
             raise ValueError('unknown batch action')
@@ -343,6 +431,13 @@ class IngestBatchStore:
             allowed = {'start':('draft','running'), 'resume':('paused','running'), 'pause':('running','paused'), 'cancel':('draft','running','paused','cancelled')}
             if batch['status'] not in allowed[action]:
                 raise ValueError('invalid batch transition')
+            if action=='start' and batch['status']=='draft' and pin_llm:
+                mode=_row(batch)['settings'].get('extraction_mode','ontology')
+                if mode!='documents' or self.db.execute("""
+                    SELECT 1 FROM ingest_batch_items WHERE batch_id=?
+                     AND options_json->>'extraction_mode'<>'documents' LIMIT 1
+                """, (batch_id,)).fetchone():
+                    pin_llm()
             effective = batch['effective_concurrency']
             if server_concurrency_limit is not None and action in ('start', 'resume'):
                 requested = batch['requested_concurrency']
@@ -385,7 +480,7 @@ class IngestBatchStore:
                 lease_owner=?,lease_token=?,lease_until=clock_timestamp()+(? * interval '1 second'),
                 updated_at=clock_timestamp() WHERE id=? RETURNING *''', (owner,token,lease_seconds,item['id'])).fetchone()
             self.db.execute('INSERT INTO ingest_item_attempts(id,item_id,attempt,lease_owner,lease_token) VALUES (?,?,?,?,?)', (uuid4().hex,row['id'],row['attempt'],owner,token))
-            return _row(row)
+            return self._items_with_results([row])[0]
 
     def running_batches(self, limit=1000, *, small_batch_max=8):
         """Return eligible batches in FIFO order, with a separate limit per size group."""
@@ -519,22 +614,42 @@ class IngestBatchStore:
         allowed = {'stage','progress','error_code','error_message','public_error','failed_chunk_ordinal','auto_retry_count','next_retry_at','result','source_document_id','source_version_id'}
         if set(fields)-allowed:
             raise ValueError('unknown item fields')
+        if status == 'succeeded':
+            fields.update(dict.fromkeys(ITEM_FAILURE_FIELDS))
         try:
             with self.commit_guard(item_id,owner,token) as item:
+                # 显式设为 0 时保留内联写入，兼容滚动发布期间的旧读取端。
+                reference = (status == 'succeeded' and fields.get('result') is not None
+                             and os.getenv('KG_INGEST_RESULT_REFERENCES', '1') == '1')
+                attempt_result = fields.get('result') if status == 'succeeded' else {
+                    'document_generation': item['document_generation'], 'source_version_id': item['source_version_id'],
+                    'failure': {key: fields.get(key) for key in ('stage','error_code','error_message',
+                        'failed_chunk_ordinal','auto_retry_count','next_retry_at')}}
+                returning = (f'{_RESULT_DOCUMENT} AS document_id, {_RESULT_RUN} AS run_id'
+                             if reference else '1')
+                attempt = self.db.execute(f'''UPDATE ingest_item_attempts
+                    SET status=?,error_code=?,error_message=?,result=?::jsonb,completed_at=clock_timestamp()
+                    WHERE item_id=? AND attempt=? AND lease_token=? AND status='running'
+                    RETURNING {returning}''', (status, fields.get('error_code'), fields.get('error_message'),
+                    _json(attempt_result), item_id, item['attempt'], token)).fetchone()
+                if attempt is None:
+                    raise ValueError('stale ingest attempt')
+
                 sets = ["status=?","lease_owner=NULL","lease_token=NULL","lease_until=NULL","updated_at=clock_timestamp()","completed_at=CASE WHEN ?='retry_wait' THEN NULL ELSE clock_timestamp() END"]
                 args = [status,status]
+                if 'result' in fields:
+                    sets.extend(name+'=?' for name in _RESULT_REFERENCE_FIELDS)
+                    args.extend((item['attempt'], attempt['document_id'], attempt['run_id'])
+                                if reference else (None, None, None))
                 for key,value in fields.items():
                     sets.append(key+'=?'+('::jsonb' if key=='result' else ''))
-                    args.append(_json(value) if key=='result' else value)
+                    args.append((None if reference else _json(value)) if key=='result' else value)
                 self.db.execute('UPDATE ingest_batch_items SET '+','.join(sets)+' WHERE id=?', (*args,item_id))
-                attempt_result=fields.get('result') if status=='succeeded' else {
-                    'document_generation':item['document_generation'],'source_version_id':item['source_version_id'],
-                    'failure':{key:fields.get(key) for key in ('stage','error_code','error_message',
-                        'failed_chunk_ordinal','auto_retry_count','next_retry_at')}}
-                self.db.execute('''UPDATE ingest_item_attempts SET status=?,error_code=?,error_message=?,result=?::jsonb,
-                    completed_at=clock_timestamp() WHERE item_id=? AND lease_token=?''', (status,fields.get('error_code'),fields.get('error_message'),_json(attempt_result),item_id,token))
-                self.db.execute('''UPDATE ingest_batches SET status='completed',completed_at=clock_timestamp(),updated_at=clock_timestamp()
-                    WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM ingest_batch_items WHERE batch_id=? AND status IN ('pending','running','retry_wait','interrupted'))''', (item['batch_id'],item['batch_id']))
+                completed = self.db.execute('''UPDATE ingest_batches SET status='completed',completed_at=clock_timestamp(),updated_at=clock_timestamp()
+                    WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM ingest_batch_items WHERE batch_id=? AND status IN ('pending','running','retry_wait','interrupted'))
+                    RETURNING id''', (item['batch_id'],item['batch_id'])).fetchone()
+                if completed:
+                    self.queue_discovery_confirmation(item['project_id'],item['batch_id'])
             return True
         except ValueError:
             return False

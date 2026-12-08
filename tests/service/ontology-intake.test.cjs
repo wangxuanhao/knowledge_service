@@ -150,8 +150,9 @@ function uiFixture(options={}){
   const candidates=options.candidates||[{id:'a',text:'张三',kind:'entity',proposed_type:'客户',document_id:'doc',document_version_id:'version',evidence:'原文证据'}];
   const values=new Map();
   const window={document:{createElement:element,body:rootNode,getElementById:id=>drawers.flatMap(drawer=>all(drawer.content)).find(item=>item.id===id)||null,dispatchEvent(){}},sessionStorage:{getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)},Auth:{isAdmin:()=>true},
-    matchMedia:()=>({matches:!!options.reducedMotion}),OntologyModel:{S:state,uid:()=> 'ui-key',refresh:options.refresh||(async()=>{})},WorkspaceDrawers:{create(config){const body=element('div');body.className='workspace-drawer-body';const drawer={dialog:element('dialog'),body,open(){this.isOpen=true;},close(){this.isOpen=false;config.onClose();},...config};drawers.push(drawer);return drawer;}}};
-  const context={window,current:'p',setTimeout,clearTimeout,console,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},api:async(url,body,method)=>{calls.push({url,body,method});
+    matchMedia:()=>({matches:!!options.reducedMotion}),OntologyModel:{S:state,uid:()=> 'ui-key',refresh:options.refresh||(async()=>{})},WorkspaceDrawers:{create(config){const body=element('div');body.className='workspace-drawer-body';const dialog=Object.assign(element('dialog'),{remove(){}});const drawer={dialog,body,open(){this.isOpen=true;},close(){this.isOpen=false;config.onClose();},...config};drawers.push(drawer);return drawer;}}};
+  const context={window,current:'p',setTimeout,clearTimeout,console,URLSearchParams,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},api:async(url,body,method)=>{calls.push({url,body,method});
+    if(url.includes('/term-groups?'))return options.readTermGroups(url);
     if(url.endsWith('/ontology-drafts'))return {items:options.noDraft?[]:options.drafts||[{id:'draft',status:'pending',revision:2,title:'手工草案'}]};
     if(url.includes('/candidates'))return options.readCandidates?options.readCandidates(url):{items:candidates,total:candidates.length,documents:options.documents,expected_ontology_id:options.noOntology?null:'release',published_terms:options.terms||[]};
     if(url.endsWith('/selection-preview')){const response=await options.previewRead?.(body);return {can_add:true,suggestions:[],associated_fact_scope:candidates.filter(item=>body.candidate_ids.includes(item.id)),fact_outcomes:candidates.filter(item=>body.candidate_ids.includes(item.id)).map(item=>({candidate_id:item.id,outcome:'pending',message:'依赖本轮结构审核通过'})),preview_fingerprint:'fp',source_fingerprint:'src',...options.previewResponse,...response};}
@@ -162,6 +163,32 @@ function uiFixture(options={}){
   const all=node=>[node,...node.children.flatMap(all)];
   return {ui:window.OntologyIntake,drawers,calls,all,context,find:text=>all(drawers[0].content).find(item=>item.textContent===text)};
 }
+test('term groups show their matching basis and link frozen evidence to scoped candidate review',async()=>{
+  const group={id:'group',kind:'class',state:'published',label:'平台',labels:['平台','服务平台'],candidate_count:2,document_count:2};
+  const read=[];
+  const f=uiFixture({readTermGroups:url=>url.includes('group_id=group')?{
+    items:[{assertion_id:'a',document_id:'doc',document_version_id:'pinned-v1',document_title:'规则一',evidence_preview:'固定引文'}],total:2,limit:30,
+  }:{items:[group],total:1,limit:30,counts:{total:1,published:1,review:0,candidate_count:2}}});
+  f.context.window.SourceReader={open:options=>read.push(options)};
+  f.ui.openTermGroups();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(f.calls[0].url,/state=/);
+  assert.ok(f.find('分组规则'));
+  const entry=f.all(f.drawers[0].content).find(item=>item.tag==='button'&&item.children.some(child=>child.textContent==='平台'));
+  await entry.onclick();
+  assert.ok(f.find('已匹配正式术语'));
+  assert.ok(f.find('固定引文'));
+  f.find('查看固定版本原文').onclick();
+  assert.equal(read[0].assertionId,'a');
+  assert.equal(read[0].versionId,'pinned-v1');
+  const calls=f.calls.length;
+  f.find('返回术语列表').onclick();
+  assert.equal(f.calls.length,calls,'returning to the list preserves the loaded page');
+  await entry.onclick();
+  await f.find('处理这份资料').onclick();
+  assert.ok(f.calls.some(call=>call.url.includes('/candidates?')&&call.url.includes('document_id=doc')));
+  assert.ok(f.calls.every(call=>call.method==='GET'));
+});
 test('linked draft candidates open under draft status with their saved mapping and business expiry',async()=>{
   const f=uiFixture({terms:[{iri:'urn:Rule',kind:'class',label:'规则文档'}],candidates:[
     {id:'a',text:'旧版细则',kind:'entity',proposed_type:'旧规则',document_id:'doc',valid_until:'2020-07-11T00:00:00Z',

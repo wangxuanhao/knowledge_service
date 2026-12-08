@@ -95,18 +95,24 @@ class FormalWriteExecutor:
 
     @staticmethod
     def _grouped_actions(plan):
-        if plan['operation'] != 'adopt_discovery':
+        document_only = (plan.get('document_completion') and plan['actions']
+                         and plan['actions'][0]['record'].get('metadata', {}).get('extraction_mode') == 'documents')
+        if plan['operation'] != 'adopt_discovery' and not document_only:
             yield from ((None, action) for action in plan['actions'])
             return
+
         def group(action):
+            new_record = (action.get('kind') == 'record_put' and type(action.get('expected_version')) is int
+                          and action['expected_version'] == 0 and 'manual_actor' not in action)
+            if document_only:
+                if new_record and action['record']['kind'] == 'chunk':
+                    return 'document_chunk_batch'
+                return None
             if action.get('kind') == 'assertion_accept' and action.get('mode') == 'pending':
                 return 'adopt_pending_batch'
             if action.get('kind') == 'fact_key_insert':
                 return 'adopt_record_batch'
-            if (action.get('kind') == 'record_put' and type(action.get('expected_version')) is int
-                    and action['expected_version'] == 0
-                    and 'manual_actor' not in action
-                    and action['record'].get('kind') in {'entity', 'relation', 'attribute'}):
+            if new_record and action['record'].get('kind') in {'entity', 'relation', 'attribute'}:
                 return 'adopt_record_batch'
             return None
 
@@ -139,6 +145,22 @@ class FormalWriteExecutor:
         for action, record in zip(record_actions, saved, strict=True):
             self.tokens[action['token']] = record
         return saved
+
+    def _execute_new_document_chunks(self, project_id, actions, operation_context):
+        # The document revision is already visible inside this transaction.
+        # Preserve chunk order for the result refs and generation outbox.
+        for offset in range(0, len(actions), 128):
+            batch = actions[offset:offset + 128]
+            saved = self.repository._put_new_formal_records(
+                project_id, [action['record'] for action in batch], operation_context)
+            events = []
+            for action, record in zip(batch, saved, strict=True):
+                self.tokens[action['token']] = record
+                if not any(record['metadata'].get(key) for key in ('_deleted', '_audit')):
+                    events.append(('upsert', record['version_id'], record))
+            if events:
+                self.repository.projections._enqueue_batch(project_id, events)
+            yield from saved
 
     @staticmethod
     def _bind_publication(record, publication_id):
@@ -326,6 +348,10 @@ class FormalWriteExecutor:
         entity_writes={action['record']['id'] for action in plan['actions']
                        if action['kind']=='record_put' and action['record'].get('kind')=='entity'}
         for batch_kind, action in self._grouped_actions(plan):
+            if batch_kind == 'document_chunk_batch':
+                context_records.update(row['id'] for row in self._execute_new_document_chunks(
+                    project_id, action, operation_context))
+                continue
             if batch_kind == 'adopt_record_batch':
                 stored = self._execute_new_adoption_records(
                     project_id, action, operation_context, publication_id)

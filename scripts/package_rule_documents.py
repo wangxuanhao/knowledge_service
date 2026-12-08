@@ -11,6 +11,7 @@ from pathlib import Path
 import posixpath
 import sys
 import tempfile
+from time import sleep
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -272,6 +273,21 @@ def write_package(root, stage, number, document, files, expected_size, reader):
     return result
 
 
+def _publish_directory(stage, output):
+    # Another process on Windows can briefly hold the freshly written ZIP or
+    # directory open. Retry only the rename, with the output check on every try.
+    for delay in (0.04, 0.10, 0.20, None):
+        if os.path.lexists(output):
+            raise ValueError(f'Output directory already exists: {output}')
+        try:
+            stage.rename(output)
+            return
+        except PermissionError as error:
+            if delay is None or getattr(error, 'winerror', None) not in (5, 32, 33):
+                raise
+            sleep(delay)
+
+
 def package_documents(args):
     root = args.root.expanduser().absolute()
     reject_links(root)
@@ -309,9 +325,7 @@ def package_documents(args):
                        files=[{key: info[key] for key in ('path', 'size_bytes', 'sha256')} for info in files.values()])
         (stage / 'packaging-report.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n',
                                                       encoding='utf-8')
-        if os.path.lexists(output):
-            raise ValueError(f'Output directory already exists: {output}')
-        stage.rename(output)
+        _publish_directory(stage, output)
     return receipt
 
 

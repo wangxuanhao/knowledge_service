@@ -18,7 +18,7 @@ from ..core.time import normalize_time
 from ..domain.applicability import (
     QUERY_MODES_WITH_UNFILLED, QUERY_MODES_WITH_VALUES, normalize_applicability,
 )
-from ..utils.filters import encode_filter_json, validate_filter
+from ..utils.filters import encode_filter_json, source_id_exclusions, validate_filter
 from .pg_engine import translate
 from .source_directory_fields import source_directory_from, source_metadata
 
@@ -160,6 +160,12 @@ def _filter_sql(filters, alias, source_fields=None):
         return 'TRUE', []
     for group in ('and', 'or'):
         if group in filters:
+            excluded = source_id_exclusions(filters[group]) if group == 'and' else []
+            if excluded:
+                # One JSON extraction per row. A missing field stays excluded;
+                # an explicit JSON null remains unequal to any string ID.
+                return (f"coalesce({alias}.payload::jsonb->'source_id' <> ALL(?::jsonb[]), false)",
+                        [[_json(value) for value in excluded]])
             children = [_filter_sql(child, alias, source_fields) for child in filters[group]]
             return '(' + f' {group.upper()} '.join(sql for sql, _ in children) + ')', [
                 value for _, params in children for value in params]
@@ -563,9 +569,14 @@ class ScopedReads:
 
     @_snapshot_read
     def count(self, project, scope, *, kinds=None, query='', source_directory=False):
+        scope = scope or {}
+        selected = scope.get('kinds') if kinds is None else kinds
+        if not source_directory and (selected is None or
+                isinstance(selected, (list, tuple, set)) and 'chunk' in selected):
+            return sum(self.counts_by_kind(project, scope, kinds=selected, query=query).values())
         self.repo.get_project(project)
         table = source_directory_from() if source_directory else 'record_versions r'
-        sql, params = self._qualified(project, scope or {}, kinds=kinds, query=query,
+        sql, params = self._qualified(project, scope, kinds=kinds, query=query,
                                       source_fields='directory' if source_directory else None)
         with self.repo._lock:
             return self.repo._db.execute(f'SELECT count(*) FROM {table} WHERE {sql}', params).fetchone()[0]
@@ -573,17 +584,27 @@ class ScopedReads:
     @_snapshot_read
     def counts_by_kind(self, project, scope, *, kinds=None, query=''):
         self.repo.get_project(project)
+        if kinds is not None and (not isinstance(kinds, (list, tuple, set)) or any(kind not in KINDS for kind in kinds)):
+            raise ValueError('无效的记录类型')
+        if query and not isinstance(query, str):
+            raise ValueError('搜索词必须是字符串')
         kinds = sorted(KINDS) if kinds is None else list(dict.fromkeys(kinds))
         if not kinds:
             return {}
         # Preserve the single-kind predicate and index plan for each count.
-        selects, params = [], []
+        include_chunks = 'chunk' in kinds
+        prefix = 'WITH ' + EXCLUDED_INGEST_CHUNKS + ' ' if include_chunks else ''
+        selects, params = [], [project] if include_chunks else []
         for kind in kinds:
-            sql, values = self._qualified(project, scope, kinds=[kind], query=query)
+            excluded = None
+            if kind == 'chunk':
+                excluded = ('NOT EXISTS (SELECT 1 FROM excluded_chunks excluded '
+                            'WHERE excluded.id=r.id AND excluded.version=r.version)')
+            sql, values = self._qualified(project, scope, kinds=[kind], query=query, chunk_run_predicate=excluded)
             selects.append('SELECT ?::text AS kind, count(*) AS total FROM record_versions r WHERE ' + sql)
             params.extend([kind, *values])
-        with self.repo._lock:
-            rows = self.repo._db.execute(' UNION ALL '.join(selects), params).fetchall()
+        with (self.repo.read_snapshot(disable_jit=True) if include_chunks else self.repo._lock):
+            rows = self.repo._db.execute(prefix + ' UNION ALL '.join(selects), params).fetchall()
         return {row['kind']: row['total'] for row in rows}
 
     @_snapshot_read

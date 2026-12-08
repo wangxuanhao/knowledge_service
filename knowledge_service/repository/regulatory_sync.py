@@ -1,0 +1,77 @@
+"""Project sync checkpoints and index-delivered anchors."""
+import json
+
+
+class RegulatorySyncStore:
+    def __init__(self, repository):
+        self.db = repository._db
+
+    def enable(self, project):
+        # The first run scans existing regulator clauses. All later changes are
+        # captured by the outbox, including changes committed during that scan.
+        self.db.execute("""INSERT INTO regulatory_sync(project_id, processed_seq)
+            SELECT project.id, COALESCE(sequence.projection_seq, 0) FROM projects project
+            LEFT JOIN project_projection_sequences sequence ON sequence.project_id=project.id
+            WHERE project.id=? ON CONFLICT (project_id) DO NOTHING""", (project,))
+
+    def state(self, project, *, lock=False):
+        row = self.db.execute("""SELECT sync.*, job.payload AS job_payload,
+                COALESCE(sequence.projection_seq, 0) AS project_seq,
+                CASE WHEN cursor.status='ready' AND cursor.active_destination IS NOT NULL
+                     THEN cursor.applied_seq END AS index_seq
+            FROM regulatory_sync sync
+            LEFT JOIN artifacts job ON job.id=sync.job_id AND job.kind='job' AND job.project_id=sync.project_id
+            LEFT JOIN project_projection_sequences sequence ON sequence.project_id=sync.project_id
+            LEFT JOIN projection_cursors cursor ON cursor.project_id=sync.project_id AND cursor.target='milvus'
+            WHERE sync.project_id=?""" + (' FOR UPDATE OF sync' if lock else ''), (project,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result['job'] = json.loads(result.pop('job_payload') or 'null')
+        return result
+
+    def bind_job(self, project, job_id):
+        self.db.execute('UPDATE regulatory_sync SET job_id=? WHERE project_id=?', (job_id, project))
+
+    def projects_to_schedule(self):
+        return [row['project_id'] for row in self.db.execute("""SELECT sync.project_id FROM regulatory_sync sync
+            JOIN projection_cursors cursor ON cursor.project_id=sync.project_id AND cursor.target='milvus'
+            LEFT JOIN project_projection_sequences sequence ON sequence.project_id=sync.project_id
+            WHERE cursor.status='ready' AND cursor.active_destination IS NOT NULL
+              AND cursor.applied_seq >= COALESCE(sequence.projection_seq,0)
+              AND (NOT sync.baseline_done OR sync.processed_seq < cursor.applied_seq)
+            ORDER BY sync.project_id""").fetchall()]
+
+    def baseline(self, project, after, limit):
+        return self.db.execute("""SELECT version_id, 'regulation' AS side FROM record_versions
+            WHERE project_id=? AND version_id>? AND superseded_at IS NULL AND read_visible AND read_kind='chunk'
+              AND payload::jsonb#>>'{metadata,material_category}'='regulatory'
+              AND EXISTS (SELECT 1 FROM record_versions doc WHERE doc.project_id=record_versions.project_id
+                  AND doc.id=record_versions.payload::jsonb->>'source_id' AND doc.superseded_at IS NULL
+                  AND doc.payload::jsonb#>>'{metadata,status}'='ready')
+            ORDER BY version_id LIMIT ?""", (project, after, limit)).fetchall()
+
+    def changes(self, project, after, watermark, limit):
+        return self.db.execute("""SELECT event.seq AS event_seq, event.version_id,
+                CASE WHEN material.category='regulatory' THEN 'regulation' ELSE 'rule' END AS side
+            FROM projection_outbox event
+            JOIN record_versions chunk ON chunk.project_id=event.project_id AND chunk.version_id=event.version_id
+            CROSS JOIN LATERAL (SELECT chunk.payload::jsonb#>>'{metadata,material_category}' AS category) material
+            JOIN record_versions doc ON doc.project_id=chunk.project_id AND doc.id=chunk.payload::jsonb->>'source_id'
+                AND doc.superseded_at IS NULL AND doc.read_kind='document'
+            WHERE event.project_id=? AND event.seq>? AND event.seq<=? AND event.operation='upsert'
+              AND chunk.superseded_at IS NULL AND chunk.read_visible AND chunk.read_kind='chunk'
+              AND COALESCE(material.category, 'platform_rule') IN ('regulatory', 'platform_rule')
+              AND doc.payload::jsonb#>>'{metadata,status}'='ready'
+            ORDER BY event.seq LIMIT ?""", (project, after, watermark, limit)).fetchall()
+
+    def advance(self, project, job_id, *, expected, next_position, baseline, count=None, end=False):
+        field = 'baseline_after' if baseline else 'processed_seq'
+        row = self.db.execute(f"""UPDATE regulatory_sync SET {field}=?,
+                baseline_done=baseline_done OR ?, checked_chunks=checked_chunks+?,
+                created_candidates=created_candidates+?
+            WHERE project_id=? AND job_id=? AND {field}=? AND baseline_done=? RETURNING project_id""",
+            (next_position, baseline and end, int(count is not None), count or 0,
+             project, job_id, expected, not baseline)).fetchone()
+        if row is None:
+            raise RuntimeError('同步任务检查点已更新，请刷新任务状态。')

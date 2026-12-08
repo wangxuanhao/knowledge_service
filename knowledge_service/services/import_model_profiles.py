@@ -125,7 +125,7 @@ def _purge_legacy(migration):
 
 def finalize_legacy_profiles(repository, project_name):
     """Purge legacy rows only after a successful import and a stopped legacy service."""
-    with repository._transaction():
+    with repository.unit_of_work():
         migration = ModelProfileImportStore(repository)
         _target_id(migration, project_name)
         if not migration.has_receipt(IMPORT_SOURCE):
@@ -135,7 +135,7 @@ def finalize_legacy_profiles(repository, project_name):
 
 def import_model_profiles(repository, project_name, *, keep_legacy=False):
     """Bind migrated profiles; optionally leave the existing runtime's rows available."""
-    with repository._transaction():
+    with repository.unit_of_work():
         migration = ModelProfileImportStore(repository)
         target = _target_id(migration, project_name)
         if not migration.claim(IMPORT_SOURCE):

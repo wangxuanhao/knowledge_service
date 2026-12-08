@@ -10,12 +10,35 @@
 | 生成当前手册 | [build_knowledge_service_manual.py](build_knowledge_service_manual.py) | 不连接业务库；从「知识平台操作手册.md」生成图片内嵌的完整操作手册 HTML，同时保留原文件名入口 |
 | 打包部分平台规则与媒体 | [package_rule_documents.py](package_rule_documents.py) | 每份选中 MD 各生成一个 v2 单资料 ZIP，收集引用图片、视频；新上传须保证主 MD 在包根，输出清单和核对报告 |
 | 真实上传到图谱验收 | [verify_platform_rule_pipeline.py](verify_platform_rule_pipeline.py) | 创建隔离项目，通过真实 OCR/LLM、候选选择、本体审核发布、来源校验、索引、三类检索和图谱会话验证最小关系链，保存状态支持恢复 |
+| 资料库批量开放发现 | [reprocess_library.py](reprocess_library.py) | 复用已入库资料，先预览清单，再分批提交并按原回执恢复 |
 | 通用图文手册构建 | [build_standalone_manual.py](build_standalone_manual.py) | 校验相对链接和图片；加 `--embed-images` 可内嵌本地图片 |
 | 内容与权威数据差分 | [verify_production_content.py](verify_production_content.py) | 正常认证和真实服务；默认依赖保留的指定验收项目 ID，不是任意部署的通用 smoke |
 | 部署前后存储检查点 | [production_storage_checkpoint.py](production_storage_checkpoint.py) | 读取 PG 和 Milvus schema/计数/回执；`--output` 保存，`--compare` 对比 |
 | 真实账号权限专题 | [verify_auth_rbac.py](verify_auth_rbac.py) | 真实认证专题，需要指定服务和可用账号 |
 
 本机服务健康可直接请求 `GET http://127.0.0.1:8100/api/health`；健康通过不替代检索、写入、发布或容量验收。旧 `smoke_service.py` 已移除，因为它依赖已废弃的默认本体/自动向量化假设和返回字段。
+
+### 资料库批量开放发现
+
+使用包含批量属性选项的服务版本，将项目管理员访问令牌放入 `KNOWLEDGE_LIBRARY_TOKEN`。长时间运行可改用环境变量 `KNOWLEDGE_LIBRARY_USERNAME` 和 `KNOWLEDGE_LIBRARY_PASSWORD`，允许脚本通过正常登录更新到期会话。先预览并保存清单，再使用同一状态文件执行。
+
+```powershell
+python scripts/reprocess_library.py --project <项目ID> --state <状态文件.json> --first-batch-size 10 --concurrency auto
+python scripts/reprocess_library.py --project <项目ID> --state <状态文件.json> --execute --max-batches 1
+python scripts/reprocess_library.py --project <项目ID> --state <状态文件.json> --execute
+```
+
+默认每批 500 份，受服务端上限约束。`--first-batch-size` 可在同一清单中安排较小首批，`--max-batches 1` 只验收计划中的首批，后续执行会继续剩余批次。`--concurrency` 固定批次的文件并发，实际抽取并发还受模型上限约束。脚本保存资料 ID、批次回执和跳过项编码。每批提交时由服务绑定原件版本。请用单个脚本进程操作一份状态文件，妥善保留该文件并避免手动修改。
+
+资料目录分页过慢时，可在预览阶段使用 `--ids-file <清单.json>`，读取已按项目和资料类别核对的 ID 字符串数组。实际提交仍由批次接口检查项目范围和文件状态。
+
+按资料类别试跑时，用 `--material platform_rule` 或 `--material regulatory` 生成各自的状态文件。预览时可加 `--extraction-context adaptive`，让开放发现使用全文或长窗口，原检索切片仍用于溯源。`--window-tokens` 可设置窗口估算上限。执行和续跑读取同一状态文件里的范围及抽取设置。
+
+自适应正文默认上限为 18,000。已知模型额度时，取窗口上限与可用输入预算 80% 的较小值。支持 Token 计数的 DSV4 新批次按模型 Token 规划长文，其他情况以 UTF-8 字节保守估算。识别出超限或截断时，将失败窗口缩至原来的约 80%，余下正文另行处理并保留续跑进度。
+
+管理员可在模型档案接口 `/api/model-profiles` 添加 `context_window`、`max_input_tokens`、`max_output_tokens`。修改生成新模型版本，项目需选择该版本。额度未配置时，适应性模式仍使用保守的窗口估算。建议用已发布项目本体和固定样本先验证供应商额度及跨条款、原文回跳表现。
+
+短暂断线时脚本会自动退避重试。长时间断线或关闭脚本后，恢复连接并用原状态文件再次执行。批次暂停时在「构建与任务」恢复。批次失败时，从原批次重试以复用切片检查点。跳过项可在状态文件中核对，修复后从资料库单独提交。对于已结束但仍有失败或跳过项的批次，`--continue-on-errors` 可继续后续批次，脚本最终仍用退出码 2 报告异常。开放发现结果在本体建模层核对，后续发布沿用平台流程。
 
 ### 平台规则单资料 ZIP 打包
 

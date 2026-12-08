@@ -147,8 +147,15 @@ def test_import_project_switch_reloads_the_visible_source_list(overview_page):
 def test_reopening_scope_reuses_catalogue_reads_until_range_changes(overview_page):
     page, errors, calls, _ = overview_page
     _loaded(page)
-    for _ in range(2):
+    more_fields = page.locator('#scope-extra')
+
+    def open_scope_fields():
         page.click('#scope-toggle')
+        if more_fields.get_attribute('open') is None:
+            page.locator('#scope-extra > summary').click()
+
+    for _ in range(2):
+        open_scope_fields()
         page.wait_for_function("() => document.querySelector('#query-platforms input') && !document.querySelector('#query-platforms small')")
         page.wait_for_function("() => document.querySelector('#metadata-facet-summary').textContent.includes('条记录')")
         page.click('#scope-close')
@@ -161,7 +168,7 @@ def test_reopening_scope_reuses_catalogue_reads_until_range_changes(overview_pag
     page.click('#apply-scope')
     _loaded(page)
     with page.expect_response('**/metadata/facets'):
-        page.click('#scope-toggle')
+        open_scope_fields()
     assert sum(path.endswith('/applicability-values') for path, _ in calls) == 1
     assert sum(path.endswith('/metadata/facets') for path, _ in calls) == 2
     assert errors == []

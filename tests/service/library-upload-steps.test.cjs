@@ -92,17 +92,22 @@ test('later steps bound a long file list and queue changes refresh their compact
   queue.remove(queue.items()[0].file);assert.match(compact.textContent,/7 份资料/);assert.doesNotMatch(compact.textContent,/doc-0\.pdf/);
 });
 
-test('returning to upload inside the drawer retains the regulatory entry',()=>{
+test('processing progress keeps batch and structured import navigation without upload shortcuts',()=>{
   const env=setup();
   env.context.LibraryWorkspace.open('upload',{materialCategory:'regulatory'});
-  env.context.LibraryWorkspace.open('batches');
-  const upload=env.get('tab-ingest').querySelectorAll('button').find(button=>button.dataset.libraryView==='upload');
-  upload.onclick();
   assert.equal(env.get('library-workspace-drawer-title').textContent,'上传监管依据');
-  assert.equal(upload.textContent,'上传监管依据');
-  env.context.SourcesView={materialCategory:()=> 'platform_rule'};
+  env.context.LibraryWorkspace.close();
   const batches=env.get('tab-sources').querySelectorAll('button').find(button=>button.textContent==='处理进度');
   batches.onclick();
-  upload.onclick();
+  assert.equal(env.get('library-workspace-drawer-title').textContent,'处理进度');
+  const navigation=env.get('tab-ingest').querySelector('.library-workspace-nav');
+  const [batchTab,structuredTab]=navigation.querySelectorAll('button');
+  assert.deepEqual(navigation.querySelectorAll('button').map(button=>button.textContent),['处理批次','结构化导入']);
+  structuredTab.onclick();
+  assert.equal(env.get('library-workspace-drawer-title').textContent,'结构化记录导入');
+  batchTab.onclick();
+  assert.equal(env.get('library-workspace-drawer-title').textContent,'处理进度');
+  env.context.LibraryWorkspace.close();
+  env.context.LibraryWorkspace.open('upload',{materialCategory:'platform_rule'});
   assert.equal(env.get('library-workspace-drawer-title').textContent,'上传平台规则');
 });

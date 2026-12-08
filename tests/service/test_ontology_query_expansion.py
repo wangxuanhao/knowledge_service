@@ -58,7 +58,7 @@ def _ready_keyword_index(repo, encoder, monkeypatch):
     Only external keyword ranking is simulated. Current-generation validation,
     exact version hydration, and the ontology type channel remain unchanged.
     """
-    def selected_index(project, _schema):
+    def selected_index(project, _schema, *, allow_pending=False):
         return {'index_version': 1, 'watermark': repo.projections.project_watermark(project),
                 'catalog': default_catalog().to_dict(), 'dim': encoder.dimension,
                 'embedding_model': encoder.identity, 'search_capabilities': list(SEARCH_CAPABILITIES)}

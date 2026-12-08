@@ -7,6 +7,25 @@ import os
 from urllib.parse import urlsplit
 
 
+class ExtractionContextLimit(ValueError):
+    code = 'llm_extraction_context_limit'
+
+
+def extraction_context_limit(error):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, ExtractionContextLimit) or getattr(error, 'code', None) == 'context_length_exceeded':
+            return True
+        message = str(error).casefold()
+        if any(marker in message for marker in ('maximum context length', 'context_length_exceeded',
+                                                'context window exceeded', 'finish_reason=length',
+                                                'llm_extraction_context_limit')):
+            return True
+        error = error.__cause__
+    return False
+
+
 def completion_options(model: str) -> dict:
     if model == 'dsv4':
         return {'temperature': 0.5, 'top_p': 0.95,
@@ -41,6 +60,16 @@ class LLMConfig:
     max_tokens: int = 65536
     proxy: str | None = field(default=None, repr=False)
     expose_endpoint: bool = True
+    context_window: int | None = None
+    max_input_tokens: int | None = None
+    extraction_concurrency: int | None = None
+
+    @property
+    def input_budget(self) -> int | None:
+        caps = [value for value in (self.max_input_tokens,
+                None if self.context_window is None else self.context_window - self.max_tokens)
+                if value is not None]
+        return min(caps, default=None)
 
     @property
     def configured(self) -> bool:

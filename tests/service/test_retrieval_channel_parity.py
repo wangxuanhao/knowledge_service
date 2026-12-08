@@ -34,7 +34,7 @@ def _forbid_pg_ranking(*_args, **_kwargs):
     raise AssertionError('current retrieval must not fall back to PostgreSQL ranking')
 
 
-def _unbuilt_index(*_args):
+def _unbuilt_index(*_args, **_kwargs):
     raise RuntimeError('项目向量索引不可用: not_built')
 
 
@@ -541,3 +541,25 @@ def test_service_does_not_drop_explicit_per_kind_budgets_at_flattening(monkeypat
     assert len(result['hits']) == 150
     assert all(sum(row['kind'] == kind for row in result['hits']) == 50
                for kind in ('entity', 'relation', 'chunk'))
+
+
+def test_source_id_exclusions_use_one_database_predicate_for_many_ids(tmp_path):
+    from knowledge_service.domain.search_filter_catalog import default_catalog
+    from knowledge_service.integrations.milvus_filters import compile_filter
+    from knowledge_service.repository.core import Repository
+    from knowledge_service.repository.scoped_reads import _filter_sql
+
+    filters = {'and': [{'field': 'source_id', 'op': 'ne', 'value': value}
+                       for value in ('law-1', 'law-2')]}
+    sql, parameters = _filter_sql(filters, 'r')
+    assert 'ALL' in sql and len(parameters) == 1
+    repo = Repository(tmp_path / 'source-exclusions')
+    rows = repo._db.execute(f"""SELECT name FROM (VALUES
+        ('missing', '{{}}'), ('null', '{{"source_id": null}}'),
+        ('law', '{{"source_id": "law-2"}}'), ('rule', '{{"source_id": "rule"}}'))
+        r(name, payload) WHERE {sql} ORDER BY name""", parameters).fetchall()
+    assert [row['name'] for row in rows] == ['null', 'rule']
+    compiled = compile_filter(filters, default_catalog())
+    assert 'not in' in compiled.expr
+    assert list(compiled.filter_params.values()) == ['source_id', ['law-1', 'law-2']]
+    assert compiled.canonical_filter == filters

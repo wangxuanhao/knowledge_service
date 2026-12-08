@@ -80,7 +80,7 @@ def test_project_switch_uses_shared_notice_and_keeps_heading_in_sync(redesign_pa
     page.select_option('#project', 'p')
     assert label.inner_text() == '首个项目'
     projects[0]['name'] = '改名后的项目'
-    page.evaluate('projects()')
+    page.evaluate('projects({refresh:true})')
     assert label.inner_text() == '改名后的项目'
     page.select_option('#project', '')
     assert label.is_hidden()

@@ -75,6 +75,16 @@ def test_law_own_clause_recognizes_effective_date():
     assert resolve('第八十条　本法自2026年1月1日起施行。')['valid_from'] == '2025-12-31T16:00:00.000000Z'
 
 
+def test_version_effective_header_preserves_evidence_and_ignores_prior_versions():
+    text = ('# 特惠省钱卡自动续费服务协议\n\n版本更新日期：2024年2月21日\n\n'
+            '**版本生效日期：**2024年2月22日\n历史版本生效日期：2023年11月13日')
+    value = resolve(text)
+    assert value['valid_from'] == '2024-02-21T16:00:00.000000Z'
+    assert value['metadata']['revised_at'] == '2024-02-20T16:00:00.000000Z'
+    candidate, = field(value, 'valid_from')['candidates']
+    assert text[candidate['start_char']:candidate['end_char']] == '2024年2月22日'
+
+
 def test_latest_revision_effective_replaces_first_but_preserves_both():
     text = ('# 服务费一览表\n发布日期：2023-03-12\n生效日期：未提供\n\n'
             '4.本表于2023年3月12日00：00：00首次生效，于2026年9月23日00：00：00最新修订生效。')

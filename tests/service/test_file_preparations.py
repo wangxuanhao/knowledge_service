@@ -34,6 +34,26 @@ def ready(client,root,item):
     return value
 
 
+def test_webp_staging_checks_file_bytes_independently_of_os_mime_map(prep, monkeypatch):
+    import mimetypes
+    from PIL import Image
+
+    client, root = prep
+    image = Image.new('RGB', (16, 16), 'white')
+    valid = io.BytesIO()
+    image.save(valid, 'WEBP')
+    wrong = io.BytesIO()
+    image.save(wrong, 'JPEG')
+    mimetypes.guess_type('camera.webp')
+    monkeypatch.setitem(mimetypes.types_map, '.webp', '')
+
+    item = upload(client, root, 'camera.webp', valid.getvalue(), key='webp')
+    assert item['status'] == 'staged'
+    rejected = client.post(root+'/files', files={'file':('wrong.webp', wrong.getvalue())})
+    assert rejected.status_code == 422
+    assert rejected.json()['detail']['code'] == 'invalid_preparation_request'
+
+
 def test_single_upload_loads_session_payload_once(prep, monkeypatch):
     client, root = prep
     database = type(client.app.state.preparations.store.db)
@@ -508,6 +528,73 @@ def test_running_metadata_changes_shared_cancel_and_fenced_recovery(prep, monkey
     operations.store.acknowledge_cancel(recovered)
     assert operations.store.task(task['id'])['status']=='cancelled'
 
+def test_mixed_preparation_keeps_a_worker_for_later_builtin_formats(prep, monkeypatch):
+    from pathlib import Path
+    from pypdf import PdfWriter
+    from knowledge_service.integrations.document_parser import ParsedDocument
+    from knowledge_service.services.preparation_runner import CachedDocumentParser, PreparationRunner
+
+    client, root = prep
+    client.app.state.preparation_runner.close()
+    operations = client.app.state.preparations
+    runner = PreparationRunner(operations, limit=2)
+    release = Event()
+    office_started = Event()
+    parsed_office_names = []
+    original_parse = CachedDocumentParser.parse
+
+    def parse(parser, path, name, **kwargs):
+        if Path(name).suffix.lower() in {'.docx', '.pdf'}:
+            parsed_office_names.append(name)
+            office_started.set()
+            assert release.wait(10)
+            return ParsedDocument('Office text', {'source_format': Path(name).suffix[1:].lower()})
+        return original_parse(parser, path, name, **kwargs)
+
+    monkeypatch.setattr(CachedDocumentParser, 'parse', parse)
+
+    def future_for(item):
+        return next((future for future, task, _ in runner.active.values()
+                     if task['file_id'] == item['id']), None)
+
+    def statuses():
+        return {item['id']: item['status'] for item in client.get(root).json()['items']}
+
+    try:
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=72, height=72)
+        stream = io.BytesIO()
+        pdf.write(stream)
+        pdf.close()
+        docx = upload(client, root, 'first.DOCX', _docx_bytes(), key='slower-first')
+        pdf_item = upload(client, root, 'second.PDF', stream.getvalue(), key='slower-second')
+        markdown = upload(client, root, 'later.md', key='later-builtin')
+        for item in (docx, pdf_item, markdown):
+            response = client.post(root + '/parse', json={'item_ids': [item['id']],
+                'versions': {item['id']: item['metadata_version']}, 'idempotency_key': item['id']})
+            assert response.status_code == 202, response.text
+        runner.run_once()
+        assert office_started.wait(5)
+        markdown_worker = future_for(markdown)
+        assert markdown_worker is not None, 'built-in formats need capacity while Docling is busy'
+        markdown_worker.result(timeout=10)
+        assert statuses()[markdown['id']] == 'completed'
+        assert statuses()[pdf_item['id']] == 'queued'
+        assert parsed_office_names == ['first.DOCX']
+
+        release.set()
+        future_for(docx).result(timeout=5)
+        runner.run_once()
+        future_for(pdf_item).result(timeout=5)
+        assert statuses() == {item['id']: 'completed' for item in (docx, pdf_item, markdown)}
+        assert parsed_office_names == ['first.DOCX', 'second.PDF']
+    finally:
+        release.set()
+        for future, _, _ in list(runner.active.values()):
+            future.result(timeout=10)
+        runner.close()
+
+
 def test_partial_scope_bulk_fill_missing_and_overwrite(prep):
     client,root=prep
     item=upload(client,root)
@@ -755,6 +842,48 @@ def test_saved_publication_settings_survive_reload(prep):
     rows=operations.batches.store.list_items(item['project_id'],response.json()['batch_id'])
     assert rows['items'][0]['options']['extraction_mode']=='documents'
     assert rows['items'][0]['options']['resolve_entities'] is False
+
+@pytest.mark.parametrize(('category', 'strategy'), [('platform_rule', 'fixed'), ('regulatory', 'regulatory')])
+def test_prepared_discovery_passes_saved_context_to_the_worker_without_rechunking(prep, category, strategy):
+    client, root = prep
+    collection = root.rsplit('/', 1)[0]
+    response = client.post(collection, json={'defaults': {
+        'extraction_mode': 'documents', 'chunk_strategy': strategy, 'metadata': {'material_category': category},
+    }})
+    assert response.status_code == 201, response.text
+    root = collection + '/' + response.json()['id']
+    item = ready(client, root, upload(client, root, data='第一条 示例规则。\n\n第二条 其他要求。'.encode()))
+    result_url = root + '/items/' + item['id'] + '/result'
+    before = client.get(result_url).json()
+    if category == 'regulatory':
+        assert [chunk['metadata'].get('article_number') for chunk in before['chunks']] == ['第一条', '第二条']
+    else:
+        assert len(before['chunks']) == 1
+    settings = {'extraction_mode': 'discovery', 'extraction_context': 'adaptive',
+                'extraction_window_tokens': 18000, 'chunk_strategy': strategy, 'requested_concurrency': 1}
+    response = client.patch(root + '/settings', json={'settings': settings, 'expected_version': 0})
+    assert response.status_code == 200, response.text
+    saved = client.get(root).json()['publication_settings']
+    assert {key: saved[key] for key in settings} == settings
+    assert client.get(result_url).json()['chunk_version'] == before['chunk_version']
+    response = client.post(root + '/publish', json={'item_ids': [item['id']],
+        'versions': {item['id']: item['metadata_version']},
+        'result_versions': {item['id']: before['chunk_version']}, 'settings_version': 1,
+        'idempotency_key': 'adaptive-first-upload'})
+    assert response.status_code == 202, response.text
+    batch_id = response.json()['batch_id']
+    store = client.app.state.ingest_batches.store
+    batch = store.get_batch(item['project_id'], batch_id)
+    rows = store.list_items(item['project_id'], batch_id)
+    options = rows['items'][0]['options']
+    assert batch['settings']['requested_concurrency'] == 1
+    settings.pop('requested_concurrency')
+    for key, value in settings.items():
+        assert batch['settings'][key] == options[key] == value
+    assert options['metadata']['material_category'] == category
+    summary = store.list_items(item['project_id'], batch_id, summary_only=True)['items'][0]
+    assert summary['extraction_context'] == 'adaptive'
+
 
 def test_settings_cas_blocks_stale_publish_and_terminal_parse_requeues(prep):
     client,root=prep

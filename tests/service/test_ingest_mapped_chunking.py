@@ -123,10 +123,20 @@ def test_canonical_table_header_and_ocr_text_are_not_repeated():
 
 
 
-def test_mixed_chunk_keeps_ocr_extraction_caution(monkeypatch):
+def test_mixed_ocr_chunk_keeps_original_text_for_evidence_offsets(monkeypatch):
     from types import SimpleNamespace
+    from knowledge_service.services import ingest_checkpoints
     import knowledge_service.services.service as module
+
     seen=[]
+    prompt_versions=[]
+    fingerprint=ingest_checkpoints.checkpoint_fingerprint
+
+    def track_fingerprint(**kwargs):
+        prompt_versions.append(kwargs['prompt_version'])
+        return fingerprint(**kwargs)
+
+    monkeypatch.setattr(ingest_checkpoints,'checkpoint_fingerprint',track_fingerprint)
     monkeypatch.setattr(module,'current_llm',lambda:SimpleNamespace(model='test',base_url='test',max_tokens=1,public_identity=lambda:{}))
     context=SimpleNamespace(chunks=[{'metadata':{'source_kind':'mixed','source_kinds':['markdown','image_ocr'], 'ocr_block_ids':['box']}}],
         guard=lambda:None,file_hash='hash',ontology_fingerprint='ontology',expected_active_ontology=None,item={},
@@ -134,4 +144,5 @@ def test_mixed_chunk_keeps_ocr_extraction_caution(monkeypatch):
     extractor=SimpleNamespace(extract=lambda text,ontology:seen.append(text) or [])
     service=object.__new__(module.KnowledgeService)
     service.extract_ingest_chunk(extractor,'正文和识别文字',checkpoint_context=context)
-    assert 'OCR' in seen[0] and seen[0].endswith('正文和识别文字')
+    assert seen == ['正文和识别文字']
+    assert prompt_versions == ['semantica-v2']

@@ -11,6 +11,15 @@ _TIME = {'valid_from', 'valid_until', 'recorded_at'}
 _OPS = {'eq', 'ne', 'in', 'contains', 'gt', 'gte', 'lt', 'lte', 'exists'}
 
 
+def source_id_exclusions(children):
+    """Recognize an AND of source ID inequalities that can use one array."""
+    if len(children) > 1 and all(isinstance(child, dict) and set(child) == {'field', 'op', 'value'}
+                                and child['field'] == 'source_id' and child['op'] == 'ne'
+                                and isinstance(child['value'], str) for child in children):
+        return [child['value'] for child in children]
+    return []
+
+
 def encode_filter_json(value):
     """Encode source decimals as JSON numbers, without binary-float conversion."""
     if isinstance(value, Decimal):

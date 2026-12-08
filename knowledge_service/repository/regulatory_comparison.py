@@ -23,11 +23,51 @@ class RegulatoryComparisonStore:
 
     def _current_versions(self, project, versions):
         versions = set(versions)
+        return self._current_ids(project, versions) == versions
+
+    def _current_ids(self, project, versions):
         rows = self.db.execute("""SELECT version_id FROM record_versions
             WHERE project_id=? AND version_id=ANY(?::text[]) AND superseded_at IS NULL
               AND payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true'
             ORDER BY version_id FOR SHARE""", (project, sorted(versions))).fetchall()
-        return len(rows) == len(versions)
+        return {row['version_id'] for row in rows}
+
+    def has_numbered_articles(self, project, document):
+        return self.db.execute("""SELECT 1 FROM record_versions
+            WHERE project_id=? AND payload::jsonb->>'source_id'=? AND superseded_at IS NULL
+              AND read_kind='chunk' AND read_visible AND payload::jsonb#>>'{metadata,article_number}' <> ''
+            LIMIT 1""", (project, document)).fetchone() is not None
+
+    def regulatory_document_ids(self, project, limit=1000):
+        rows = self.db.execute("""SELECT id FROM record_versions
+            WHERE project_id=? AND read_kind='document' AND read_visible AND superseded_at IS NULL
+              AND payload::jsonb#>>'{metadata,material_category}'='regulatory'
+            ORDER BY id LIMIT ?""", (project, limit + 1)).fetchall()
+        return [row['id'] for row in rows] if len(rows) <= limit else None
+
+    def add_synchronized(self, project, pairs):
+        if not pairs:
+            return 0
+        with self._comparison_write():
+            current = self._current_ids(project, {row['version_id'] for law, rule, _ in pairs for row in (law, rule)})
+            count = 0
+            for law, rule, platform in pairs:
+                law_version, rule_version = law['version_id'], rule['version_id']
+                if law_version not in current or rule_version not in current:
+                    continue
+                saved = self.db.execute("""INSERT INTO regulatory_comparisons
+                    (project_id, id, regulation_document_id, regulation_chunk_version,
+                     rule_document_id, rule_chunk_version, platform, requirement)
+                    SELECT ?,?,?,?,?,?,?,'' WHERE NOT EXISTS (
+                        SELECT 1 FROM regulatory_comparisons existing
+                        WHERE project_id=? AND regulation_chunk_version=? AND rule_chunk_version=?
+                          AND (existing.platform=? OR existing.platform='')
+                          AND (existing.status IN ('confirmed','rejected') OR existing.requirement=''))
+                    ON CONFLICT DO NOTHING RETURNING id""",
+                    (project, str(uuid4()), law['source_id'], law_version, rule['source_id'], rule_version,
+                     platform, project, law_version, rule_version, platform)).fetchone()
+                count += int(saved is not None)
+            return count
 
     def add(self, project, regulation, platform, requirement, rules, complete):
         match_id = str(uuid4())
@@ -61,11 +101,20 @@ class RegulatoryComparisonStore:
                 self.add(project, regulation, platform, requirement, [rule], complete)
         return True
 
-    def link(self, project, regulation, rule, platform, reason, actor):
+    def _manual_platform(self, project, versions, platform, inferred_platform):
+        if platform or not inferred_platform:
+            return platform
+        existing = self.db.execute("""SELECT 1 FROM regulatory_comparisons
+            WHERE project_id=? AND regulation_chunk_version=? AND rule_chunk_version=?
+              AND platform='' AND requirement=''""", (project, *versions)).fetchone()
+        return '' if existing else inferred_platform
+
+    def link(self, project, regulation, rule, platform, reason, actor, *, inferred_platform=''):
         versions = (regulation['version_id'], rule['version_id'])
         with self._comparison_write():
             if versions[0] == versions[1] or not self._current_versions(project, versions):
                 return False
+            platform = self._manual_platform(project, versions, platform, inferred_platform)
             saved = self.db.execute(
                 """INSERT INTO regulatory_comparisons AS comparison
                    (project_id, id, regulation_document_id, regulation_chunk_version,
@@ -136,8 +185,12 @@ class RegulatoryComparisonStore:
                 AND version.payload::jsonb#>>'{metadata,source_document_version_id}'=?)""")
             params.append(source_version)
         if status == 'pending':
-            filters.append("""((comparison.status='pending' AND scope_review.id IS NULL)
-                OR scope_review.payload::jsonb->>'status'='needs_review')""")
+            filters.append("""((comparison.status='pending' AND scope_review.id IS NULL
+                AND EXISTS (SELECT 1 FROM record_versions law WHERE law.project_id=comparison.project_id
+                     AND law.version_id=comparison.regulation_chunk_version AND law.superseded_at IS NULL AND law.read_visible)
+                AND EXISTS (SELECT 1 FROM record_versions rule WHERE rule.project_id=comparison.project_id
+                     AND rule.version_id=comparison.rule_chunk_version AND rule.superseded_at IS NULL AND rule.read_visible))
+                OR (comparison.status<>'rejected' AND scope_review.payload::jsonb->>'status'='needs_review'))""")
         elif status is not None:
             filters.append('comparison.status=?')
             params.append(status)
@@ -194,3 +247,64 @@ class RegulatoryComparisonStore:
             (status, reason, actor, project, identifier, status),
         ).fetchone()
         return row is not None
+
+    def confirm_selected(self, project, identifiers, actor):
+        with self._comparison_write():
+            rows = self.db.execute("""SELECT comparison.id, comparison.regulation_chunk_version,
+                    comparison.rule_chunk_version
+                FROM regulatory_comparisons comparison
+                JOIN record_versions law ON law.project_id=comparison.project_id
+                    AND law.version_id=comparison.regulation_chunk_version AND law.read_visible
+                JOIN record_versions rule ON rule.project_id=comparison.project_id
+                    AND rule.version_id=comparison.rule_chunk_version AND rule.read_visible
+                WHERE comparison.project_id=? AND comparison.id=ANY(?::text[]) AND comparison.status='pending'
+                  AND NOT EXISTS (SELECT 1 FROM artifacts review
+                      WHERE review.project_id=comparison.project_id AND review.kind='regulatory_comparison_scope_review'
+                        AND review.id=? || comparison.project_id || ':' || comparison.id)
+                ORDER BY comparison.id FOR UPDATE OF comparison""",
+                (project, identifiers, COMPARISON_REVIEW_PREFIX)).fetchall()
+            if not rows:
+                return set()
+            fields = ('regulation_chunk_version', 'rule_chunk_version')
+            current = self._current_ids(project, {row[field] for row in rows for field in fields})
+            eligible = [row['id'] for row in rows if all(row[field] in current for field in fields)]
+            if not eligible:
+                return set()
+            confirmed = self.db.execute("""UPDATE regulatory_comparisons
+                SET status='confirmed', reason='批量确认关联', reviewed_by=?, reviewed_at=now()
+                WHERE project_id=? AND id=ANY(?::text[]) RETURNING id""",
+                (actor, project, eligible)).fetchall()
+            return {row['id'] for row in confirmed}
+
+    def revoke(self, project, identifier, reason, actor):
+        with self._comparison_write():
+            row = self.db.execute("""SELECT reason,reviewed_by,reviewed_at FROM regulatory_comparisons
+                WHERE project_id=? AND id=? AND status='confirmed' FOR UPDATE""", (project, identifier)).fetchone()
+            if row is None:
+                return False
+            updated = self.db.execute("""UPDATE regulatory_comparisons
+                SET status='rejected', reason=?, reviewed_by=?, reviewed_at=now()
+                WHERE project_id=? AND id=? RETURNING reviewed_at""", (reason, actor, project, identifier)).fetchone()
+            self.repository.save_artifact('regulatory_comparison_revocation', {
+                'id': 'comparison-revocation:' + identifier, 'project_id': project, 'comparison_id': identifier,
+                'previous': dict(row), 'reason': reason, 'actor': actor, 'recorded_at': updated['reviewed_at'],
+            })
+            return True
+
+    def replace(self, project, identifier, regulation, rule, platform, reason, actor, *, inferred_platform=''):
+        versions = regulation['version_id'], rule['version_id']
+        with self._comparison_write():
+            platform = self._manual_platform(project, versions, platform, inferred_platform)
+            rows = self.db.execute("""SELECT id, status, regulation_chunk_version, rule_chunk_version
+                FROM regulatory_comparisons WHERE project_id=? AND (id=? OR (
+                    regulation_chunk_version=? AND rule_chunk_version=? AND platform=? AND requirement=''))
+                ORDER BY id FOR UPDATE""", (project, identifier, *versions, platform)).fetchall()
+            original = next((row for row in rows if row['id'] == identifier), None)
+            if (original is None or original['status'] != 'confirmed' or
+                    (original['regulation_chunk_version'], original['rule_chunk_version']) == versions):
+                return False
+            if not self.link(project, regulation, rule, platform, reason, actor):
+                return False
+            if not self.revoke(project, identifier, reason, actor):
+                raise RuntimeError('原关联状态已变化，更正未保存。')
+            return True

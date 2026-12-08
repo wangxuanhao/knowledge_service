@@ -163,10 +163,12 @@ def test_search_keeps_confirmed_history_during_an_unacknowledged_write(tmp_path)
 
     def search():
         engine = RetrievalEngine(repo, Encoder(), native, projection_schema_versions={'milvus': 3})
-        return {hit['id'] for hit in engine.search(project, 'material', retrieval_mode='keyword',
-                                                  content_channels=['chunk'])['hits']}
+        result = engine.search(project, 'material', retrieval_mode='keyword', content_channels=['chunk'])
+        return {hit['id'] for hit in result['hits']}, result
 
-    assert search() == {'stable'}
+    hits, result = search()
+    assert hits == {'stable'}
+    assert result['complete'] is False and result['incomplete_reason'] == 'index_catching_up'
     status = ApplicationData(repo).projection_status(project, sync, include_counts=False)
     assert status['state'] == 'building' and status['searchable'] is True
     index = repo.projections.published_search_index(project, 3)
@@ -174,9 +176,11 @@ def test_search_keeps_confirmed_history_during_an_unacknowledged_write(tmp_path)
     assert repo.projections.confirm_published_search_rows(project, 3, index,
         [existing, {**existing, 'vector_id': 'unconfirmed-window'}], require_vector=True) == [existing]
     sync._apply_milvus_claimed(adapter, project, claimed)
-    assert search() == {'stable'}
+    assert search()[0] == {'stable'}
     repo.projections.ack_contiguous(claimed, 3)
-    assert search() == {'stable', 'replaced', 'new'}
+    hits, result = search()
+    assert hits == {'stable', 'replaced', 'new'}
+    assert result['complete'] is True
 
     original_search = native.search
 
@@ -188,7 +192,11 @@ def test_search_keeps_confirmed_history_during_an_unacknowledged_write(tmp_path)
         return results
 
     native.search = queue_change_during_search
-    assert search() == {'replaced', 'new'}
+    hits, result = search()
+    assert hits == {'replaced', 'new'}
+    assert result['complete'] is False and result['incomplete_reason'] == 'index_catching_up'
+    assert result['index_coverage'] == {'applied_seq': claimed.to_seq,
+                                        'watermark': repo.projections.project_watermark(project)}
 
     visible_during_build = set()
 

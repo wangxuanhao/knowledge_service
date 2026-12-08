@@ -22,6 +22,7 @@ from ..domain.applicability import (
     dimension_mode, dimension_values, matches_applicability,
     normalize_applicability,
 )
+from ..domain.formal_facts import SOURCE_METADATA
 from .ontology import Ontology, UnknownOntologyTerm, match_query_expansion
 from .retrieval import RetrievalEngine
 from . import structure_pending
@@ -34,6 +35,39 @@ from .api_workflows import ApplicationData
 SYSTEM = {'project_id', 'version', 'version_id', 'recorded_at', 'superseded_at', 'embedding', 'embedding_model'}
 
 LOG = logging.getLogger('knowledge_service.service')
+
+
+def _write_record(raw):
+    row = RecordWrite.model_validate(raw).model_dump(exclude_none=True)
+    row['metadata'].pop('_manual_actor', None)
+    row.setdefault('id', str(uuid4()))
+    return row
+
+
+def _normalize_write_interval(row):
+    for key in ('valid_from', 'valid_until'):
+        row[key] = normalize_time(row.get(key))
+    if row['valid_from'] and row['valid_until'] and row['valid_from'] >= row['valid_until']:
+        raise ValueError('业务时间区间必须具有正时长')
+
+
+def _attach_write_source(row, source, *, inherit_metadata=True):
+    if inherit_metadata:
+        metadata = deepcopy({key: value for key, value in source.get('metadata', {}).items()
+                             if key not in ('review_candidates', 'discovery_candidates')})
+        row['metadata'] = {**metadata, **row['metadata']}
+    row['metadata']['source_version_id'] = source.get('version_id')
+
+
+def _is_unanchored_ledger_record(record):
+    if (not isinstance(record, dict) or record.get('kind') not in structure_pending.KNOWLEDGE_KINDS
+            or record.get('source_id') or record.get('properties')):
+        return False
+    metadata = record.get('metadata', {})
+    return (isinstance(metadata, dict) and not SOURCE_METADATA.intersection(metadata)
+            and all(isinstance(key, str) and (not key.startswith('_') or key == '_manual_actor')
+                    for key in metadata))
+
 
 # 源码文件指纹缓存：checkpoint 指纹在每片抽取时都要参与计算，但源码文件在
 # 进程生命周期内不会变。原先每片都 read_bytes 三个整文件并 sha256，切片越多
@@ -147,9 +181,11 @@ class KnowledgeService:
         from ..integrations.semantica_adapter import snapshot
         return snapshot(rows, valid_at)
 
-    def embedding_for(self, project_id, *, pending=False, document=False):
+    def embedding_for(self, project_id, *, pending=False, document=False, allow_fallback=True):
         models = getattr(self, 'embedding_models', None)
         if models is not None:
+            if not allow_fallback:
+                return models.resolve(project_id, pending=pending, document=document, allow_fallback=False)[1]
             return models.encoder(project_id, pending=pending, document=document)
         return getattr(self, 'document_encoder', None) if document else self.encoder
 
@@ -303,9 +339,13 @@ class KnowledgeService:
               assertion_decisions=None, resolution_reviews=None, ledger=None,
               resolution_decisions=None,suppress_auto_assertions=False, recorded_at=None,
               defer_milvus_sync=False, operation_context=None,conflict_actions=None,quarantine_conflicts=None,
-              manual_actor=None):
+              manual_actor=None, *, _document_plan=None):
         event(f'等待写入锁 · 待写记录 {len(records)}', 85)
         with self.lock:
+            if _document_plan is not None:
+                event(f'{self.repository.backend_label} 原子落库 · 开始',97)
+                result = self.repository.execute_formal_write(_document_plan)
+                return self._written_records(project_id, result, defer_milvus_sync)
             event('校验知识结构、来源与关系端点 · 开始')
             self.repository.get_project(project_id)
             from .formal_writes import FormalFactWriter, unchanged_source_attachment
@@ -327,28 +367,38 @@ class KnowledgeService:
             prepared = []
             planning_snapshot = None
             if (operation == 'extract' and completion and expected_versions is not None
-                    and not (revision or assertions or pending_assertions or assertion_decisions
+                    and not (revision or assertions or assertion_decisions
                              or resolution_reviews or resolution_decisions or ledger
                              or conflict_actions or quarantine_conflicts)):
                 planning_snapshot = self.repository._document_completion_snapshot(
-                    project_id, completion[0], records)
+                    project_id, completion[0], records, pending_assertions or ())
+            ledger_snapshot = getattr(self.repository, 'ledger_write_snapshot', None)
+            if (operation == 'manual_write' and records and callable(ledger_snapshot)
+                    and expected_versions is None and recorded_at is None and operation_context is None
+                    and relation_constraint_mode == shacl_mode == 'strict' and shacl_review_out is None
+                    and not (completion or assertions or pending_assertions or assertion_decisions
+                             or resolution_reviews or ledger or resolution_decisions or conflict_actions
+                             or suppress_auto_assertions or quarantine_conflicts)
+                    and all(_is_unanchored_ledger_record(row) for row in records)):
+                # Assign new record IDs before planning so the snapshot can
+                # detect collisions with documents as well as knowledge.
+                records = [row if row.get('id') is not None else {**row, 'id': str(uuid4())}
+                           for row in records]
+                record_ids = sorted({row[key] for row in records for key in ('id', 'subject_id', 'object_id')
+                                     if isinstance(row.get(key), str) and row[key]})
+                planning_snapshot = ledger_snapshot(project_id, record_ids)
             if planning_snapshot is None:
                 planning_snapshot = self.repository.formal_write_snapshot(project_id)
             current = {r['id']: r for r in planning_snapshot['records']}
             ids = set()
             for raw in records:
-                row = RecordWrite.model_validate(raw).model_dump(exclude_none=True)
-                row['metadata'].pop('_manual_actor', None)
-                row.setdefault('id', str(uuid4()))
+                row = _write_record(raw)
                 if row['id'] in ids:
                     raise ValueError('批次中存在重复 ID')
                 ids.add(row['id'])
                 if not revision and expected_versions is None and row['id'] in current:
                     raise ValueError('版本冲突：请使用修订接口处理已有记录')
-                for key in ('valid_from', 'valid_until'):
-                    row[key] = normalize_time(row.get(key))
-                if row['valid_from'] and row['valid_until'] and row['valid_from'] >= row['valid_until']:
-                    raise ValueError('业务时间区间必须具有正时长')
+                _normalize_write_interval(row)
                 saved = current.get(row['id'])
                 is_new = saved is None
                 if (operation == 'manual_write' and row['kind'] in {'entity', 'relation', 'attribute'}
@@ -423,11 +473,7 @@ class KnowledgeService:
                     attaching = (operation == 'manual_write'
                                  and (revision or (row['id'] in (expected_versions or {})))
                                  and unchanged_source_attachment(row, current.get(row['id'])))
-                    if not attaching:
-                        source_metadata = deepcopy({k:v for k,v in source.get('metadata', {}).items()
-                                                    if k not in ('review_candidates','discovery_candidates')})
-                        row['metadata'] = {**source_metadata, **row['metadata']}
-                    row['metadata']['source_version_id'] = source.get('version_id')
+                    _attach_write_source(row, source, inherit_metadata=not attaching)
             # 用预计写入后的图检查关系和属性依赖。这样同一批中新建的实体可以被引用，已有实体的类型变化也会触发相邻事实校验。
             endpoint_ontologies={}
             for row in prospective.values():
@@ -552,21 +598,50 @@ class KnowledgeService:
                  'conflict_actions':conflict_actions or [], 'manual_actor':manual_actor,
                  'suppress_auto_assertions': suppress_auto_assertions}, recorded_at=recorded_at,
                 operation_context=operation_context, snapshot=planning_snapshot)
-            accepted = result['accepted_records']
-            # C1：写回执直接带上「结构待定」推导态，调用方（页面/脚本）当场就知道
-            # "这一条是收下了、但不是正式知识"，不必再查一次或自己猜。
-            self.annotate_structure_pending(project_id, accepted)
-            # 正式事实先由 PostgreSQL 提交，外部索引随后同步。多条导入或治理操作可以延迟通知，将更新交给统一的后台投影处理。
-            if not defer_milvus_sync:
-                self._drain_projections(project_id)
-            if defer_milvus_sync:
-                sync_note = '，外部投影已进入持久队列'
-            elif self.projection_drain is None:
-                sync_note = '（外部投影已进入持久队列，未配置即时投递）'
-            else:
-                sync_note = '并触发外部投影队列投递'
-            LOG.info('写入完成：%d 条记录落库%s', len(accepted), sync_note)
-            return accepted
+            return self._written_records(project_id, result, defer_milvus_sync)
+
+    def _written_records(self, project_id, result, defer_milvus_sync):
+        accepted = result['accepted_records']
+        self.annotate_structure_pending(project_id, accepted)
+        if defer_milvus_sync:
+            sync_note = '，外部投影已进入持久队列'
+        else:
+            self._drain_projections(project_id)
+            sync_note = ('（外部投影已进入持久队列，未配置即时投递）' if self.projection_drain is None
+                         else '并触发外部投影队列投递')
+        LOG.info('写入完成：%d 条记录落库%s', len(accepted), sync_note)
+        return accepted
+
+    def _prepare_new_document_completion(self, project_id, document, chunks, receipt, operation_context):
+        """Build a plan for fresh, unbound chunks before the publication transaction."""
+        from .formal_writes import FormalFactWriter
+
+        with self.repository.independent_read_view() as reader:
+            if reader is self.repository:
+                return None
+            snapshot = reader._document_completion_snapshot(project_id, document, chunks)
+        if not snapshot or len(snapshot['records']) != 1:
+            return None
+        source, = snapshot['records']
+        if (source['version_id'] != receipt['version_id']
+                or source.get('metadata', {}).get('_deleted')
+                or any(row.get('metadata', {}).get('_quarantined') for row in chunks)):
+            return None
+
+        expected = {row['id']: 0 for row in chunks}
+        if len(expected) != len(chunks):
+            raise ValueError('批次中存在重复 ID')
+        expected[document['id']] = receipt['version']
+        prepared = []
+        for raw in chunks:
+            row = _write_record(raw)
+            _normalize_write_interval(row)
+            if not row['metadata'].get('_deleted'):
+                _attach_write_source(row, source)
+            prepared.append(row)
+        return FormalFactWriter(self.repository).prepare(
+            'extract', project_id, [], expected, {'records': prepared, 'completion': (document, receipt['version'])},
+            operation_context=operation_context, snapshot=snapshot)
 
     def _drain_projections(self, project_id):
         """Nudge the leased outbox worker after commit without bypassing it."""
@@ -729,7 +804,7 @@ class KnowledgeService:
         return expand_entity_query(index, query, entities)
 
     @project_operation(LOG, '检索知识')
-    def search(self, project_id, request):
+    def search(self, project_id, request, *, include_presentation=True, query_embedding=None, native_batch=None):
         scope = dict(request)
         # Query words express relevance. Only explicit metadata controls scope.
         applicability = normalize_applicability(request.get('applicability'), query=True)
@@ -756,18 +831,21 @@ class KnowledgeService:
         per_platform_k = max(1, min(20, request.get('k_per_platform', 5)))
         # 同一请求可能按平台和内容类型发起多路检索，共用查询向量可避免重复编码。
         query_vector_cache = {'lock': threading.Lock()}
+        if query_embedding is not None and query_embedding[0] == encoder.identity:
+            query_vector_cache['vectors'] = {request['query']: query_embedding[1]}
 
         def retrieve(group_scope, platform_match=None, query_platform=None,
                      source_scope=None, group_k=None):
             limit = request.get('k', 10) if group_k is None else group_k
-            result = engine.search(
-                project_id, request['query'],
-                retrieval_mode=request.get('retrieval_mode', 'hybrid'),
-                scope=group_scope, content_channels=scope['kinds'], k=limit,
-                content_k={kind: (quotas[kind] if group_k is None else min(quotas[kind], group_k))
-                           for kind in scope['kinds'] if kind in quotas},
-                platform_match=platform_match,
-                query_vector_cache=query_vector_cache)
+            with native_batch.activate() if native_batch is not None else nullcontext():
+                result = engine.search(
+                    project_id, request['query'],
+                    retrieval_mode=request.get('retrieval_mode', 'hybrid'),
+                    scope=group_scope, content_channels=scope['kinds'], k=limit,
+                    content_k={kind: (quotas[kind] if group_k is None else min(quotas[kind], group_k))
+                               for kind in scope['kinds'] if kind in quotas},
+                    platform_match=platform_match,
+                    query_vector_cache=query_vector_cache)
             if source_scope:
                 result['hits'] = [{**row, 'query_platform': query_platform,
                                    'source_scope': source_scope}
@@ -890,6 +968,12 @@ class KnowledgeService:
             'retrieval_errors': grouped_errors,
             'complete': all(group['complete'] for group in groups),
         }
+        pending_coverage = [item[2]['index_coverage'] for item in group_results
+                            if item[2].get('index_pending')]
+        if pending_coverage:
+            # Report the least-covered selected snapshot if the index advanced between group reads.
+            result['index_pending'] = True
+            result['index_coverage'] = max(pending_coverage, key=lambda item: item['watermark'] - item['applied_seq'])
         partial = [{'platform': group['platform'], 'source_scope': group['source_scope'],
                     'reason': group.get('incomplete_reason') or 'authority_refill_budget'}
                    for group in groups if not group['complete']]
@@ -902,6 +986,8 @@ class KnowledgeService:
         LOG.debug('检索排序完成 · 后端=%s 命中数=%d',
                   result.get('_backend'),
                   len(result.get('hits', ())))
+        if not include_presentation:
+            return result
         labels=(self.ontology_labels(project_id)
                 if request.get('ontology_context', True) is not False else {})
         result['hits']=[{**row,'type_label':labels.get(row.get('type',''),row.get('type',''))}
@@ -968,17 +1054,26 @@ class KnowledgeService:
 
     # 分块抽取给出单片结果，跨片融合、范围校验和正式写入在后续文档阶段处理。
     def extract_ingest_chunk(self, extractor, text, *, ontology=None, discovery_options=None,
-                             checkpoint_context=None, ordinal=0, settings=None):
+                             checkpoint_context=None, ordinal=0, settings=None, window=None):
         """Persist raw extraction before ID remapping, reconciliation and formal writes."""
         from .ingest_checkpoints import checkpoint_fingerprint
-        metadata = checkpoint_context.chunks[ordinal].get('metadata', {}) if checkpoint_context else {}
+        from ..core.llm_config import ExtractionContextLimit
+        metadata = ({'bounds': window['bounds'], 'model_input_budget': current_llm().input_budget,
+                     'references_sha256': hashlib.sha256(repr(window.get('references', ())).encode()).hexdigest(),
+                     'discovery_context_version': 2} if window else
+                    checkpoint_context.chunks[ordinal].get('metadata', {}) if checkpoint_context else {})
         has_ocr = metadata.get('source_kind') == 'image_ocr' or metadata.get('ocr_block_ids')
         def extract():
-            semaphore=getattr(self,'llm_semaphore',nullcontext())
-            with semaphore:
+            slot = getattr(self, 'llm_extraction_slot', None)
+            with (slot(current_llm()) if slot else nullcontext()):
                 if checkpoint_context:checkpoint_context.guard()
-                records=(extractor.discover(text,**discovery_options) if discovery_options is not None
-                         else extractor.extract(text,ontology))
+                try:
+                    records=(extractor.discover(text,**discovery_options) if discovery_options is not None
+                             else extractor.extract(text,ontology))
+                except ExtractionContextLimit:
+                    if window and window['can_split']:
+                        return {'split_required': True}
+                    raise
             return {'records':deepcopy(records),
                     'llm':current_llm().public_identity(),
                     'review_candidates':deepcopy(getattr(extractor,'review_candidates',[])),
@@ -997,8 +1092,11 @@ class KnowledgeService:
                 chunk_version=_source_file_fingerprint(
                     __import__('pathlib').Path(__file__).resolve().parent/'chunking.py'),
                 max_tokens=str(current_llm().max_tokens),active_ontology=checkpoint_context.expected_active_ontology,
-                chunk_metadata=checkpoint_context.chunks[ordinal].get('metadata',{}),document_generation=checkpoint_context.item.get('document_generation',0),settings=settings)
-            result=checkpoint_context.execute(ordinal,fingerprint,extract)
+                chunk_metadata=metadata,document_generation=checkpoint_context.item.get('document_generation',0),settings=settings)
+            result = (checkpoint_context.execute(ordinal, fingerprint, extract, window=window) if window else
+                      checkpoint_context.execute(ordinal, fingerprint, extract))
+        if result.get('split_required'):
+            return None
         extractor.review_candidates=deepcopy(result['review_candidates'])
         extractor.extraction_diagnostics=deepcopy(result['diagnostics'])
         return result['records']
@@ -1219,9 +1317,9 @@ class KnowledgeService:
                                                'degraded': slice_receipt['degraded'],
                                                'fallback': slice_receipt.get('fallback'),
                                            }}
-                        if row['kind'] == 'attribute':
-                            # A literal is not necessarily at the start of the chunk (nor
-                            # is the display text necessarily the extracted quotation).
+                        if row['kind'] == 'attribute' or (
+                                row['kind'] == 'relation' and row['metadata'].get('evidence_status') == 'exact'):
+                            # Locate the quotation itself in the source before storing its offsets.
                             meta = row['metadata']
                             quote = (meta.get('attribute_evidence') or meta.get('passage')
                                      or meta.get('evidence') or row.get('text'))
@@ -1265,41 +1363,116 @@ class KnowledgeService:
                 event('开放本体发现已启用 · 候选不会直接进入正式图谱',15)
                 discovery_source_hash = hashlib.sha256(request['text'].encode('utf-8')).hexdigest()
                 time_evidence = temporal_evidence_text(request['text'], request.get('_document_temporal_exclusions', ()))
-                for index,chunk in enumerate(chunk_records):
-                    with stage(f"开放发现片段 {index+1}/{len(chunks)} · 位置 {chunk['metadata']['start_char']}–{chunk['metadata']['end_char']}",15+int(60*index/len(chunks))):
+                adaptive = request.get('extraction_context') == 'adaptive'
+                discovery_settings = {k: v for k, v in request.items()
+                                      if not k.startswith('_') and k not in ('title', 'text', 'metadata',
+                                                                              'extraction_context', 'extraction_window_tokens')}
+                discovery_settings['baseline'] = baseline_version['id'] if baseline_version else None
+
+                def discover_input(text, bounds, ordinal, index, total, window=None):
+                    with stage(f"开放发现范围 {index+1}/{total} · 位置 {bounds[0]}–{bounds[1]}",15+int(60*index/total)):
                         detailed_iris = set()
                         if baseline_version is not None:
                             slice_receipt = slice_selector.select_terms(
-                                chunk['text'], baseline_ontology, ontology_id=baseline_version['id'])
+                                text, baseline_ontology, ontology_id=baseline_version['id'])
                             detailed_iris = {item['term_iri'] for item in slice_receipt['terms']}
-                        candidates=self.extract_ingest_chunk(extractor,chunk['text'],discovery_options={
+                        options = {
                             'include_attributes':request.get('extract_attributes',False),
                             'reserved_class_names':baseline_class_names,
-                            'ontology_summary':baseline_summary,'detailed_iris':detailed_iris},checkpoint_context=checkpoint_context,
-                            ordinal=index,settings={**{k:v for k,v in request.items() if not k.startswith('_') and k not in ('title','text','metadata')},
-                                'baseline':baseline_version['id'] if baseline_version else None})
-                    processed_chunks += 1
-                    id_map={item['id']:f"{chunk['id']}:discovery:{item['id']}" for item in candidates}
+                            'ontology_summary':baseline_summary,'detailed_iris':detailed_iris}
+                        if window:
+                            options['contextual'] = True
+                            if window.get('references'):
+                                options['reference_context'] = window['references']
+                        parameters = {'window': window} if window else {}
+                        return self.extract_ingest_chunk(extractor,text,discovery_options=options,
+                            checkpoint_context=checkpoint_context,ordinal=ordinal,settings=discovery_settings,**parameters)
+
+                if adaptive:
+                    from .discovery_context import (EvidenceIndex, RegulatoryReferences, adaptive_windows,
+                                                    TokenizerUnavailable, bind_candidates, plan_token_windows,
+                                                    plan_windows, vllm_token_count, window_budget)
+                    from ..core.llm_config import ExtractionContextLimit
+                    text = request['text']
+                    input_budget = current_llm().input_budget
+                    if input_budget is not None and input_budget < 4096:
+                        raise ExtractionContextLimit('抽取模型的输入空间不足以容纳提示和正文')
+                    budget = window_budget(input_budget, request.get('extraction_window_tokens'))
+                    discovery_settings['extraction_window_budget'] = budget
+                    if request.get('_model_token_windows') and len(text.encode())>budget:
+                        config = current_llm()
+
+                        def count_tokens(value):
+                            return vllm_token_count(config, value)
+
+                        def build_window_plan():
+                            try:
+                                return {'unit':'tokens','windows':plan_token_windows(text,chunk_records,budget,count_tokens)}
+                            except TokenizerUnavailable:
+                                return {'unit':'utf8_bytes','windows':plan_windows(text,chunk_records,budget)}
+
+                        plan=checkpoint_context.discovery_window_plan(discovery_source_hash,budget,build_window_plan)
+                        windows=plan['windows']
+                        if plan['unit']=='tokens':
+                            discovery_settings['extraction_window_unit']='tokens'
+                    else:
+                        windows=plan_windows(text,chunk_records,budget)
+                    evidence = EvidenceIndex(text, chunk_records)
+                    references = (RegulatoryReferences(text, chunk_records)
+                                  if request.get('chunk_strategy') == 'regulatory' else None)
+                    anchors = {chunk['id']: chunk['metadata'] for chunk in chunk_records}
+                    ends = iter(sorted(value['end_char'] for value in anchors.values()))
+                    next_end = next(ends, None)
+
+                    def run_window(start, end, ordinal, root, total, can_split, tail):
+                        window = {'bounds': (start, end), 'text': text[start:end], 'root': root,
+                                  'total': total, 'can_split': can_split, 'tail': tail}
+                        if references:
+                            window['references'] = references.outside((start, end), min(2048, budget // 5))
+                        return discover_input(window['text'], window['bounds'], ordinal, root, total, window)
+
+                    inputs = ((None, bounds, bind_candidates(candidates, evidence, bounds, receipt['version_id']))
+                              for bounds, candidates in adaptive_windows(text, windows, run_window))
+                else:
+                    inputs = ((chunk, bounds, discover_input(chunk['text'], bounds, index, index, len(chunk_records)))
+                              for index, chunk in enumerate(chunk_records)
+                              for bounds in [(chunk['metadata']['start_char'], chunk['metadata']['end_char'])])
+
+                emitted = set()
+                for chunk,bounds,candidates in inputs:
+                    if adaptive:
+                        while next_end is not None and next_end <= bounds[1]:
+                            processed_chunks += 1
+                            next_end = next(ends, None)
+                    else:
+                        processed_chunks += 1
+                    id_map = {} if adaptive else {item['id']:f"{chunk['id']}:discovery:{item['id']}" for item in candidates}
                     for item in candidates:
+                        if adaptive and item['id'] in emitted:
+                            continue
+                        emitted.add(item['id'])
                         item_metadata = dict(item.get('metadata') or {})
                         item_metadata.pop('effective_time_source', None)
+                        anchor = anchors.get(item.get('chunk_id')) if adaptive else chunk['metadata']
                         fact_start = discovery_effective_start(item_metadata, time_evidence,
-                            chunk['metadata']['start_char'], chunk['metadata']['end_char'])
+                            anchor['start_char'], anchor['end_char']) if anchor else None
                         if fact_start and request['valid_until'] and fact_start >= request['valid_until']:
                             fact_start = None
                         if fact_start:
                             item_metadata.update(valid_from=fact_start, effective_time_source='extracted')
-                        item_evidence=(item.get('attribute_evidence') or item.get('evidence') or
-                            chunk['text'])
-                        local_offset=chunk['text'].find(item_evidence)
-                        item_start=(chunk['metadata']['start_char']+local_offset
-                            if local_offset>=0 else chunk['metadata']['start_char'])
-                        item_end=(item_start+len(item_evidence)
-                            if local_offset>=0 else chunk['metadata']['end_char'])
-                        item={**item,'id':id_map[item['id']], 'chunk_id':chunk['id'],
+                        if not adaptive:
+                            quote = item.get('attribute_evidence') or item.get('evidence') or chunk['text']
+                            offset = chunk['text'].find(quote)
+                            start = bounds[0] + offset if offset >= 0 else bounds[0]
+                            end = start + len(quote) if offset >= 0 else bounds[1]
+                            item = {**item, 'id': id_map[item['id']], 'chunk_id': chunk['id'],
+                                    'start_char': start, 'end_char': end, 'evidence': quote}
+                            for key in ('subject_id', 'object_id', 'entity_id'):
+                                if item.get(key) in id_map:
+                                    item[key] = id_map[item[key]]
+                        item={**item,
                             'source_version_id':receipt['version_id'],'source_hash':discovery_source_hash,
-                            'start_char':item_start,'end_char':item_end,
-                            'evidence':item_evidence,'status':'pending','created_at':utc_now(),
+                            'status':'pending','created_at':utc_now(),
                             'applicability':metadata['applicability'],
                             'published_at':metadata.get('published_at'),
                             'effective_time_source':'extracted' if fact_start else metadata['effective_time_source'],
@@ -1307,10 +1480,8 @@ class KnowledgeService:
                             'valid_until':request.get('valid_until')}
                         if item_metadata or 'metadata' in item:
                             item['metadata'] = item_metadata
-                        for key in ('subject_id','object_id','entity_id'):
-                            if item.get(key) in id_map:item[key]=id_map[item[key]]
                         discovery_candidates.append(item)
-                    event(f"开放发现片段 {index+1}/{len(chunks)} 结果 · 实体 {sum(x['kind']=='entity' for x in candidates)} · 关系 {sum(x['kind']=='relation' for x in candidates)} · 属性 {sum(x['kind']=='attribute' for x in candidates)}")
+                    event(f"开放发现范围 {bounds[0]}–{bounds[1]} · 实体 {sum(x['kind']=='entity' for x in candidates)} · 关系 {sum(x['kind']=='relation' for x in candidates)} · 属性 {sum(x['kind']=='attribute' for x in candidates)}")
             keep_parsed_chunks = False
             extracted_at = utc_now()
             extracted_source_hash = hashlib.sha256(request['text'].encode('utf-8')).hexdigest()
@@ -1354,6 +1525,11 @@ class KnowledgeService:
                     'chunk_id':candidate.get('chunk_id'),'source_hash':candidate.get('source_hash'),
                     'start_char':start,'end_char':end,'quote':candidate.get('evidence'),
                     'payload':candidate,'actor':'extractor'})
+            document_plan = None
+            if (extraction_mode == 'documents' and not metadata.get('reprocessing')
+                    and not (derived or pending_assertions or request.get('_resolution_reviews'))):
+                document_plan = self._prepare_new_document_completion(
+                    project_id, document, chunk_records, receipt, operation_context)
             event('抽取阶段结束；等待融合／写入锁',78)
             should_reconcile = extraction_mode == 'ontology' and request.get('resolve_entities', True)
             if checkpoint_context:
@@ -1386,6 +1562,8 @@ class KnowledgeService:
                         retired_chunks.append(tombstone)
                     # An ID absent from live chunks may have a historical tombstone.
                     existing_chunks.update(self.repository.latest_record_revision_numbers(project_id, unseen_ids))
+                if document_plan is not None and (retired_chunks or any(existing_chunks.values())):
+                    document_plan = None
                 from ..domain.entity_identity import IdentityResolutionStale
                 original_derived=deepcopy(derived)
                 original_reviews=deepcopy(request.get('_resolution_reviews',[]))
@@ -1413,7 +1591,8 @@ class KnowledgeService:
                                 relation_constraint_mode=request.get('relation_constraint_mode','review'),
                                 shacl_mode='review',shacl_review_out=shacl_reviews,operation='extract',
                                 resolution_reviews=request.get('_resolution_reviews',[]),pending_assertions=pending_assertions,
-                                operation_context=operation_context,defer_milvus_sync=True)
+                                operation_context=operation_context,defer_milvus_sync=True,
+                                _document_plan=document_plan)
                             completed=committed[0]
                             saved=[row for row in committed[1:] if not row.get('metadata',{}).get('_deleted')]
                             chunks_by_id={row['id']:row for row in saved if row['kind']=='chunk'}

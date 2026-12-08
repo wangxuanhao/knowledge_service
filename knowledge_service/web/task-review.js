@@ -8,16 +8,24 @@
   const safeLabel=type=>typeof labelOf==='function'?labelOf(type):safeTerm(type);
   const ontoName=t=>t.label_zh||((t.label&&t.label!==t.name)?t.label:'')||t.description||t.name||'';
   const typeHint=type=>{const primary=safeLabel(type),local=safeTerm(type);return primary===local?esc(primary):`${esc(primary)} <span class="subtle">${esc(local)}</span>`;};
+  const reviewViews={
+    facts:['知识事实审核','核对待入库的实体、关系和属性事实。'],
+    exceptions:['本体约束复核','核对知识记录违反本体约束的原因，决定是否接受例外。'],
+    history:['知识审核记录','查看已处理的知识事实和本体约束异常。'],
+    regulatory:['法规映射审核','并排核对法规条款和平台规则，确认对应关系或拒绝候选。'],
+  };
   const panel=document.createElement('div');panel.className='panel';
-  panel.innerHTML='<div class="row"><button id="refresh-reviews" class="secondary">刷新审核</button><button id="review-ontology" class="secondary">本体建模层 ↗</button></div><nav class="review-view-tabs" aria-label="知识审核视图"><button id="review-view-facts" type="button" aria-pressed="true">待审核事实</button><button id="review-view-exceptions" type="button" class="secondary" aria-pressed="false">约束异常</button><button id="review-view-history" type="button" class="secondary" aria-pressed="false">已处理</button><button id="review-view-regulatory" type="button" class="secondary" aria-pressed="false">法规对照审核</button></nav><label id="review-kind-wrap">事实类型<select id="review-kind"><option value="">全部事实</option><option value="entity">实体映射</option><option value="relation">关系事实</option><option value="attribute">属性事实</option></select></label><div id="relation-reviews"></div>';
-  const reviewDrawer=window.WorkspaceDrawers.create({id:'knowledge-review-drawer',title:'知识审核',
-    description:'审核待入库的实体、关系与属性事实，或处理本体约束异常。',content:panel,dismissOnBackdrop:false,
+  panel.innerHTML='<div class="row"><button id="refresh-reviews" class="secondary">刷新列表</button><button id="review-ontology" class="secondary">前往本体建模 ↗</button></div><nav class="review-view-tabs" aria-label="审核视图"><button id="review-view-facts" type="button" aria-pressed="true">待审核事实</button><button id="review-view-exceptions" type="button" class="secondary" aria-pressed="false">约束异常</button><button id="review-view-history" type="button" class="secondary" aria-pressed="false">知识审核记录</button><button id="review-view-regulatory" type="button" class="secondary" aria-pressed="false">法规映射</button></nav><label id="review-kind-wrap">事实类型<select id="review-kind"><option value="">全部事实</option><option value="entity">实体映射</option><option value="relation">关系事实</option><option value="attribute">属性事实</option></select></label><div id="relation-reviews"></div>';
+  const reviewTitle=document.createElement('h2');reviewTitle.textContent=reviewViews.facts[0];
+  const reviewDrawer=window.WorkspaceDrawers.create({id:'knowledge-review-drawer',title:reviewTitle,
+    description:reviewViews.facts[1],content:panel,dismissOnBackdrop:false,
     onClose:()=>{generation++;}});
   $('review-view-regulatory').onclick=()=>setReviewView('regulatory');
   window.TaskReview={open({trigger,view,documentId=null}={}){
     regulatoryDocument=documentId;
+    regulatoryViewState={};
     reviewDrawer.open({trigger});
-    return view?setReviewView(view):reviews();
+    return setReviewView(view||'facts');
   }};
   // One knowledge-review surface owns multi-member conflict decisions. Graph
   // readers supply only the set identity; the server reloads exact CAS members.
@@ -125,14 +133,14 @@
   };
   $('review-ontology').onclick=()=>showTab('ontology-model');
   $('review-kind').onchange=()=>reviews();
-  let reviewView='facts',regulatoryDocument=null;
+  let reviewView='facts',regulatoryDocument=null,regulatoryViewState={};
   let generation=0,projectGeneration=0;
   async function reviews(){
     const p=current,serial=++generation,host=$('relation-reviews');
     if(!p){host.textContent='请先选择项目';return;}
     $('review-kind-wrap').hidden=reviewView!=='facts';
     if(reviewView==='regulatory'&&window.RegulatoryComparison)
-      return window.RegulatoryComparison.renderReviews(host,p,()=>p===current&&serial===generation,regulatoryDocument);
+      return window.RegulatoryComparison.renderReviews(host,p,()=>p===current&&serial===generation,regulatoryDocument,regulatoryViewState);
     host.textContent='正在读取审核清单…';
     try{
       const [data,ontology,health,conflictPage]=await Promise.all([api('/api/projects/'+encodeURIComponent(p)+'/reviews',undefined,'GET'),api('/api/projects/'+encodeURIComponent(p)+'/ontology',undefined,'GET').catch(()=>null),api('/api/health',undefined,'GET'),
@@ -148,7 +156,7 @@
         .filter(row=>reviewView!=='facts'||!filter||(row.kind||'relation')===filter);
       const pending=reviewView==='history'?[]:items;
       const labels={validation:'本体异常',entity:'实体映射',relation:'关系事实',attribute:'属性事实'};
-      $('review-view-facts').textContent=`待审核事实 ${factQueue.length}`;$('review-view-exceptions').textContent=`约束异常 ${exceptionQueue.length}`;$('review-view-history').textContent=`已处理 ${done.length}`;$('review-kind-wrap').hidden=reviewView!=='facts';
+      $('review-view-facts').textContent=`待审核事实 ${factQueue.length}`;$('review-view-exceptions').textContent=`约束异常 ${exceptionQueue.length}`;$('review-view-history').textContent=`知识审核记录 ${done.length}`;$('review-kind-wrap').hidden=reviewView!=='facts';
       if(!ontology){host.innerHTML='<p class="subtle">本项目尚未发布本体。可继续开放发现并累计候选。到「本体建模层」核对候选，将所需定义加入草案后审核发布。符合条件的关联候选可随发布入图。</p><button id="reviews-goto-discovery">前往本体建模层 ↗</button>';host.querySelector('#reviews-goto-discovery').onclick=()=>showTab('ontology-model');return;}
       if(reviewView==='history'){
         host.innerHTML=`<p>已处理 ${done.length} 条 · 当前本体 ${esc(ontology.id)}</p>`+(done.length?done.map(r=>`<p>${esc(labels[r.kind||'relation'])} · ${esc(r.document_title)} · ${esc(r.path_label||safeLabel(r.proposed_type)||safeLabel(r.predicate)||'')} · ${r.kind==='validation'?(r.resolution==='accepted_exception'?'已确认例外':'需整改'):(r.status==='approved'?'已批准':'已拒绝')} · ${esc(r.target_type||'')} · ${esc(r.note)} · ${esc(window.DisplayTime.format(r.reviewed_at))}</p>`).join(''):'<p class="subtle">暂无已处理记录。</p>');return;
@@ -247,7 +255,18 @@
     }catch(error){if(p===current&&serial===generation)host.textContent='审核清单读取失败：'+error.message;}
   }
   $('refresh-reviews').onclick=reviews;
-  function setReviewView(view){reviewView=view;for(const value of ['facts','exceptions','history','regulatory'])$('review-view-'+value).setAttribute?.('aria-pressed',String(value===view));return reviews();}
+  function setReviewView(view){
+    reviewView=view;
+    reviewTitle.textContent=reviewViews[view][0];
+    $('knowledge-review-drawer-description').textContent=reviewViews[view][1];
+    $('review-ontology').hidden=view==='regulatory'||view==='history';
+    for(const type of Object.keys(reviewViews)){
+      const control=$('review-view-'+type),selected=type===view;
+      control.setAttribute('aria-pressed',String(selected));
+      control.className=selected?'':'secondary';
+    }
+    return reviews();
+  }
   $('review-view-facts').onclick=()=>setReviewView('facts');
   $('review-view-exceptions').onclick=()=>setReviewView('exceptions');
   $('review-view-history').onclick=()=>setReviewView('history');
