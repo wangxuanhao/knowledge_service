@@ -67,7 +67,8 @@
     });
     const project=()=>document.getElementById('project')?.value||'';
     const scope=()=>window.GraphWorkspaceContext?.read().scope||({...((window.WorkspaceContext?.read(project(),'search'))||(typeof window.scope==='function'?window.scope():{})),...(window.wb?.ontologyScope?.()||{})});
-    const counts=value=>' · 实体 '+value.entities.toLocaleString()+' / '+value.manifest.entity_count.toLocaleString()+' · 关系 '+value.relations.toLocaleString()+' / '+value.manifest.relation_count.toLocaleString();
+    const loadedCount=(loaded,total)=>loaded.toLocaleString()+(total==null?'':' / '+total.toLocaleString());
+    const counts=value=>' · 实体 '+loadedCount(value.entities,value.manifest.entity_count)+' · 关系 '+loadedCount(value.relations,value.manifest.relation_count);
     const message=(text,error=false,appendCounts=true)=>{
       if(appendCounts&&lastProgress&&!text.includes(' · 实体 '))text+=(lastProgress.stage==='complete'?' · 已核对完整清单':' · 当前为局部图')+counts(lastProgress);
       status.textContent=text;status.title=text;status.classList.toggle('error',error);
@@ -159,7 +160,7 @@
         renderer.showEdges=control('edges').checked!==false;
         renderer.showLabels=control('labels')?.checked!==false;
         if(!staged){fixed=nextScope;loadedProject=selected;showScope();switchMode('full');}
-        message('正在核对图谱范围与完整清单…');
+        message('正在读取当前范围的首批图谱…');
         const {entity_type,predicate,...authorityScope}=nextScope;
         const pending=ownedLoader.begin(selected,authorityScope);
         if(!staged){renderer.setTypeFilter(entity_type||null);renderer.setPredicateFilter(predicate||null);acceptProgress=true;}
@@ -306,7 +307,8 @@
     function setOverviewState(kind,detail){
       if(kind==='empty')showEmptyGuidance();else emptyNotice.hidden=true;
       const visible=renderer?.displayDataset;
-      message(detail.message+(detail.totalEntities==null?'':` · 已加载实体 ${detail.loadedEntities} / ${detail.totalEntities} · 关系 ${detail.loadedRelations} / ${detail.totalRelations}`)+
+      const showCounts=detail.totalEntities!=null||detail.loadedEntities||detail.loadedRelations;
+      message(detail.message+(showCounts?` · 已加载实体 ${loadedCount(detail.loadedEntities,detail.totalEntities)} · 关系 ${loadedCount(detail.loadedRelations,detail.totalRelations)}`:'')+
         (visible&&(renderer.typeFilter||renderer.predicateFilter)?` · 当前可见 ${visible.nodeCount} 实体 / ${visible.edgeCount} 关系`:''),kind==='error',false);
     }
     async function refresh({accepts=()=>true}={}){

@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request as HttpRequest
+from fastapi import APIRouter, Header, Request as HttpRequest
 from fastapi.responses import JSONResponse
 from pydantic import Field, StringConstraints, model_validator
 
@@ -79,11 +79,14 @@ def install(app, service):
     workspace = GraphWorkspace(service)
 
     # 大型图谱先创建读取会话，再分批加载。会话固定项目、创建账号、筛选范围和标识当前知识状态的水位。
-    # 返回会话 ID、实体和关系数量及过期时间。会话独立保存，每一批读取单独查询，避免浏览器慢慢绘图时一直占用数据库事务。
+    # 渐进展示可跳过总数，直接读首批。会话独立保存，每一批读取单独查询。
     @router.post('/graph-sessions')
-    def create(project: str, body: Scope, request: HttpRequest):
+    def create(project: str, body: Scope, request: HttpRequest,
+               graph_first_page_limit: Annotated[int | None, Header(ge=1, le=500)] = None):
         actor = getattr(request.state, 'user', None) or {}
-        return workspace.sessions.create(project, body.model_dump(), actor_id=actor.get('id'))
+        return JSONResponse(content=workspace.sessions.create(
+            project, body.model_dump(), actor_id=actor.get('id'),
+            include_total=graph_first_page_limit is None, first_page_limit=graph_first_page_limit))
 
     # 按指定页面类别读取紧凑图数据，响应的 next_cursor 用于继续翻页，complete 表示该类别已读完。
     # 服务每页核验账号、项目、有效期和项目水位。账号或项目不匹配返回 403，过期、游标不匹配或知识变动返回 409。

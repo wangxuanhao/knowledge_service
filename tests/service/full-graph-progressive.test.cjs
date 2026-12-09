@@ -4,16 +4,18 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const path=require('node:path');
 
-function harness({badCount=false,noRelations=false,empty=false}={}){
+function harness({badCount=false,noRelations=false,empty=false,initialPage=false}={}){
   const calls=[],progress=[],renders=[];
   const nodes=[...(empty?[]:['a','b','c','isolated']).map(id=>({id,kind:'entity',text:id,version_id:'v-'+id}))];
   const relations=[{id:'r1',kind:'relation',subject_id:'a',object_id:'b'}, {id:'r2',kind:'relation',subject_id:'b',object_id:'c'}];
   const manifest={id:'session',entity_count:badCount?5:nodes.length,relation_count:noRelations||empty?0:2,watermark:1,layout_version:'stable-id-v1'};
   const context={window:{},AbortController,DOMException,console,performance,requestAnimationFrame:fn=>setImmediate(fn),
     fetch:async(url,options)=>{
-      const body=JSON.parse(options.body);calls.push({url,body});
+      const body=JSON.parse(options.body);calls.push({url,body,headers:options.headers});
       let payload;
-      if(!url.endsWith('/page'))payload=manifest;
+      if(!url.endsWith('/page'))payload=initialPage?{...manifest,first_page:{
+        session_id:'session',kind:'connected',records:[relations[0]],entities:nodes.slice(0,2),next_cursor:'relation-cursor',watermark:1,layout_version:'stable-id-v1'
+      }}:manifest;
       else if(body.kind==='connected'){
         const index=body.cursor?1:0;
         payload={session_id:'session',kind:'connected',records:[relations[index]],entities:index?[nodes[1],nodes[2]]:[nodes[0],nodes[1]],next_cursor:index?null:'relation-cursor',watermark:1,layout_version:'stable-id-v1'};
@@ -35,6 +37,21 @@ test('begin renders a connected first batch then pauses before fetching the corp
   assert.equal(loader.state,'paused');
   assert.equal(progress.at(-1).stage,'paused');
   assert.equal(progress.some(value=>value.stage==='complete'),false);
+});
+
+test('restart draws the first page delivered with the manifest and next keeps the manual budget',async()=>{
+  const {loader,calls,renders}=harness({initialPage:true});
+  await loader.begin('p',{});
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].body,{});
+  assert.equal(calls[0].headers['Graph-First-Page-Limit'],'400');
+  assert.deepEqual(renders.at(-1),[2,1]);
+  await loader.next();
+  assert.equal(calls[1].body.cursor,'relation-cursor');
+  assert.equal(calls[1].body.limit,400);
+  await loader.resume();
+  assert.equal(calls[2].body.limit,500);
+  assert.equal(loader.state,'complete');
 });
 
 for(const status of [500,502])test('plain-text HTTP '+status+' reports a graph service failure',async()=>{

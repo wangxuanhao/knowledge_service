@@ -15,7 +15,7 @@ from ..core.time import utc_now
 from ..repository.scoped_reads import ScopedReads, uses_fact_scope
 
 
-def _independent_page(operation):
+def _independent_read(operation):
     @wraps(operation)
     def read(self, *args, **kwargs):
         factory = getattr(self.repo, 'independent_read_view', None)
@@ -38,29 +38,41 @@ class GraphSessions:
     def _read_snapshot(self, scope):
         return self.repo.read_snapshot(disable_jit=uses_fact_scope(scope))
 
-    def create(self, project, scope, *, actor_id=None, ttl_seconds=3600):
+    def create(self, project, scope, *, actor_id=None, ttl_seconds=3600, include_total=True,
+               first_page_limit=None):
+        if first_page_limit is not None and (type(first_page_limit) is not int or not 1 <= first_page_limit <= 500):
+            raise ValueError('图谱首批上限必须在 1 到 500 之间')
         scope = json.loads(json.dumps(scope, ensure_ascii=False, allow_nan=False))
         # 会话覆盖实体和关系两种分页，创建时按两类分别统计。记录种类交给每一页的 kind 决定，其他筛选仍固定在这次会话内。
         scope.pop('kinds', None)
-        # A current session is frozen by the checked project watermark. Keeping
-        # current reads lets PostgreSQL use its partial current-version indexes;
-        # explicit historical requests retain their requested knowledge time.
-        with self._read_snapshot(scope):
-            self.repo.get_project(project)
-            watermark = self.repo.projections.project_watermark(project)
-            entities = self.reads.count(project, scope, kinds=['entity'])
-            relations = self.reads.count(project, scope, kinds=['relation'])
-        # 清单保存范围、计数和项目水位。浏览器可以分批取图，数据库也无需为了一个打开很久的页面一直持有事务。
         session = {
             'id': str(uuid4()), 'project_id': project, 'scope': scope,
-            'entity_count': entities, 'relation_count': relations,
-            'watermark': watermark, 'layout_version': 'stable-id-v1',
-            'created_at': utc_now(),
-            'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(),
+            'entity_count': None, 'relation_count': None, 'layout_version': 'stable-id-v1',
             'owner_id': actor_id, 'cursor_secret': secrets.token_hex(32),
         }
+        first_page = self._prepare(session, include_total=include_total, first_page_limit=first_page_limit)
+        session['created_at'] = utc_now()
+        session['expires_at'] = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
         self.repo.save_artifact('graph-session', session)
-        return self._public(session)
+        result = self._public(session)
+        if first_page is not None:
+            result['first_page'] = first_page
+        return result
+
+    @_independent_read
+    def _prepare(self, session, *, include_total, first_page_limit):
+        project, scope = session['project_id'], session['scope']
+        # Read the first batch before releasing the manifest snapshot so an
+        # ingestion commit cannot invalidate a separate first-page request.
+        with self._read_snapshot(scope):
+            self.repo.get_project(project)
+            session['watermark'] = self.repo.projections.project_watermark(project)
+            if include_total:
+                session['entity_count'] = self.reads.count(project, scope, kinds=['entity'])
+                session['relation_count'] = self.reads.count(project, scope, kinds=['relation'])
+            if first_page_limit is not None:
+                kind = 'entities' if session['relation_count'] == 0 else 'connected'
+                return self._read_page(session, kind, after=None, limit=first_page_limit)
 
     @staticmethod
     def _public(session):
@@ -97,7 +109,7 @@ class GraphSessions:
         return item
 
     # 翻页沿用创建会话时固定的项目、身份和范围，使客户端可以分批拼出一致的图。
-    @_independent_page
+    @_independent_read
     def page(self, project, session_id, kind, *, cursor=None, actor_id=None, limit=400):
         if kind not in {'entities', 'relations', 'connected'}:
             raise ValueError('图谱分页类型必须为 entities、relations 或 connected')
@@ -116,25 +128,26 @@ class GraphSessions:
             # 项目发生写入或来源撤回后，要求重新建立清单。旧水位的关系和新水位的实体混在一起会导致缺端点，也可能继续展示已撤回知识。
             if self.repo.projections.project_watermark(project) != session['watermark']:
                 raise ValueError('项目知识或来源已发生变化，请重新加载全量图以重新核对资格')
-            result = self.reads.page(project, session['scope'], kinds=['entity' if kind == 'entities' else 'relation'],
-                                     after=after, limit=limit, include_total=False, compact_graph=True)
-            entities = []
-            if kind == 'connected':
-                # Endpoint eligibility is checked with the frozen session scope
-                # in this same read snapshot, never through an unscoped lookup.
-                # connected 页同时交付关系和对应实体，其端点必须通过同样的业务与时间筛选。发现缺失时中止分页，避免在图上出现无法解释的边。
-                endpoint_ids = sorted({record.get(key) for record in result['records']
-                                       for key in ('subject_id', 'object_id') if record.get(key)})
-                entities = self.reads.by_ids(project, session['scope'], endpoint_ids, kinds=['entity'])
-                if {record['id'] for record in entities} != set(endpoint_ids) or any(
-                        not record.get('subject_id') or not record.get('object_id') for record in result['records']):
-                    raise ValueError('关系端点资格与图谱清单不一致，请重新开始加载')
+            return self._read_page(session, kind, after=after, limit=limit)
+
+    def _read_page(self, session, kind, *, after, limit):
+        project, scope = session['project_id'], session['scope']
+        result = self.reads.page(project, scope, kinds=['entity' if kind == 'entities' else 'relation'],
+                                 after=after, limit=limit, include_total=False, compact_graph=True)
         records = [self._compact(record) for record in result['records']]
         next_cursor = self._cursor(session, kind, result['next_cursor']) if result['next_cursor'] else None
-        page = {'session_id': session_id, 'kind': kind, 'records': records,
+        page = {'session_id': session['id'], 'kind': kind, 'records': records,
                 'next_cursor': next_cursor, 'complete': next_cursor is None,
                 'total': session['entity_count' if kind == 'entities' else 'relation_count'],
                 'watermark': session['watermark'], 'layout_version': session['layout_version']}
         if kind == 'connected':
+            # Both endpoints must pass the same scope in the same snapshot.
+            endpoint_ids = {record[key] for record in records for key in ('subject_id', 'object_id')}
+            if None in endpoint_ids or '' in endpoint_ids:
+                raise ValueError('关系端点资格与图谱清单不一致，请重新开始加载')
+            entities = self.reads.by_ids(project, scope, sorted(endpoint_ids), kinds=['entity'],
+                                        compact_graph=True)
+            if {record['id'] for record in entities} != endpoint_ids:
+                raise ValueError('关系端点资格与图谱清单不一致，请重新开始加载')
             page['entities'] = [self._compact(record) for record in entities]
         return page

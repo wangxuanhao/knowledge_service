@@ -434,7 +434,7 @@ def test_failed_staged_full_attempt_restores_paused_session_progress_and_type_co
 
 @pytest.mark.parametrize('width,height', [(1440, 900), (390, 844)])
 def test_local_controls_and_single_inspector_stay_reachable(overview_page, width, height):
-    page, errors, _, state = overview_page
+    page, errors, calls, state = overview_page
     _loaded(page)
     page.set_viewport_size({'width': width, 'height': height})
     _search(page, [state['nodes'][0]])
@@ -443,15 +443,14 @@ def test_local_controls_and_single_inspector_stay_reachable(overview_page, width
     assert page.locator('#graph-hops').count() == 1
     assert page.locator('#graph-hops').is_visible() and page.locator('#graph-expand').is_visible()
     assert page.locator('.search-graph-workspace .inspector-rail').count() == 1
-    page.wait_for_function("() => document.querySelector('.graph-discovery-notice summary')?.textContent.includes('7')")
+    page.wait_for_function("() => document.querySelector('.graph-discovery-notice summary')?.textContent === '待核对候选'")
     bounds = page.locator('#graph-canvas').bounding_box()
     assert bounds['height'] >= 160 and bounds['width'] >= 150
     assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth+1')
     notice = page.locator('.graph-discovery-notice')
-    assert '7' in notice.locator('summary').inner_text()
     notice.locator('summary').click()
-    assert '7 条候选' in notice.locator('#graph-canvas-discovery-hint').inner_text()
     assert notice.locator('[data-goto-discovery]').is_visible()
+    assert not any(path.endswith('/ontology-discovery') for path, _ in calls)
     assert abs(page.locator('#graph-canvas').bounding_box()['height'] - bounds['height']) <= 1
     notice.locator('summary').click()
     assert abs(page.locator('#graph-canvas').bounding_box()['height'] - bounds['height']) <= 1

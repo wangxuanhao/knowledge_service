@@ -51,9 +51,9 @@ class Reads:
                              'subject_id': 'a', 'object_id': 'b', 'metadata': {'private': True}}],
                 'next_cursor': 'scoped-cursor'}
 
-    def by_ids(self, project, scope, ids, *, kinds):
+    def by_ids(self, project, scope, ids, *, kinds, compact_graph=False):
         assert self.repo.snapshots == 1
-        self.calls.append(('by_ids', project, scope, ids, kinds))
+        self.calls.append(('by_ids', project, scope, ids, kinds, compact_graph))
         return [{'id': id, 'kind': 'entity', 'version_id': id + 'v', 'text': id,
                  'metadata': {'private': True}} for id in ids if not self.missing or id != 'b']
 
@@ -78,9 +78,18 @@ class ConnectedGraphPages(unittest.TestCase):
         calls = self.service.reads.calls
         self.assertEqual(calls[0][2], self.scope)
         self.assertEqual(calls[0][3]['kinds'], ['relation'])
-        self.assertEqual(calls[1][2:], (self.scope, ['a', 'b'], ['entity']))
+        self.assertEqual(calls[1][2:], (self.scope, ['a', 'b'], ['entity'], True))
         self.assertEqual(page['total'], self.manifest['relation_count'])
         self.assertFalse(page['complete'])
+
+    def test_create_returns_first_page_from_manifest_snapshot(self):
+        manifest = self.service.create('p', self.scope, actor_id='owner', include_total=False,
+                                       first_page_limit=200)
+        self.assertIsNone(manifest['relation_count'])
+        self.assertEqual(manifest['first_page']['watermark'], manifest['watermark'])
+        self.assertEqual(manifest['first_page']['records'][0]['id'], 'r')
+        self.assertEqual(self.service.reads.calls[0][3]['limit'], 200)
+        self.assertNotIn('first_page', self.repo.artifacts[manifest['id']])
 
     def test_connected_cursor_remains_bound_to_kind_owner_and_watermark(self):
         first = self.page(limit=1)

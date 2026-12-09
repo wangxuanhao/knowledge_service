@@ -945,8 +945,8 @@
       this.activeGeometry=null;this.nodeGroups=null;this.nodeRanges=[];this.invalidateViewCache();
     }
   }
-  async function request(url,body,signal){
-    const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});
+  async function request(url,body,signal,headers={}){
+    const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body),signal});
     let payload;
     try{payload=await response.json();}
     catch(error){
@@ -980,20 +980,23 @@
       this.manifest=null;this.dataset=new GraphDataset();this.renderer.setDataset(this.dataset);
       this.base='/api/projects/'+encodeURIComponent(project)+'/graph-sessions';this.state='loading';
       try{
-        const manifest=await request(this.base,scope,signal);if(epoch!==this.epoch)return null;
-        this.manifest=manifest;this.phase=manifest.relation_count?'connected':'entities';this.cursor=null;
-        return await this.next();
+        // Older servers ignore the header and still return a usable manifest.
+        const {first_page:firstPage,...manifest}=await request(this.base,scope,signal,{'Graph-First-Page-Limit':String(this.batchSize)});
+        if(epoch!==this.epoch)return null;
+        this.manifest=manifest;this.phase=manifest.relation_count===0?'entities':'connected';this.cursor=null;
+        return await this.next(firstPage);
       }catch(error){if(epoch===this.epoch){this.state='error';this.progress();}throw error;}
     }
-    next(){
+    next(firstPage){
       if(this.pending)return this.pending;
       if(this.state==='complete')return Promise.resolve(this.manifest);
       if(!this.manifest||!['loading','paused'].includes(this.state))return Promise.reject(new Error('请重新开始图谱加载。'));
       const epoch=this.epoch,signal=this.abort.signal,manifest=this.manifest,kind=this.phase,cursor=this.cursor;
+      const limit=this.automatic?500:this.batchSize;
       this.state='loading';this.progress();
       const pending=(async()=>{
         try{
-          const page=await request(this.base+'/'+encodeURIComponent(manifest.id)+'/page',{kind,cursor,limit:this.batchSize},signal);
+          const page=await (firstPage??request(this.base+'/'+encodeURIComponent(manifest.id)+'/page',{kind,cursor,limit},signal));
           if(epoch!==this.epoch)return null;
           if(page.session_id!==manifest.id||page.kind!==kind||page.watermark!==manifest.watermark||page.layout_version!==manifest.layout_version)throw new Error('图谱分页与当前会话不一致，请重新开始。');
           const rows=kind==='connected'?page.entities:page.records;
@@ -1007,10 +1010,14 @@
           if(!this.cursor){if(kind==='connected'){this.phase='entities';this.cursor=null;}else this.phase='done';}
           this.renderer.sync();
           if(this.phase==='done'){
-            if(this.dataset.nodeCount!==manifest.entity_count||this.dataset.edgeCount!==manifest.relation_count)throw new Error('图谱清单计数不一致，请重新加载；未将此图标为完整。');
+            // Count-free sessions exhaust both keyset cursors under the same watermark.
+            const {nodeCount,edgeCount}=this.dataset;
+            if((manifest.entity_count!==null&&nodeCount!==manifest.entity_count)||
+              (manifest.relation_count!==null&&edgeCount!==manifest.relation_count))throw new Error('图谱清单计数不一致，请重新加载；未将此图标为完整。');
+            this.manifest={...manifest,entity_count:nodeCount,relation_count:edgeCount};
             this.state='complete';this.automatic=false;
           }else this.state='paused';
-          this.pauseRequested=false;this.progress();return manifest;
+          this.pauseRequested=false;this.progress();return this.manifest;
         }catch(error){if(epoch===this.epoch){this.state='error';this.automatic=false;this.progress();}throw error;}
         finally{if(epoch===this.epoch&&this.pending===pending)this.pending=null;}
       })();

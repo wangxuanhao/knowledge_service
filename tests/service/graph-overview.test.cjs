@@ -6,17 +6,17 @@ const path=require('node:path');
 
 // The coordinator is exercised with the real session loader and transport shape.
 // Only the renderer (a WebGL surface) is replaced in this non-browser cohort.
-function harness({entityCount=4,relationCount=2,failPage=0,mismatch=false}={}){
+function harness({entityCount=4,relationCount=2,failPage=0,mismatch=false,streaming=false}={}){
   const calls=[],states=[],renders=[];
   let current={projectId:'p',scope:{known_at:'2026-01-01T00:00:00Z'}},ready=false,visible=true,pages=0;
   const nodes=Array.from({length:entityCount},(_,i)=>({id:'n'+i,kind:'entity',type:'Thing',version_id:'v'+i}));
   const edges=Array.from({length:relationCount},(_,i)=>({id:'r'+i,kind:'relation',type:'knows',subject_id:'n'+(i%Math.max(1,entityCount)),object_id:'n'+((i+1)%Math.max(1,entityCount)),version_id:'rv'+i}));
   const context={window:{},AbortController,DOMException,console,performance,requestAnimationFrame:fn=>setImmediate(fn),
     fetch:async(url,options)=>{
-      const body=JSON.parse(options.body);calls.push({url,body,signal:options.signal});
+      const body=JSON.parse(options.body);calls.push({url,body,headers:options.headers,signal:options.signal});
       const project=decodeURIComponent(url.split('/projects/')[1].split('/')[0]),id='session-'+project;
       const base={session_id:id,watermark:1,layout_version:'stable-id-v1'};
-      if(!url.endsWith('/page'))return {ok:true,json:async()=>({id,entity_count:entityCount+(mismatch?1:0),relation_count:relationCount,watermark:1,layout_version:base.layout_version})};
+      if(!url.endsWith('/page'))return {ok:true,json:async()=>({id,entity_count:streaming?null:entityCount+(mismatch?1:0),relation_count:streaming?null:relationCount,watermark:1,layout_version:base.layout_version})};
       pages++;if(pages===failPage)return {ok:false,json:async()=>({detail:'PG page unavailable'})};
       const offset=Number(body.cursor||0),all=body.kind==='connected'?edges:nodes,records=all.slice(offset,offset+body.limit);
       const entities=nodes.filter(node=>records.some(edge=>edge.subject_id===node.id||edge.object_id===node.id));
@@ -43,6 +43,32 @@ test('default waits for owner readiness and loads one bounded large-project page
   assert.equal(h.calls.length,2);assert.equal(h.calls[1].body.limit,200);
   assert.equal(h.renderer.dataset.edgeCount,200);assert.ok(h.renderer.dataset.nodeCount<=400);
   assert.equal(h.states.at(-1).kind,'partial');assert.equal(h.states.at(-1).totalEntities,1000);
+});
+
+test('default overview requests no counts and keeps totals unknown during a partial load',async()=>{
+  const h=harness({entityCount:1000,relationCount:800,streaming:true});h.setReady(true);
+  await h.coordinator.ensure();
+  assert.equal(h.calls[0].headers['Graph-First-Page-Limit'],'200');
+  assert.deepEqual(h.calls.slice(1).map(call=>call.body.kind),['connected']);
+  assert.equal(h.states.at(-1).kind,'partial');
+  assert.equal(h.states.at(-1).totalEntities,null);
+  assert.equal(h.states.at(-1).totalRelations,null);
+  assert.equal(h.renderer.dataset.edgeCount,200);
+  await h.view.loader.resume();
+  assert.equal(h.view.loader.state,'complete');
+  assert.equal(h.view.loader.manifest.entity_count,1000);
+  assert.equal(h.view.loader.manifest.relation_count,800);
+});
+
+test('a count-free overview uses the terminal cursor to finish small and empty graphs',async()=>{
+  for(const [entityCount,relationCount,kind] of [[4,2,'complete'],[3,0,'complete'],[0,0,'empty']]){
+    const h=harness({entityCount,relationCount,streaming:true});h.setReady(true);
+    await h.coordinator.ensure();
+    assert.deepEqual(h.calls.slice(1).map(call=>call.body.kind),['connected','entities']);
+    assert.equal(h.states.at(-1).kind,kind);
+    assert.equal(h.states.at(-1).totalEntities,entityCount);
+    assert.equal(h.states.at(-1).totalRelations,relationCount);
+  }
 });
 
 test('small manifest completes isolated entities within three total page requests',async()=>{

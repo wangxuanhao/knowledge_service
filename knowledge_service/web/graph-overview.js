@@ -32,8 +32,13 @@
       report('cancelled',view.loader,'已取消加载，当前图不完整；可重新开始。');
     }
     async function finishBounded(loader,accepts,owned){
-      const manifest=loader.manifest,small=manifest?.entity_count<=200&&manifest?.relation_count<=400;
-      for(let pages=1;small&&pages<3&&loader.state==='paused'&&!owned.paused;pages++){
+      const manifest=loader.manifest;
+      // With unknown totals, continue only after the relationship cursor ends
+      // and the preview is still small enough to check for isolated entities.
+      const small=()=>manifest.entity_count===null
+        ?loader.phase==='entities'&&loader.dataset.nodeCount<=200&&loader.dataset.edgeCount<=400
+        :manifest.entity_count<=200&&manifest.relation_count<=400;
+      for(let pages=1;pages<3&&loader.state==='paused'&&!owned.paused&&small();pages++){
         await loader.next();if(!accepts())return null;
       }
       return loader;
@@ -68,11 +73,10 @@
         try{
           loader=await view.load({projectId:context.projectId,scope:clone(context.scope),batchSize:200});
           if(!current(owned,serial)||!loader)return null;
-          const manifest=loader.manifest;
-          // begin already read one page. Only certified small manifests may
-          // finish automatically, with an absolute budget of three pages.
+          // begin already read one page. Small previews may finish within
+          // an absolute budget of three pages.
           if(!await finishBounded(loader,()=>current(owned,serial),owned))return null;
-          owned.kind=loader.state==='complete'?(manifest.entity_count||manifest.relation_count?'complete':'empty'):'partial';
+          owned.kind=loader.state==='complete'?(loader.dataset.nodeCount?'complete':'empty'):'partial';
           report(owned.kind,loader,owned.kind==='empty'?emptyGuidance(context.scope).message:owned.kind==='complete'?'当前范围图谱已完整加载。':'当前为局部概览；可加载下一批或自动继续。');
           return loader;
         }catch(error){

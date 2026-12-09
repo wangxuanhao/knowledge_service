@@ -248,7 +248,7 @@ class PageReads:
         return {'values': [row['issuer'] for row in rows[:50]], 'has_more': len(rows) > 50}
 
     @_snapshot_read
-    def discovery_inputs(self, project):
+    def discovery_inputs(self, project, *, include_assertion_payload=True):
         """Read candidate-bearing documents and only their materialized facts."""
         self.repo.get_project(project)
         rows = self.repo._db.execute('''WITH documents AS MATERIALIZED (
@@ -265,7 +265,8 @@ class PageReads:
                     'discovery_candidates',body#>'{metadata,discovery_candidates}'))::text AS payload
             FROM documents WHERE jsonb_typeof(body#>'{metadata,discovery_candidates}')='array'
             ORDER BY id''', (project,)).fetchall()
-        return self._discovery_candidate_inputs(project, rows)
+        return self._discovery_candidate_inputs(
+            project, rows, include_assertion_payload=include_assertion_payload)
 
     @_snapshot_read
     def discovery_selection_inputs(self, project, candidate_ids):
@@ -301,16 +302,20 @@ class PageReads:
         ''', (project, list(candidate_ids))).fetchall()
         return self._discovery_candidate_inputs(project, rows)
 
-    def _discovery_candidate_inputs(self, project, rows):
+    def _discovery_candidate_inputs(self, project, rows, *, include_assertion_payload=True):
         documents = [self.repo._record(row) for row in rows]
         ids = list(dict.fromkeys(item['id'] for doc in documents
             for item in doc['metadata']['discovery_candidates']
             if item.get('kind') in {'entity','relation','attribute'} and item.get('id')))
         if not ids:
             return {'documents': documents, 'assertions': [], 'materialized': []}
-        assertions = [AssertionStore._assertion(row) for row in self.repo._db.execute(
-            'SELECT * FROM assertions WHERE project_id=? AND id=ANY(?::text[])',
-            (project,ids)).fetchall()]
+        columns = '*' if include_assertion_payload else (
+            'id, kind, document_id, document_version_id, chunk_id, start_char, end_char, '
+            'status, canonical_record_id')
+        decode = AssertionStore._assertion if include_assertion_payload else dict
+        assertions = [decode(row) for row in self.repo._db.execute(
+            f'SELECT {columns} FROM assertions WHERE project_id=? AND id=ANY(?::text[])',
+            (project, ids)).fetchall()]
         visible = {row['id'] for row in self.repo._db.execute('''SELECT id FROM record_versions
             WHERE project_id=? AND superseded_at IS NULL AND read_visible
               AND id=ANY(?::text[])''', (project, list({x['canonical_record_id'] for x in assertions

@@ -106,7 +106,9 @@ class OntologyDiscoveryWorkflow:
 
     def candidate_mindmap(self, p, limit=500):
         with self.service.repository.independent_read_view() as repository:
-            inputs = PageReads(repository).discovery_inputs(p)
+            # The map uses assertion provenance and state. Evidence previews
+            # come from the candidate projection already stored on the document.
+            inputs = PageReads(repository).discovery_inputs(p, include_assertion_payload=False)
             candidates = _candidates(inputs['documents'], inputs['assertions'])
             runs = self._runs(repository, p)
             states, _ = _candidate_lifecycle(candidates, runs, inputs['materialized'])

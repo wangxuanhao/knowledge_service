@@ -25,6 +25,9 @@ from .source_directory_fields import source_directory_from, source_metadata
 
 KINDS = {'document', 'entity', 'relation', 'attribute', 'chunk'}
 FIELDS = 'project_id,id,version,version_id,recorded_at,superseded_at,payload'
+GRAPH_FIELDS = ('r.id,r.version,r.version_id,r.read_kind AS kind,'
+                'r.read_type AS type,r.read_text AS text,'
+                'r.read_subject_id AS subject_id,r.read_object_id AS object_id')
 
 # Use the run index to find incomplete versions before scanning chunks.
 EXCLUDED_INGEST_CHUNKS = """excluded_chunks AS MATERIALIZED (
@@ -764,11 +767,7 @@ class ScopedReads:
                 raise ValueError('无效或范围不匹配的分页 cursor 游标') from exc
             sql += ' AND (r.id,r.version)>(?,?)'
             params.extend(cursor[1:])
-        fields = ','.join('r.' + field for field in FIELDS.split(','))
-        if compact_graph:
-            fields = ("r.id,r.version,r.version_id,r.read_kind AS kind,"
-                      "r.read_type AS type,r.read_text AS text,"
-                      "r.read_subject_id AS subject_id,r.read_object_id AS object_id")
+        fields = GRAPH_FIELDS if compact_graph else ','.join('r.' + field for field in FIELDS.split(','))
         with self.repo._lock:
             rows = self.repo._db.execute(f'SELECT {fields} FROM {table} WHERE {sql} ORDER BY r.id,r.version LIMIT ?', [*params, limit + 1]).fetchall()
         has_more = len(rows) > limit
@@ -858,17 +857,17 @@ class ScopedReads:
         return result
 
     @_snapshot_read
-    def by_ids(self, project, scope, ids, *, kinds=None):
+    def by_ids(self, project, scope, ids, *, kinds=None, compact_graph=False):
         if not isinstance(ids, (list, tuple, set)) or len(ids) > 5000 or any(not isinstance(id, str) or not id for id in ids):
             raise ValueError('精确 ID 读取需要最多 5000 个字符串 ID')
         self.repo.get_project(project)
         if not ids:
             return []
         sql, params = self._qualified(project, scope or {}, kinds=kinds)
-        fields = ','.join('r.' + field for field in FIELDS.split(','))
+        fields = GRAPH_FIELDS if compact_graph else ','.join('r.' + field for field in FIELDS.split(','))
         with self.repo._lock:
             rows = self.repo._db.execute(f'SELECT {fields} FROM record_versions r WHERE {sql} AND r.id = ANY(?::text[]) ORDER BY r.id,r.version', [*params, list(ids)]).fetchall()
-        return [self.repo._record(row) for row in rows]
+        return [dict(row) if compact_graph else self.repo._record(row) for row in rows]
 
     @_snapshot_read
     def entity_attributes(self, project, scope, entity_ids, *, limit=200):

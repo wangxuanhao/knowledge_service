@@ -35,26 +35,23 @@ async function scopedRead(path,extra={}, {inheritScope=true}={}){
   return result;
 }
 function discoveryHintHost(canvasId){const canvas=$(canvasId);if(!canvas||!canvas.parentNode)return null;let host=$(canvasId+'-discovery-hint');if(!host){host=document.createElement('div');host.id=canvasId+'-discovery-hint';host.className='discovery-hint';host.hidden=true;canvas.parentNode.insertBefore(host,canvas.parentNode.firstChild);}return host;}
-let discoveryHintRequest=0;
 async function renderDiscoveryHint(){
-  const request=++discoveryHintRequest,p=current,epoch=wb.epoch;
   const visible=id=>{const page=document.getElementById(id);return !!page&&!page.classList.contains('hidden');};
   const canvases=[];
   if(visible('tab-search')||visible('tab-graph'))canvases.push('graph-canvas');
   if(visible('tab-mindmap'))canvases.push('mindmap-canvas');
   const mode=$('project').selectedOptions?.[0]?.dataset?.ontologyMode;
-  if(!p||mode!=='discovery'||!canvases.length){
+  if(!current||mode!=='discovery'||!canvases.length){
     for(const id of ['graph-canvas','mindmap-canvas']){const host=$(id+'-discovery-hint');if(host)host.hidden=true;}
     return;
   }
-  const hosts=canvases.map(discoveryHintHost);
-  const stillCurrent=()=>request===discoveryHintRequest&&p===current&&epoch===wb.epoch&&canvases.some(id=>visible(id==='graph-canvas'?'tab-search':'tab-mindmap')||(id==='graph-canvas'&&visible('tab-graph')));
-  let data;
-  try{data=await api(endpoint('/ontology-discovery'),undefined,'GET');}
-  catch(error){if(stillCurrent())hosts.forEach(host=>{if(host)host.hidden=true;});return;}
-  if(!stillCurrent())return;
-  const pending=data.unpublished_candidate_count||0;
-  hosts.forEach(host=>{if(!host)return;if(pending>0){host.hidden=false;host.innerHTML=`<span>开放本体发现：还有 <b>${pending}</b> 条候选待审核或未通过校验。它们仍保留在候选区，不需要重新上传原文。</span><button data-goto-discovery>前往本体建模层 ↗</button>`;host.querySelector('[data-goto-discovery]').onclick=()=>showTab('ontology-model');}else host.hidden=true;});
+  // Opening a graph should not trigger a project-wide candidate summary.
+  for(const id of canvases){
+    const host=discoveryHintHost(id);if(!host)continue;
+    host.hidden=false;
+    host.innerHTML='<button type="button" data-goto-discovery>前往本体建模层</button>';
+    host.querySelector('[data-goto-discovery]').onclick=()=>showTab('ontology-model');
+  }
 }
 for(const tab of ['graph','search','mindmap'])document.querySelector(`[data-tab="${tab}"]`)?.addEventListener('click',()=>renderDiscoveryHint().catch(()=>{}));
 let snapshotGeneration=0,snapshotRequest=0,snapshotRenderedRequest=0;

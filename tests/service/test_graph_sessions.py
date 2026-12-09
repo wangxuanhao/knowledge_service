@@ -86,6 +86,51 @@ def test_graph_session_rejects_changes_and_expired_sessions(tmp_path):
         sessions.page(project, expired['id'], 'entities', actor_id='a')
 
 
+def test_graph_preview_pages_without_counting_and_stops_after_a_project_write(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from knowledge_service.api import create_app
+    from knowledge_service.integrations.embeddings import HashingEncoder
+    from knowledge_service.repository.scoped_reads import ScopedReads
+
+    app = create_app(tmp_path / 'graph-preview', encoder=HashingEncoder())
+    repo = app.state.service.repository
+    project = repo.create_project('图谱首批')['id']
+    repo.put_batch(project, [
+        {'id': 'a', 'kind': 'entity', 'text': '甲'},
+        {'id': 'b', 'kind': 'entity', 'text': '乙'},
+        {'id': 'r', 'kind': 'relation', 'text': '关联', 'subject_id': 'a', 'object_id': 'b'},
+        {'id': 'r2', 'kind': 'relation', 'text': '反向关联', 'subject_id': 'b', 'object_id': 'a'},
+    ])
+    client = TestClient(app)
+    base = f'/api/projects/{project}/graph-sessions'
+
+    def reject_count(*args, **kwargs):
+        pytest.fail('progressive display must not count the project')
+
+    monkeypatch.setattr(ScopedReads, 'count', reject_count)
+    monkeypatch.setattr(ScopedReads, 'counts_by_kind', reject_count)
+    response = client.post(base, json={}, headers={'Graph-First-Page-Limit': '1'})
+    assert response.status_code == 200, response.text
+    manifest = response.json()
+    assert manifest['entity_count'] is None and manifest['relation_count'] is None
+    page_url = f"{base}/{manifest['id']}/page"
+    page = manifest['first_page']
+    assert not page['complete'] and page['total'] is None
+    assert page['session_id'] == manifest['id']
+    assert page['watermark'] == manifest['watermark']
+    assert [record['id'] for record in page['records']] == ['r']
+    assert {record['id'] for record in page['entities']} == {'a', 'b'}
+    following = client.post(page_url, json={'kind': 'connected', 'cursor': page['next_cursor']})
+    assert following.status_code == 200, following.text
+    assert following.json()['complete']
+    assert [record['id'] for record in following.json()['records']] == ['r2']
+
+    repo.put_record(project, {'id': 'new', 'kind': 'entity', 'text': '新入库实体'})
+    stale = client.post(page_url, json={'kind': 'entities'})
+    assert stale.status_code == 409
+    assert stale.json()['code'] == 'graph_session_invalid'
+
+
 def test_graph_session_never_includes_out_of_scope_endpoint(tmp_path):
     from knowledge_service.services.graph_sessions import GraphSessions
     repo = Repository(tmp_path / 'graph-scope')

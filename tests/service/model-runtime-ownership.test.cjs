@@ -184,20 +184,24 @@ function hintFixture(){
   vm.runInContext(code.slice(code.indexOf('function discoveryHintHost('),code.indexOf("for(const tab of ['graph'")),context);
   return {context,get,calls,gates};
 }
-test('discovery hints skip hidden pages and use the compact summary on the visible graph',async()=>{
+test('the graph opens the candidate review entry without fetching a project summary',async()=>{
   const f=hintFixture(),hidden=f.context.renderDiscoveryHint(),hiddenReads=f.calls.length;
   f.gates.forEach(gate=>gate.resolve({}));await hidden;assert.equal(hiddenReads,0);
   f.get('tab-search').className='';const loading=f.context.renderDiscoveryHint();
-  assert.equal(f.calls[0],'/p/ontology-discovery');f.gates[0].resolve({unpublished_candidate_count:2});await loading;
-  assert.match(f.get('graph-canvas-discovery-hint').innerHTML,/<b>2<\/b>/);
+  f.gates.forEach(gate=>gate.resolve({unpublished_candidate_count:2}));await loading;
+  assert.deepEqual(f.calls,[]);
+  assert.equal(f.get('graph-canvas-discovery-hint').hidden,false);
+  assert.match(f.get('graph-canvas-discovery-hint').innerHTML,/data-goto-discovery/);
 });
-test('discovery hints reject old success and failure responses for the same project',async()=>{
-  for(const fails of [false,true]){
-    const f=hintFixture();f.get('tab-search').className='';const old=f.context.renderDiscoveryHint(),fresh=f.context.renderDiscoveryHint();
-    f.gates[1].resolve({unpublished_candidate_count:2});await fresh;
-    if(fails)f.gates[0].reject(Error('old'));else f.gates[0].resolve({unpublished_candidate_count:7});await old;
-    assert.equal(f.get('graph-canvas-discovery-hint').hidden,false);assert.match(f.get('graph-canvas-discovery-hint').innerHTML,/<b>2<\/b>/);
-  }
+test('the mindmap keeps the candidate review entry scoped to discovery projects',async()=>{
+  const f=hintFixture();f.get('tab-mindmap').className='';
+  const loading=f.context.renderDiscoveryHint();
+  f.gates.forEach(gate=>gate.resolve({unpublished_candidate_count:2}));await loading;
+  assert.equal(f.get('mindmap-canvas-discovery-hint').hidden,false);
+  f.get('project').selectedOptions=[{dataset:{ontologyMode:'ontology'}}];
+  await f.context.renderDiscoveryHint();
+  assert.equal(f.get('mindmap-canvas-discovery-hint').hidden,true);
+  assert.deepEqual(f.calls,[]);
 });
 
 function vocabularyFixture(){

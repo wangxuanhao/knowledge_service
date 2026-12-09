@@ -255,6 +255,19 @@ def test_candidates_keep_current_document_version_and_attach_assertion_provenanc
         assert item['assertion_start_char'] == index * 2
         assert item['assertion_end_char'] == index * 2 + 1
 
+    from knowledge_service.repository.assertions_store import AssertionStore
+    from knowledge_service.services.ontology_discovery_workflow import OntologyDiscoveryWorkflow
+
+    assert all('payload' in assertion for assertion in inputs['assertions'])
+    expected_mindmap = _candidate_mindmap(result, {})
+
+    def reject_payload_decode(_):
+        pytest.fail('candidate mindmap only needs assertion provenance and state')
+
+    monkeypatch.setattr(AssertionStore, '_assertion', staticmethod(reject_payload_decode))
+    workflow = OntologyDiscoveryWorkflow(SimpleNamespace(repository=repo))
+    assert workflow.candidate_mindmap(project_id) == expected_mindmap
+
 
 def test_candidate_mindmap_uses_assertion_sources_for_every_normal_kind():
     shared = {

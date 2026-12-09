@@ -10,6 +10,20 @@ from knowledge_service.api import graph_sessions
 
 
 class GraphPageTransportTests(unittest.TestCase):
+    def test_first_page_header_enables_progressive_loading_with_the_legacy_scope_body(self):
+        app = FastAPI()
+        with patch.object(graph_sessions, 'GraphWorkspace') as factory:
+            factory.return_value.sessions.create.return_value = {'id': 'session'}
+            graph_sessions.install(app, SimpleNamespace())
+        client = TestClient(app)
+        path = '/api/projects/p/graph-sessions'
+        response = client.post(path, json={}, headers={'Graph-First-Page-Limit': '200'})
+        self.assertEqual(response.status_code, 200, response.text)
+        options = factory.return_value.sessions.create.call_args.kwargs
+        self.assertEqual(options['first_page_limit'], 200)
+        self.assertFalse(options['include_total'])
+        self.assertEqual(client.post(path, json={}, headers={'Graph-First-Page-Limit': '501'}).status_code, 422)
+
     def test_connected_page_accepts_bounded_relations_and_endpoint_transport(self):
         app = FastAPI()
         payload = {'kind': 'connected', 'records': [{'id': 'r'}], 'entities': [{'id': 'a'}, {'id': 'b'}]}
