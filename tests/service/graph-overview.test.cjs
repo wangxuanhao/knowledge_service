@@ -6,7 +6,7 @@ const path=require('node:path');
 
 // The coordinator is exercised with the real session loader and transport shape.
 // Only the renderer (a WebGL surface) is replaced in this non-browser cohort.
-function harness({entityCount=4,relationCount=2,failPage=0,mismatch=false,streaming=false}={}){
+function harness({entityCount=4,relationCount=2,failPage=0,mismatch=false,streaming=false,changedPages=[]}={}){
   const calls=[],states=[],renders=[];
   let current={projectId:'p',scope:{known_at:'2026-01-01T00:00:00Z'}},ready=false,visible=true,pages=0;
   const nodes=Array.from({length:entityCount},(_,i)=>({id:'n'+i,kind:'entity',type:'Thing',version_id:'v'+i}));
@@ -18,6 +18,9 @@ function harness({entityCount=4,relationCount=2,failPage=0,mismatch=false,stream
       const base={session_id:id,watermark:1,layout_version:'stable-id-v1'};
       if(!url.endsWith('/page'))return {ok:true,json:async()=>({id,entity_count:streaming?null:entityCount+(mismatch?1:0),relation_count:streaming?null:relationCount,watermark:1,layout_version:base.layout_version})};
       pages++;if(pages===failPage)return {ok:false,json:async()=>({detail:'PG page unavailable'})};
+      if(changedPages.includes(pages))return {ok:false,status:409,json:async()=>({
+        code:'graph_session_invalid',reason:'project_changed',detail:'项目图谱数据已更新'
+      })};
       const offset=Number(body.cursor||0),all=body.kind==='connected'?edges:nodes,records=all.slice(offset,offset+body.limit);
       const entities=nodes.filter(node=>records.some(edge=>edge.subject_id===node.id||edge.object_id===node.id));
       return {ok:true,json:async()=>({...base,kind:body.kind,records,entities,next_cursor:offset+body.limit<all.length?String(offset+body.limit):null})};
@@ -58,6 +61,23 @@ test('default overview requests no counts and keeps totals unknown during a part
   assert.equal(h.view.loader.state,'complete');
   assert.equal(h.view.loader.manifest.entity_count,1000);
   assert.equal(h.view.loader.manifest.relation_count,800);
+});
+
+test('an overview refreshes only the first batch when a project write invalidates its cursor',async()=>{
+  const h=harness({changedPages:[2]});h.setReady(true);
+  await h.coordinator.ensure();
+  assert.equal(h.calls.filter(call=>!call.url.endsWith('/page')).length,2);
+  assert.equal(h.calls.filter(call=>call.url.endsWith('/page')).length,3);
+  assert.equal(h.states.at(-1).kind,'partial');
+  assert.match(h.states.at(-1).message,/已刷新/);
+  assert.equal(h.view.loader.state,'paused');
+});
+
+test('repeated project writes stop after one automatic overview refresh',async()=>{
+  const h=harness({changedPages:[1,2]});h.setReady(true);
+  await h.coordinator.ensure();
+  assert.equal(h.calls.filter(call=>!call.url.endsWith('/page')).length,2);
+  assert.equal(h.states.at(-1).kind,'error');
 });
 
 test('a count-free overview uses the terminal cursor to finish small and empty graphs',async()=>{

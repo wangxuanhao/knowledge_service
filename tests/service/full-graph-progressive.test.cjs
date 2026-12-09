@@ -54,6 +54,20 @@ test('restart draws the first page delivered with the manifest and next keeps th
   assert.equal(loader.state,'complete');
 });
 
+test('an inline entity page completes an isolated graph with unknown totals',async()=>{
+  const {loader,context}=harness();
+  let requests=0;
+  context.fetch=async()=>{
+    requests++;
+    return {ok:true,json:async()=>({id:'session',entity_count:null,relation_count:null,watermark:1,layout_version:'stable-id-v1',
+      first_page:{session_id:'session',kind:'entities',records:[{id:'solo',kind:'entity'}],next_cursor:null,watermark:1,layout_version:'stable-id-v1'}})};
+  };
+  await loader.begin('p',{});
+  assert.equal(requests,1);
+  assert.equal(loader.state,'complete');
+  assert.equal(loader.manifest.entity_count,1);
+});
+
 for(const status of [500,502])test('plain-text HTTP '+status+' reports a graph service failure',async()=>{
   const {loader,context}=harness();
   context.fetch=async()=>({ok:false,status,json:async()=>{throw new SyntaxError('Unexpected token I');}});

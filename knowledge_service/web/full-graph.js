@@ -945,6 +945,11 @@
       this.activeGeometry=null;this.nodeGroups=null;this.nodeRanges=[];this.invalidateViewCache();
     }
   }
+  function projectChanged(error){
+    // Support the same 409 from a server running before the structured reason.
+    return error?.status===409&&error.code==='graph_session_invalid'&&
+      (error.reason==='project_changed'||error.message.startsWith('项目知识或来源已发生变化'));
+  }
   async function request(url,body,signal,headers={}){
     const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(body),signal});
     let payload;
@@ -956,7 +961,7 @@
     }
     if(!response.ok){
       const error=new Error(payload.detail||'全量图读取失败');
-      error.status=response.status;if(payload.code)error.code=payload.code;throw error;
+      error.status=response.status;if(payload.code)error.code=payload.code;if(payload.reason)error.reason=payload.reason;throw error;
     }
     return payload;
   }
@@ -983,7 +988,7 @@
         // Older servers ignore the header and still return a usable manifest.
         const {first_page:firstPage,...manifest}=await request(this.base,scope,signal,{'Graph-First-Page-Limit':String(this.batchSize)});
         if(epoch!==this.epoch)return null;
-        this.manifest=manifest;this.phase=manifest.relation_count===0?'entities':'connected';this.cursor=null;
+        this.manifest=manifest;this.phase=manifest.relation_count===0||firstPage?.kind==='entities'?'entities':'connected';this.cursor=null;
         return await this.next(firstPage);
       }catch(error){if(epoch===this.epoch){this.state='error';this.progress();}throw error;}
     }
@@ -1056,5 +1061,5 @@
     }
     destroy(){this.cancel();this.renderer.destroy();}
   }
-  root.FullGraph={GraphDataset,TypeProjection,Camera,Renderer,SessionLoader,point,relationshipPositions};
+  root.FullGraph={GraphDataset,TypeProjection,Camera,Renderer,SessionLoader,point,relationshipPositions,projectChanged};
 })(typeof window!=='undefined'?window:globalThis);

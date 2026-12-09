@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, StringConstraints, model_validator
 
 from ..models import Scope, Request
+from ..services.graph_sessions import GraphSessionChanged
 from ..services.graph_workspace import GraphWorkspace
 
 
@@ -102,6 +103,9 @@ def install(app, service):
                 limit=body.limit, actor_id=actor.get('id')))
         except PermissionError as exc:
             return JSONResponse(status_code=403, content={'detail': str(exc)})
+        except GraphSessionChanged as exc:
+            return JSONResponse(status_code=409, content={
+                'detail': str(exc), 'code': 'graph_session_invalid', 'reason': 'project_changed'})
         except ValueError as exc:
             return JSONResponse(status_code=409, content={'detail': str(exc), 'code': 'graph_session_invalid'})
 

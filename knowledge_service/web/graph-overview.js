@@ -43,7 +43,7 @@
       }
       return loader;
     }
-    async function open(context,{accepts=()=>true,target,qualify,preserveView=false}={}){
+    async function open(context,{accepts=()=>true,target,qualify,preserveView=false,firstBatchOnly=false}={}){
       // The lease belongs to the live owner; the session reads the frozen
       // originating scope. A page reentry must not replace it with owner scope.
       const lease=explicit(),owned=entry;
@@ -51,7 +51,8 @@
       owned.pending=(async()=>{
         const loader=await view.load({projectId:context.projectId,scope:clone(context.scope),batchSize:200,transactional:true,accepts:active,target,preserveView,
           prepare:async loader=>{
-            if(!await finishBounded(loader,active,owned)||!active())return null;
+            if(!firstBatchOnly&&!await finishBounded(loader,active,owned))return null;
+            if(!active())return null;
             if(qualify)await qualify(loader);
             return loader;
           }});
@@ -69,18 +70,33 @@
       epoch++;view.cancel();const serial=epoch,owned=entry={key,kind:'loading'};
       report('loading',null,'正在读取当前范围的图谱…');
       owned.pending=(async()=>{
-        let loader;
+        let loader,refreshed=false;
+        const active=()=>current(owned,serial);
+        const options={projectId:context.projectId,scope:clone(context.scope),batchSize:200};
         try{
-          loader=await view.load({projectId:context.projectId,scope:clone(context.scope),batchSize:200});
-          if(!current(owned,serial)||!loader)return null;
-          // begin already read one page. Small previews may finish within
-          // an absolute budget of three pages.
-          if(!await finishBounded(loader,()=>current(owned,serial),owned))return null;
+          try{
+            loader=await view.load(options);
+            if(!active()||!loader)return null;
+            // Small previews may finish within an absolute budget of three pages.
+            if(!await finishBounded(loader,active,owned))return null;
+          }catch(error){
+            if(!active()||owned.paused||!root.FullGraph.projectChanged(error))throw error;
+            loader=await view.load({...options,transactional:true,preserveView:true,accepts:active});
+            refreshed=true;
+          }
+          if(!active()||!loader)return null;
           owned.kind=loader.state==='complete'?(loader.dataset.nodeCount?'complete':'empty'):'partial';
-          report(owned.kind,loader,owned.kind==='empty'?emptyGuidance(context.scope).message:owned.kind==='complete'?'当前范围图谱已完整加载。':'当前为局部概览；可加载下一批或自动继续。');
+          const partial=refreshed?'项目数据已更新，已刷新首批图谱。可加载下一批或自动继续。':'当前为局部概览；可加载下一批或自动继续。';
+          report(owned.kind,loader,owned.kind==='empty'?emptyGuidance(context.scope).message:owned.kind==='complete'?'当前范围图谱已完整加载。':partial);
           return loader;
         }catch(error){
-          if(current(owned,serial)&&error.name!=='AbortError'){owned.kind='error';report('error',loader||view.loader,error.message+' 当前图不完整，请重试。');}
+          if(active()&&error.name!=='AbortError'){
+            owned.kind='error';
+            const detail=root.FullGraph.projectChanged(error)
+              ?'项目仍在更新，当前图谱不完整。可稍后重新开始。'
+              :error.message+' 当前图不完整，请重试。';
+            report('error',loader||view.loader,detail);
+          }
           return null;
         }finally{if(entry===owned)owned.pending=null;}
       })();

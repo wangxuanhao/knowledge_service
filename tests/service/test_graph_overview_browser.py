@@ -308,6 +308,35 @@ def test_large_graph_stops_after_first_page_and_manual_cancel_survives_reentry(o
     assert errors == []
 
 
+def test_auto_continue_renews_a_stale_session_once_and_keeps_the_camera(overview_page):
+    page, errors, _, state = overview_page
+    _loaded(page)
+    state.update(nodes=[dict(id=f'n{i}', kind='entity', type='Thing', text=f'实体{i}',
+                            version=1, version_id=f'v{i}') for i in range(401)],
+                 edges=[], entity_count=401, relation_count=0)
+    _restart(page)
+    page.wait_for_function("() => FullGraphView.loader.state === 'paused'")
+    previous = page.evaluate("""() => {
+        window.cameraBeforeRenewal = FullGraphView.renderer.camera;
+        return FullGraphView.loader.manifest.id;
+    }""")
+    before = state['manifests']
+    # The live service may still return the legacy 409 without a reason field.
+    page.route('**/graph-sessions/*/page', lambda route: route.fulfill(status=409, json={
+        'code': 'graph_session_invalid',
+        'detail': '项目知识或来源已发生变化，请重新加载全量图以重新核对资格',
+    }), times=1)
+    page.locator('[data-fg="auto"]').click()
+    page.wait_for_function("""() => document.querySelector('.full-graph-progress')
+        .textContent.includes('已刷新首批图谱')""")
+    assert state['manifests'] == before + 1
+    assert page.evaluate('() => FullGraphView.loader.manifest.id') != previous
+    assert page.evaluate('() => FullGraphView.renderer.camera === window.cameraBeforeRenewal')
+    assert page.evaluate('() => FullGraphView.loader.dataset.nodeCount') == 200
+    assert page.evaluate("() => FullGraphView.loader.state === 'paused' && !FullGraphView.loader.automatic")
+    assert errors == []
+
+
 def test_page_failure_is_not_empty_knowledge_and_can_retry(overview_page):
     page, errors, _, state = overview_page
     _loaded(page)

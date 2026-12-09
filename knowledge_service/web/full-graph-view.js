@@ -201,7 +201,27 @@
     async function advance(automatic=false){
       if(!loader)return;const epoch=run;
       try{const pending=automatic?loader.resume():loader.next();controls();await pending;}
-      catch(error){if(error.name!=='AbortError'&&epoch===run)message(error.message+' 当前图不完整，请重新开始。',true);}
+      catch(error){
+        if(error.name==='AbortError'||epoch!==run)return;
+        if(!window.FullGraph.projectChanged(error)){
+          message(error.message+' 当前图不完整，请重新开始。',true);return;
+        }
+        if(loader.pauseRequested){
+          message('项目数据已更新，加载已暂停。可稍后重新开始。');return;
+        }
+        // Renew once, keeping the last drawn graph and its camera until the
+        // fresh first batch is ready. Do not resume the old automatic sweep.
+        const renewal=refresh({firstBatchOnly:true}),refreshEpoch=run;
+        try{
+          if(await renewal&&refreshEpoch===run){
+            message(loader.state==='complete'?'项目数据已更新，图谱已完整刷新。':'项目数据已更新，已刷新首批图谱。可加载下一批或自动继续。');
+          }
+        }catch(error){
+          if(refreshEpoch===run&&window.FullGraph.projectChanged(error)){
+            message('项目仍在更新，已保留当前画面。可稍后重新开始。',true);
+          }
+        }
+      }
       finally{if(epoch===run)controls();}
     }
     function pause(){window.GraphOverview?.pause();loader?.pause();controls();}
@@ -311,10 +331,10 @@
       message(detail.message+(showCounts?` · 已加载实体 ${loadedCount(detail.loadedEntities,detail.totalEntities)} · 关系 ${loadedCount(detail.loadedRelations,detail.totalRelations)}`:'')+
         (visible&&(renderer.typeFilter||renderer.predicateFilter)?` · 当前可见 ${visible.nodeCount} 实体 / ${visible.edgeCount} 关系`:''),kind==='error',false);
     }
-    async function refresh({accepts=()=>true}={}){
+    async function refresh({accepts=()=>true,firstBatchOnly=false}={}){
       const selectedProject=loadedProject||project();
       const nextScope={...(fixed||scope())};
-      const next=await window.GraphOverview.open({projectId:selectedProject,scope:nextScope},{preserveView:true,
+      const next=await window.GraphOverview.open({projectId:selectedProject,scope:nextScope},{preserveView:true,firstBatchOnly,
         accepts:()=>accepts()&&mode==='full'});
       if(!next||next!==loader||selectedProject!==project())return false;
       renderer.requestDraw();

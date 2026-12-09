@@ -129,6 +129,21 @@ def test_graph_preview_pages_without_counting_and_stops_after_a_project_write(tm
     stale = client.post(page_url, json={'kind': 'entities'})
     assert stale.status_code == 409
     assert stale.json()['code'] == 'graph_session_invalid'
+    assert stale.json()['reason'] == 'project_changed'
+
+
+def test_first_page_with_no_relations_returns_entities_in_the_same_response(tmp_path):
+    from knowledge_service.services.graph_sessions import GraphSessions
+
+    repo = Repository(tmp_path / 'isolated-graph')
+    project = repo.create_project('孤立实体图谱')['id']
+    repo.put_record(project, {'id': 'solo', 'kind': 'entity', 'text': '单独实体'})
+
+    manifest = GraphSessions(repo).create(project, {}, include_total=False, first_page_limit=1)
+    first = manifest['first_page']
+    assert first['watermark'] == manifest['watermark']
+    assert first['kind'] == 'entities' and first['complete']
+    assert [record['id'] for record in first['records']] == ['solo']
 
 
 def test_graph_session_never_includes_out_of_scope_endpoint(tmp_path):

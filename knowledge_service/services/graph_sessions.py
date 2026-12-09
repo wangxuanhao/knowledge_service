@@ -25,6 +25,10 @@ def _independent_read(operation):
     return read
 
 
+class GraphSessionChanged(ValueError):
+    """The project's committed knowledge differs from the session snapshot."""
+
+
 class GraphSessions:
     """A manifest fixes scope and data; every page rechecks current eligibility.
 
@@ -72,7 +76,12 @@ class GraphSessions:
                 session['relation_count'] = self.reads.count(project, scope, kinds=['relation'])
             if first_page_limit is not None:
                 kind = 'entities' if session['relation_count'] == 0 else 'connected'
-                return self._read_page(session, kind, after=None, limit=first_page_limit)
+                page = self._read_page(session, kind, after=None, limit=first_page_limit)
+                if kind == 'connected' and not page['records']:
+                    # An isolated-node graph should also get a useful first batch
+                    # before any subsequent ingest transaction can invalidate it.
+                    return self._read_page(session, 'entities', after=None, limit=first_page_limit)
+                return page
 
     @staticmethod
     def _public(session):
@@ -127,7 +136,7 @@ class GraphSessions:
             self.repo.get_project(project)
             # 项目发生写入或来源撤回后，要求重新建立清单。旧水位的关系和新水位的实体混在一起会导致缺端点，也可能继续展示已撤回知识。
             if self.repo.projections.project_watermark(project) != session['watermark']:
-                raise ValueError('项目知识或来源已发生变化，请重新加载全量图以重新核对资格')
+                raise GraphSessionChanged('项目知识或来源已发生变化，请重新加载全量图以重新核对资格')
             return self._read_page(session, kind, after=after, limit=limit)
 
     def _read_page(self, session, kind, *, after, limit):
