@@ -175,6 +175,25 @@ test('cached sparse relationship pixels darken the background instead of becomin
   renderer.showEdges=false;renderer.draw();assert.deepEqual(gl.pixels,background);
 });
 
+test('switching the canvas theme recolors the cached edges without changing the graph or view',()=>{
+  const {gl,renderer,background}=drawingHarness();renderer.sync();renderer.draw();
+  const dataset=renderer.dataset,camera=renderer.camera,uploads=gl.uploads.length;
+  const lightEdge=gl.pixels.slice();
+  renderer.setCanvasTone('dark');renderer.draw();
+  const darkEdge=gl.pixels.slice();
+  renderer.showEdges=false;renderer.draw();
+  assert.ok(gl.pixels[0]<.1&&gl.pixels[1]<.16,'the opaque canvas uses a deep base color');
+  assert.ok(darkEdge[2]>gl.pixels[2]+.04,'the cached graph lines stay visible on the dark base');
+  assert.equal(renderer.dataset,dataset);
+  assert.equal(renderer.camera,camera);
+  assert.equal(gl.uploads.length,uploads);
+
+  renderer.setCanvasTone('light');renderer.draw();
+  assert.deepEqual(gl.pixels,background);
+  renderer.showEdges=true;renderer.draw();
+  assert.deepEqual(gl.pixels,lightEdge);
+});
+
 test('progressive cache appends new relations within an opacity bucket',()=>{
   const {gl,renderer}=drawingHarness();renderer.buildEdgeCache();
   renderer.dataset.addEdges([{id:'r2',subject_id:'b',object_id:'a'}]);renderer.buildEdgeCache();
@@ -191,8 +210,10 @@ test('isolated entity sweep keeps the completed relationship layer without reupl
   assert.equal(gl.draws.length,drawCount);
 });
 
-test('small partial graphs pad readable node discs while dense normal graphs retain two-pixel nodes',()=>{
+test('overview nodes stay visible as the loaded graph grows',()=>{
   const {gl,renderer}=drawingHarness();renderer.sync();renderer.draw();assert.equal(gl.sizes.at(-1),14+2,'sparse node discs reserve a physical pixel on each side for coverage');
   renderer.dataset.addNodes(Array.from({length:800},(_,i)=>({id:'extra'+i})));renderer.sync();renderer.draw();
-  assert.equal(gl.sizes.at(-1),2);
+  assert.equal(gl.sizes.at(-1),4+2,'four-pixel discs still reserve space for antialiasing');
+  renderer.dataset.addNodes(Array.from({length:4000},(_,i)=>({id:'dense'+i})));
+  assert.equal(renderer.nodeScreenSize(0),3,'denser overviews retain a compact three-pixel minimum');
 });

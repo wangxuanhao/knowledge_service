@@ -64,3 +64,34 @@ body main #tab-search .full-graph-type-pagination{display:flex;align-items:cente
 body main #tab-search .full-graph-type-pagination button{height:24px;padding:2px 7px}
 body main #tab-search .full-graph-types [hidden]{display:none}
 @media(max-width:700px){body main #tab-search .full-graph-locate{order:3;flex-basis:100%;margin-left:0}body main #tab-search .full-graph-options{margin-left:auto}body main #tab-search .full-graph-mode button{padding:5px 7px}}
+
+/* Dense full graphs keep the surrounding workspace controls in the light theme. */
+body main #tab-search #graph-workspace-surface #graph-stage .full-graph-host[data-canvas-tone="dark"]{
+  background:#101d27;
+  border-color:#2d4352;
+}
+.full-graph-host[data-canvas-tone="dark"] .fg-gl:focus-visible{outline:2px solid #72e6d0}
+.full-graph-host[data-canvas-tone="dark"] .fg-hover-card{
+  background:#172a36;
+  border-color:#405b6b;
+  color:#f0fafb;
+  box-shadow:0 8px 24px #050c1273;
+}
+.full-graph-host[data-canvas-tone="dark"] :is(.fg-hover-meta,.fg-hover-id){color:#a9c2cf}
+.full-graph-host[data-canvas-tone="dark"] .fg-hover-kind{color:#83e3d0}
+.full-graph-host[data-canvas-tone="dark"] .fg-hover-id{border-color:#405766}
+.full-graph-host[data-canvas-tone="dark"] .attribute-hover-summary{border-color:#405766}
+.full-graph-host[data-canvas-tone="dark"] .attribute-hover-summary div span{color:#a9c2cf}
+.full-graph-settings-panel .full-graph-tone{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0}
+.full-graph-settings-panel .full-graph-tone select{width:auto;min-width:104px;margin:0}
+body main #tab-search #graph-workspace-surface .full-graph-section:has(>.full-graph-host[data-canvas-tone="dark"])>.retrieval-camera-tools{
+  border-color:#405766;
+  background:#172a36;
+  box-shadow:0 2px 8px #050c1252;
+}
+body main #tab-search #graph-workspace-surface .full-graph-section:has(>.full-graph-host[data-canvas-tone="dark"])>.retrieval-camera-tools button{
+  background:transparent;
+  color:#d2e3eb;
+}
+body main #tab-search #graph-workspace-surface .full-graph-section:has(>.full-graph-host[data-canvas-tone="dark"])>.retrieval-camera-tools button:hover{background:#243b49}
+body main #tab-search #graph-workspace-surface .full-graph-section:has(>.full-graph-host[data-canvas-tone="dark"])>.retrieval-camera-tools button:focus-visible{outline-color:#72e6d0}

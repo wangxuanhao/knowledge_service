@@ -891,8 +891,8 @@ class ScopedReads:
     @_snapshot_read
     def neighbors(self, project, scope, seeds, *, hops=1, max_nodes=500, max_edges=1000,
                   direction='forward', entity_type=None, predicate=None, relationship_types=None):
-        if type(hops) is not int or not 0 <= hops <= 10:
-            raise ValueError('邻域跳数必须是 0 到 10 之间的整数')
+        if type(hops) is not int or not 0 <= hops <= 20:
+            raise ValueError('邻域跳数必须是 0 到 20 之间的整数')
         if type(max_nodes) is not int or not 1 <= max_nodes <= 10000 or type(max_edges) is not int or not 1 <= max_edges <= 10000:
             raise ValueError('无效的邻域预算')
         if direction not in {'forward', 'backward', 'both'}:

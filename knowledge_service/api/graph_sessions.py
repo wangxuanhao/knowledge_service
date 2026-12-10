@@ -30,7 +30,7 @@ class GraphPage(Request):
 # 每个请求都继承项目知识范围，同时分别限制展示的节点与边数量，避免高连接度节点把探索扩到整个项目。
 class GraphNeighborhood(Scope):
     seeds: list[str] = Field(min_length=1, max_length=100)
-    hops: int = Field(default=1, ge=0, le=10, strict=True)
+    hops: int = Field(default=1, ge=0, le=20, strict=True)
     direction: Literal['forward', 'backward', 'both'] = 'both'
     max_nodes: int = Field(default=500, ge=1, le=10000)
     max_edges: int = Field(default=1000, ge=1, le=10000)
@@ -56,7 +56,7 @@ class GraphFilterStep(Request):
 
 # 在邻域约束上增加关系类型条件和逐步筛选条件。关系类型限定可走的边，筛选步骤用来给实体找命中依据。
 class GraphProgressiveSearch(GraphNeighborhood):
-    hops: int = Field(default=2, ge=0, le=10, strict=True)
+    hops: int = Field(default=2, ge=0, le=20, strict=True)
     relationship_types: list[Annotated[str, StringConstraints(
         strip_whitespace=True, min_length=1, max_length=2000)]] = Field(default_factory=list, max_length=100)
     filter_steps: list[GraphFilterStep] = Field(default_factory=list, max_length=50)

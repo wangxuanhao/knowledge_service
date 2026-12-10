@@ -19,7 +19,8 @@ function workspace({reply,seed='a'}={}){
   // The extracted graph methods retain the same owned request/scope state as
   // the page; initialization lives above this bounded method slice.
   const ownedState=source.match(/^  let ontologyLoadGeneration=.*$/m)[0]+'\n'+source.match(/^  let changedGraph=.*$/m)[0];
-  vm.runInContext(ownedState+'\n'+source.slice(source.indexOf('  const graphScope='),source.indexOf('  window.clearGraphWorkspace=')),context);
+  const hopReader=source.slice(source.indexOf('  function readGraphHops('),source.indexOf('  // Full graph, source assertions'));
+  vm.runInContext(ownedState+'\n'+hopReader+source.slice(source.indexOf('  const graphScope='),source.indexOf('  window.clearGraphWorkspace=')),context);
   return {context,store,requests,rendered,elements,draw:context.window.drawGraph};
 }
 test('local graph sends a seed and explicit budgets with the applied search Scope',async()=>{
@@ -36,7 +37,7 @@ test('local graph sends a seed and explicit budgets with the applied search Scop
 });
 
 test('local graph accepts zero and user-entered hops above three without clamping',async()=>{
-  for(const hops of [0,4,10]){const subject=workspace();await subject.draw('a',hops);assert.equal(subject.requests[0].body.hops,hops);}
+  for(const hops of [0,4,20,'20']){const subject=workspace();await subject.draw('a',hops);assert.equal(subject.requests[0].body.hops,Number(hops));}
 });
 test('existing expand control starts a new base for a chosen entity outside the current canvas',async()=>{
   const subject=workspace(),model=require('../../knowledge_service/web/graph-exploration.js');
@@ -47,7 +48,7 @@ test('existing expand control starts a new base for a chosen entity outside the 
 });
 
 test('invalid hop input is rejected before any neighborhood request',async()=>{
-  for(const hops of [-1,11,2.5,'',NaN]){const subject=workspace();await assert.rejects(()=>subject.draw('a',hops),/0.*10.*整数/);assert.equal(subject.requests.length,0);}
+  for(const hops of [-1,21,2.5,'',NaN]){const subject=workspace();await assert.rejects(()=>subject.draw('a',hops),/0.*20.*整数/);assert.equal(subject.requests.length,0);}
 });
 test('local graph without a chosen entity explains how to begin without requesting a full graph',async()=>{
   const subject=workspace({seed:''});await subject.draw();

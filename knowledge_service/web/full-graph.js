@@ -67,7 +67,19 @@
     if(!fallbackColors.has(color))fallbackColors.set(color,rgb(color));
     return fallbackColors.get(color);
   };
-  const theme={};for(const name of ['background','edge','outline','selected'])theme[name]=Array.from(rgb(tokens[name]),value=>value/255);
+  function canvasPaint(colors){
+    const vectors={};
+    for(const name of ['background','edge','outline','selected']){
+      vectors[name]=Array.from(rgb(colors[name]),value=>value/255);
+    }
+    return {...colors,vectors};
+  }
+  const lightPaint=canvasPaint({...tokens,selectedText:'#233c46',smallSelectedText:'#18181b',minimumEdgeOpacity:.018});
+  const darkPaint=canvasPaint({
+    background:'#101d27',edge:'#7196a9',outline:'#243a47',selected:'#72e6d0',
+    text:'#b6cbd4',selectedText:'#f0fafb',smallSelectedText:'#f0fafb',
+    edgeOpacity:.34,minimumEdgeOpacity:.012
+  });
   const goldenAngle=Math.PI*(3-Math.sqrt(5));
   function hashFraction(value){
     let n=2166136261;
@@ -231,7 +243,7 @@
     zoomAt(factor,x,y,w,h){const before=this.screenToWorld(x,y,w,h);this.scale=Math.max(.15,Math.min(1000,this.scale*factor));const after=this.screenToWorld(x,y,w,h);this.x+=before[0]-after[0];this.y+=before[1]-after[1];}
   }
   class Renderer{
-    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null}={}){
+    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null,canvasTone='light'}={}){
       this.host=host;this.dataset=new GraphDataset();this.typeFilter=null;this.typeProjection=null;this.explorationFocus=null;this.camera=new Camera();this.onSelect=onSelect;this.onError=onError;this.onHover=onHover;this.selected=-1;this.selectedEdge=-1;this.hovered=-1;this.showEdges=true;this.showLabels=true;this.destroyed=false;this.pendingFrame=0;this.durations=[];
       host.innerHTML='<canvas class="fg-gl" aria-label="全量实体图谱，可拖动平移和滚轮缩放；拖动实体调整位置" tabindex="0"></canvas><canvas class="fg-labels" aria-hidden="true"></canvas>';
       this.canvas=host.querySelector('.fg-gl');this.labels=host.querySelector('.fg-labels');this.labelContext=this.labels.getContext('2d');
@@ -240,6 +252,7 @@
       this.hoverPreview=root.EntityAttributePanel?.createHoverPreview?.();
       this.gl=this.canvas.getContext('webgl',{alpha:false,antialias:false,preserveDrawingBuffer:false,powerPreference:'high-performance'});
       if(!this.gl)throw new Error('当前浏览器无法创建 WebGL，全量模式不可用。可切回局部探索。');
+      this.canvasTone=canvasTone;this.syncCanvasTone();
       this.setupGL();this.abort=new AbortController();const signal=this.abort.signal;
       let drag=null;
       this.cancelPointerDrag=()=>{drag=null;this.pendingNodeMove=null;};
@@ -324,7 +337,7 @@
       const pv=shader(gl.VERTEX_SHADER,vertexSource),pf=shader(gl.FRAGMENT_SHADER,'precision mediump float;'+pointColor+'uniform highp float u_size;uniform float u_outline;uniform bool u_ring;uniform vec3 u_outlineColor;void main(){float radius=length((gl_PointCoord-vec2(.5))*u_size),outer=(u_size-2.)*.5;float coverage=1.-smoothstep(outer-.5,outer+.5,radius);vec3 color=pointColor();if(u_ring){float inner=outer*.72;coverage*=smoothstep(inner-.5,inner+.5,radius);}else if(u_outline>0.){color=mix(color,u_outlineColor,smoothstep(outer-u_outline-.5,outer-u_outline+.5,radius));}if(coverage<=0.)discard;gl_FragColor=vec4(color,u_color.a*coverage);}');
       this.pointProgram=gl.createProgram();gl.attachShader(this.pointProgram,pv);gl.attachShader(this.pointProgram,pf);gl.linkProgram(this.pointProgram);gl.deleteShader(pv);gl.deleteShader(pf);if(!gl.getProgramParameter(this.pointProgram,gl.LINK_STATUS))throw new Error('实体轮廓绘制程序创建失败');
       this.pointLocations={position:gl.getAttribLocation(this.pointProgram,'a_position'),typeColor:gl.getAttribLocation(this.pointProgram,'a_typeColor')};for(const name of ['center','scale','size','color','ring','outline','outlineColor','vertexColor'])this.pointLocations[name]=gl.getUniformLocation(this.pointProgram,'u_'+name);
-      gl.useProgram(this.pointProgram);gl.uniform3f(this.pointLocations.outlineColor,...theme.outline);
+      gl.useProgram(this.pointProgram);gl.uniform3f(this.pointLocations.outlineColor,...this.canvasPaint.vectors.outline);
       this.classicBuffers={nodes:gl.createBuffer(),grouped:gl.createBuffer(),edges:{buffer:gl.createBuffer(),capacity:0},colors:null};
       this.denseGeometries=new Map();this.activeGeometry=null;this.bindSceneGeometry(null);
       this.nodeRanges=[];this.syncedDataset=null;gl.enableVertexAttribArray(this.locations.position);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
@@ -469,8 +482,29 @@
         geometry.edgeCount=dataset.edgeCount;
       }
     }
+    get canvasPaint(){return this.activeCanvasTone==='dark'?darkPaint:lightPaint;}
+    syncCanvasTone(){
+      const {nodeCount,edgeCount}=this.dataset;
+      const dense=nodeCount>800||edgeCount>4000;
+      const tone=this.canvasTone==='dark'||(this.canvasTone==='auto'&&dense)?'dark':'light';
+      const changed=tone!==(this.activeCanvasTone||'light');
+      if(this.activeCanvasTone!==tone){
+        this.activeCanvasTone=tone;
+        if(this.host?.dataset)this.host.dataset.canvasTone=tone;
+      }
+      if(changed){this.cachedDataset=null;this.invalidateViewCache();}
+      return changed;
+    }
+    setCanvasTone(tone){
+      if(!['auto','light','dark'].includes(tone)||this.canvasTone===tone)return;
+      this.canvasTone=tone;
+      if(!this.syncCanvasTone()||this.destroyed||this.lost)return;
+      if(this.displayDataset.edgeCount)this.buildEdgeCache();
+      this.requestDraw();
+    }
     sync(){
       if(this.destroyed||this.lost)return;this.typeProjection?.sync();const d=this.displayDataset,replace=this.syncedDataset!==d;
+      const paintChanged=this.syncCanvasTone();
       if(this.smallSession&&(d.nodeCount>200||d.edgeCount>400))this.smallSession=false;
       const key=this.smallSession?[d.nodeCount,d.edgeCount,this.width,this.height].join(':'):null,layoutChanged=replace||key!==this.layoutKey;
       if(layoutChanged)this.renderPositions=key?relationshipPositions(d,this.width,this.height,true):d.positions;
@@ -497,8 +531,8 @@
       if(edgesChanged){
         if(d.edgeCount&&d.edgeCount<=curveEdgeLimit)this.syncStrokes(endpoints||d.edgePositions(positions));
         if(layoutChanged)this.cachedDataset=null;
-        this.buildEdgeCache();
       }
+      if(edgesChanged||paintChanged)this.buildEdgeCache();
       this.syncedDataset=d;this.syncedNodes=d.nodeCount;this.syncedEdges=d.edgeCount;this.requestDraw();
     }
     syncClassicGeometry(d,positions,layoutChanged,nodesChanged,edgesChanged){
@@ -642,10 +676,11 @@
       gl.bindBuffer(gl.ARRAY_BUFFER,this.strokeBuffer);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
     }
     drawStrokes(first,count,selected=false){
+      const {vectors,edgeOpacity}=this.canvasPaint;
       const gl=this.gl,p=this.strokeLocations,min=Math.min(this.width,this.height);gl.useProgram(this.strokeProgram);gl.disableVertexAttribArray(this.locations.position);gl.disableVertexAttribArray(this.pointLocations.position);gl.disableVertexAttribArray(this.cacheLocations.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.strokeBuffer);
       for(const [offset,name] of ['position','target','corner'].entries()){gl.enableVertexAttribArray(p[name]);gl.vertexAttribPointer(p[name],2,gl.FLOAT,false,24,offset*8);}
       gl.uniform1f(p.curveness,tokens.edgeCurveness);gl.uniform1f(p.maxBend,maxCurveControlOffset*this.dpr);
-      gl.uniform2f(p.center,this.camera.x,this.camera.y);gl.uniform2f(p.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(p.viewport,this.canvas.width,this.canvas.height);gl.uniform1f(p.width,(selected?tokens.selectedEdgeWidth:tokens.edgeWidth)*this.dpr);gl.uniform4f(p.color,...(selected?theme.selected:theme.edge),selected ? 1 : this.focusNodes ? .1 : tokens.edgeOpacity);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLES,first*6,count*6);
+      gl.uniform2f(p.center,this.camera.x,this.camera.y);gl.uniform2f(p.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(p.viewport,this.canvas.width,this.canvas.height);gl.uniform1f(p.width,(selected?tokens.selectedEdgeWidth:tokens.edgeWidth)*this.dpr);gl.uniform4f(p.color,...(selected?vectors.selected:vectors.edge),selected ? 1 : this.focusNodes ? .1 : edgeOpacity);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLES,first*6,count*6);
       for(const name of ['position','target','corner'])gl.disableVertexAttribArray(p[name]);
     }
     invalidateViewCache(){this.viewSnapshot=null;this.viewStableFrames=0;this.usedViewCache=false;}
@@ -664,7 +699,7 @@
       if(available<size/2+2)return false;
       const d=this.displayDataset,positions=this.renderPositions||d.positions;
       if(this.selected>=0){
-        const at=this.selected*2,[x,y]=this.camera.worldToScreen(positions[at],positions[at+1],this.width,this.height),ring=(size+8)/2+2;
+        const at=this.selected*2,[x,y]=this.camera.worldToScreen(positions[at],positions[at+1],this.width,this.height),ring=(size+8)/2+1/this.dpr;
         if(x<ring||x>this.width-ring||y<ring||y>this.height-ring)return false;
       }
       // Most views fit with the conservative sag allowance. Near the boundary,
@@ -709,10 +744,11 @@
     }
     buildEdgeCache(){
       const gl=this.gl,l=this.locations,count=this.displayDataset.edgeCount;
+      const paint=this.canvasPaint;
       // Sparse first batches need readable lines. Rebuild only when density
       // crosses a power-of-two bucket; otherwise append the new line segments.
       const bucket=Math.max(0,Math.floor(Math.log2(Math.max(1,count/400))));
-      const opacity=Math.max(.018,tokens.edgeOpacity/Math.sqrt(2**bucket));
+      const opacity=Math.max(paint.minimumEdgeOpacity,paint.edgeOpacity/Math.sqrt(2**bucket));
       const bounds=this.nodeBounds,edited=this.manualPositions?.size&&bounds;
       const extent=edited?[Math.max(1.05,Math.abs(bounds.minX)*1.05,Math.abs(bounds.maxX)*1.05),Math.max(1.05,Math.abs(bounds.minY)*1.05,Math.abs(bounds.maxY)*1.05)]:[1.05,1.05];
       const rebuild=this.cachedDataset!==this.displayDataset||this.cacheOpacity!==opacity||this.cachedRelations>count||extent.some((value,i)=>value!==this.cacheExtent?.[i]);
@@ -722,7 +758,7 @@
       if(first===count)return;
       gl.bindFramebuffer(gl.FRAMEBUFFER,this.cacheFramebuffer);gl.viewport(0,0,this.cacheSize,this.cacheSize);
       if(rebuild){gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);}
-      gl.useProgram(this.program);if(this.viewLocations)gl.disableVertexAttribArray(this.viewLocations.position);gl.disableVertexAttribArray(this.cacheLocations.position);gl.disableVertexAttribArray(this.pointLocations.position);gl.enableVertexAttribArray(l.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.edgeBuffer);gl.vertexAttribPointer(l.position,2,gl.FLOAT,false,0,0);gl.uniform2f(l.center,0,0);gl.uniform2f(l.scale,1/extent[0],1/extent[1]);gl.uniform1i(l.point,false);gl.uniform4f(l.color,...theme.edge,opacity);
+      gl.useProgram(this.program);if(this.viewLocations)gl.disableVertexAttribArray(this.viewLocations.position);gl.disableVertexAttribArray(this.cacheLocations.position);gl.disableVertexAttribArray(this.pointLocations.position);gl.enableVertexAttribArray(l.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.edgeBuffer);gl.vertexAttribPointer(l.position,2,gl.FLOAT,false,0,0);gl.uniform2f(l.center,0,0);gl.uniform2f(l.scale,1/extent[0],1/extent[1]);gl.uniform1i(l.point,false);gl.uniform4f(l.color,...paint.vectors.edge,opacity);
       // RGB is premultiplied in the texture, while alpha must remain alpha,
       // not alpha squared. draw() composites that texture with ONE below.
       gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
@@ -735,7 +771,9 @@
     zoom(factor){if(!Number.isFinite(factor)||factor<=0)return;this.camera.zoomAt(factor,this.width/2,this.height/2,this.width,this.height);this.requestDraw();}
     requestDraw(){if(!this.pendingFrame&&!this.destroyed)this.pendingFrame=requestAnimationFrame(()=>{this.flushNodeMove();this.pendingFrame=0;this.draw();});}
     draw(){
-      if(this.destroyed||this.lost)return;const started=performance.now(),gl=this.gl,l=this.locations,min=Math.min(this.width,this.height);gl.viewport(0,0,this.canvas.width,this.canvas.height);gl.clearColor(...theme.background,1);gl.clear(gl.COLOR_BUFFER_BIT);this.usedViewCache=false;
+      if(this.destroyed||this.lost)return;
+      const theme=this.canvasPaint.vectors;
+      const started=performance.now(),gl=this.gl,l=this.locations,min=Math.min(this.width,this.height);gl.viewport(0,0,this.canvas.width,this.canvas.height);gl.clearColor(...theme.background,1);gl.clear(gl.COLOR_BUFFER_BIT);this.usedViewCache=false;
       if(this.drawViewCache()){this.finishFrame(started);return;}
       const active=this.smallSession&&this.hovered>=0?this.hovered:this.selected;
       const focus=this.smallSession&&active>=0?new Set([active]):null;
@@ -755,9 +793,12 @@
         }
       }
       const size=this.nodeScreenSize(0);
-      const smoothPoints=size>=5,p=smoothPoints?this.pointLocations:l;
+      const smoothPoints=size>=4,p=smoothPoints?this.pointLocations:l;
       gl.useProgram(smoothPoints?this.pointProgram:this.program);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.disableVertexAttribArray(this.cacheLocations.position);gl.disableVertexAttribArray(l.position);gl.enableVertexAttribArray(p.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.groupedNodeBuffer);gl.vertexAttribPointer(p.position,2,gl.FLOAT,false,0,0);gl.uniform2f(p.center,this.camera.x,this.camera.y);gl.uniform2f(p.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform1f(p.size,size*this.dpr+(smoothPoints?2:0));
-      if(smoothPoints){gl.uniform1i(p.ring,false);gl.uniform1f(p.outline,tokens.nodeOutlineWidth*this.dpr);}else gl.uniform1i(l.point,true);
+      if(smoothPoints){
+        gl.uniform1i(p.ring,false);gl.uniform1f(p.outline,size>=5?tokens.nodeOutlineWidth*this.dpr:0);
+        if(p.outlineColor!=null)gl.uniform3f(p.outlineColor,...theme.outline);
+      }else gl.uniform1i(l.point,true);
       if(this.useNodeColorBuffer){
         gl.bindBuffer(gl.ARRAY_BUFFER,this.nodeColorBuffer);gl.enableVertexAttribArray(p.typeColor);gl.vertexAttribPointer(p.typeColor,3,gl.UNSIGNED_BYTE,true,0,0);
         gl.uniform1i(p.vertexColor,true);gl.uniform4f(p.color,0,0,0,1);gl.drawArrays(gl.POINTS,0,this.displayDataset.nodeCount);
@@ -769,6 +810,7 @@
     }
     finishFrame(started){this.drawLabels();this.drawnNodes=this.displayDataset.nodeCount;this.drawnEdges=this.showEdges?this.displayDataset.edgeCount:0;this.durations.push(performance.now()-started);if(this.durations.length>600)this.durations.shift();}
     drawRelationDirections(ctx,d,positions){
+      const paint=this.canvasPaint;
       const project=index=>this.camera.worldToScreen(positions[index*2],positions[index*2+1],this.width,this.height);
       const curved=d.edgeCount<=curveEdgeLimit;
       const arrow=edge=>{
@@ -787,17 +829,18 @@
           if(focusId&&(edge.subject_id===focusId||edge.object_id===focusId))highlighted.push(edge);
           else if(arrow(edge)&&++drawn===400)break;
         }
-        ctx.fillStyle=tokens.edge;ctx.globalAlpha=focusId?.1:tokens.edgeOpacity;ctx.fill();
+        ctx.fillStyle=paint.edge;ctx.globalAlpha=focusId?.1:paint.edgeOpacity;ctx.fill();
         ctx.globalAlpha=1;
       }
-      if(highlighted.length){ctx.beginPath();highlighted.forEach(arrow);ctx.fillStyle=tokens.selected;ctx.fill();}
+      if(highlighted.length){ctx.beginPath();highlighted.forEach(arrow);ctx.fillStyle=paint.selected;ctx.fill();}
     }
     drawLabels(){
       const ctx=this.labelContext,d=this.displayDataset,positions=this.renderPositions||d.positions;ctx.setTransform(this.dpr,0,0,this.dpr,0,0);ctx.clearRect(0,0,this.width,this.height);
       if(this.explorationFocus){this.drawExplorationFocus(ctx,positions);return;}
       if(this.showEdges&&d.edgeCount&&(d.edgeCount<=curveEdgeLimit||this.selectedEdge>=0))this.drawRelationDirections(ctx,d,positions);
       if(this.showLabels===false||this.width<16||this.height<24)return;
-      ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=tokens.text;
+      const paint=this.canvasPaint;
+      ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.text;
       if(this.smallSession){this.drawSmallLabels(ctx,positions);return;}
       const occupied=[],small=d.nodeCount<=800,budget=small?50:70;
       const label=(i,selected=false)=>{
@@ -807,7 +850,9 @@
         if(width>this.width-8){while(text.length&&ctx.measureText(text+'…').width>this.width-8)text=text.slice(0,-1);text+='…';width=ctx.measureText(text).width;}
         const left=selected?Math.max(4,Math.min(x+8,this.width-width-4)):x+8,top=selected?Math.max(4,Math.min(y-19,this.height-20)):y-19;
         if(!selected&&(left<4||left+width>this.width-4||top<4||top+16>this.height-4||occupied.some(box=>left<box.right+4&&left+width+4>box.left&&top<box.bottom+4&&top+20>box.top)))return;
+        if(selected){ctx.shadowColor=paint.background;ctx.shadowBlur=4;ctx.fillStyle=paint.selectedText;}
         ctx.fillText(text,left,top+12);occupied.push({left,right:left+width,top,bottom:top+16});
+        if(selected){ctx.shadowBlur=0;ctx.fillStyle=paint.text;}
       };
       // Reserve the selected name first. Sampling and accepted labels stay
       // bounded even when close zoom leaves most candidates off screen.
@@ -816,6 +861,7 @@
     }
     drawExplorationFocus(ctx,positions){
       const focus=this.explorationFocus,d=this.displayDataset;if(focus.dataset!==d)return;
+      const paint=this.canvasPaint;
       const project=index=>this.camera.worldToScreen(positions[index*2],positions[index*2+1],this.width,this.height);
       const radius=index=>this.nodeScreenSize(index)/2;
       ctx.save();ctx.globalAlpha=1;ctx.lineCap='round';
@@ -825,8 +871,8 @@
           const [ax,ay]=project(a),[bx,by]=project(b),[cx,cy]=curveControlPoint(ax,ay,bx,by);
           ctx.beginPath();ctx.moveTo(ax,ay);ctx.quadraticCurveTo(cx,cy,bx,by);
           const active=id===selected;
-          ctx.strokeStyle=active?tokens.selected:tokens.edge;ctx.lineWidth=active?tokens.selectedEdgeWidth:tokens.edgeWidth;
-          ctx.globalAlpha=active?1:tokens.edgeOpacity;ctx.stroke();
+          ctx.strokeStyle=active?paint.selected:paint.edge;ctx.lineWidth=active?tokens.selectedEdgeWidth:tokens.edgeWidth;
+          ctx.globalAlpha=active?1:paint.edgeOpacity;ctx.stroke();
           ctx.beginPath();
           if(traceArrow(ctx,ax,ay,bx,by,cx,cy,radius(b),this.width,this.height)){
             ctx.fillStyle=ctx.strokeStyle;ctx.fill();
@@ -834,17 +880,18 @@
         }
       }
       ctx.globalAlpha=1;
-      for(const index of focus.nodeIndices){const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,radius(index),0,Math.PI*2);ctx.fillStyle='rgb('+Array.from(nodeRGB(d.records[index])).join(',')+')';ctx.fill();ctx.strokeStyle=tokens.outline;ctx.lineWidth=tokens.nodeOutlineWidth;ctx.stroke();}
-      if(focus.nodeIndices.includes(this.selected)){const [x,y]=project(this.selected);ctx.beginPath();ctx.arc(x,y,radius(this.selected)+4,0,Math.PI*2);ctx.strokeStyle=tokens.selected;ctx.lineWidth=2;ctx.stroke();}
+      for(const index of focus.nodeIndices){const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,radius(index),0,Math.PI*2);ctx.fillStyle='rgb('+Array.from(nodeRGB(d.records[index])).join(',')+')';ctx.fill();ctx.strokeStyle=paint.outline;ctx.lineWidth=tokens.nodeOutlineWidth;ctx.stroke();}
+      if(focus.nodeIndices.includes(this.selected)){const [x,y]=project(this.selected);ctx.beginPath();ctx.arc(x,y,radius(this.selected)+4,0,Math.PI*2);ctx.strokeStyle=paint.selected;ctx.lineWidth=2;ctx.stroke();}
       if(this.showLabels!==false&&this.width>=16&&this.height>=24){
         const occupied=[],order=focus.nodeIndices.includes(this.selected)?[this.selected,...focus.nodeIndices.filter(index=>index!==this.selected)]:focus.nodeIndices;let candidates=0;
-        ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=tokens.text;
+        ctx.font='12px "Microsoft YaHei",sans-serif';
         for(const index of order){
           if(candidates++>=20)break;const [x,y]=project(index);if(x<0||x>this.width||y<0||y>this.height)continue;
           const selected=index===this.selected,row=d.records[index];let text=String(row.text||row.id).slice(0,45),width=ctx.measureText(text).width;
           if(width>this.width-8){while(text.length&&ctx.measureText(text+'…').width>this.width-8)text=text.slice(0,-1);text+='…';width=ctx.measureText(text).width;}
           const left=selected?Math.max(4,Math.min(x+radius(index)+5,this.width-width-4)):x+radius(index)+5,top=selected?Math.max(4,Math.min(y-19,this.height-20)):y-19;
           if(!selected&&(left<4||left+width>this.width-4||top<4||top+16>this.height-4||occupied.some(box=>left<box.right+4&&left+width+4>box.left&&top<box.bottom+4&&top+20>box.top)))continue;
+          ctx.fillStyle=selected?paint.selectedText:paint.text;
           ctx.fillText(text,left,top+12);occupied.push({left,right:left+width,top,bottom:top+16});
         }
       }
@@ -854,10 +901,12 @@
       if(this.smallSession)return smallNodeSize(this.nodeSizes?.[index]||16,this.camera.scale);
       const count=this.displayDataset.nodeCount;
       if(count<=200)return 14;
-      return Math.min(10,Math.max(count<=800?10:2,Math.sqrt(this.camera.scale)*2));
+      const minimum=count<=800?10:count<=denseNodeThreshold?4:3;
+      return Math.min(10,Math.max(minimum,Math.sqrt(this.camera.scale)*2));
     }
     drawSmallLabels(ctx,positions){
       const d=this.displayDataset,occupied=[],centers=d.records.map((_,i)=>this.camera.worldToScreen(positions[i*2],positions[i*2+1],this.width,this.height)),order=d.records.map((_,i)=>i);
+      const paint=this.canvasPaint;
       const active=this.hovered>=0?this.hovered:this.selected;
       if(active>=0){order.sort((a,b)=>Number(this.focusNodes?.has(b))-Number(this.focusNodes?.has(a)));order.splice(order.indexOf(active),1);order.unshift(active);}
       const overlaps=(a,b,gap=3)=>a.left<b.right+gap&&a.right+gap>b.left&&a.top<b.bottom+gap&&a.bottom+gap>b.top;
@@ -871,7 +920,7 @@
           if(selected){left=Math.max(4,Math.min(left,this.width-width-4));top=Math.max(4,Math.min(top,this.height-20));}
           const box={left,right:left+width,top,bottom:top+16};
           if(!selected&&(left<4||box.right>this.width-4||top<4||box.bottom>this.height-4||occupied.some(other=>overlaps(box,other))||centers.some(([nx,ny],j)=>j!==i&&overlaps(box,{left:nx-this.nodeScreenSize(j)/2,right:nx+this.nodeScreenSize(j)/2,top:ny-this.nodeScreenSize(j)/2,bottom:ny+this.nodeScreenSize(j)/2},1))))continue;
-          ctx.globalAlpha=this.focusNodes&&!this.focusNodes.has(i) ? .12 : 1;ctx.fillStyle=selected?'#18181b':tokens.text;ctx.fillText(text,left,top+12);ctx.globalAlpha=1;occupied.push(box);break;
+          ctx.globalAlpha=this.focusNodes&&!this.focusNodes.has(i) ? .12 : 1;ctx.fillStyle=selected?paint.smallSelectedText:paint.text;ctx.fillText(text,left,top+12);ctx.globalAlpha=1;occupied.push(box);break;
         }
       }
     }

@@ -121,6 +121,25 @@ def test_search_local_action_uses_current_hops_even_with_cached_full_target(over
     assert errors == []
 
 
+def test_type_twenty_hops_and_press_enter_to_expand_without_fetching_on_edit(overview_page):
+    page, errors, calls, state = overview_page
+    _loaded(page)
+    _search(page, [state['nodes'][0]])
+    _local(page, 'n0')
+    page.wait_for_function("() => document.getElementById('graph-node').value === 'n0'")
+    before = len(calls)
+    field = page.locator('#graph-hops')
+    assert page.locator('#graph-hop-range').inner_text() == '0–20'
+    field.fill('20')
+    assert not _neighborhoods(calls[before:])
+    field.press('Enter')
+    page.wait_for_function("() => document.getElementById('graph-summary').textContent.includes('局部邻域 20 跳')")
+    requests = _neighborhoods(calls[before:])
+    assert len(requests) == 1 and requests[0]['hops'] == 20
+    assert requests[0]['max_nodes'] == 500 and requests[0]['max_edges'] == 1000
+    assert errors == []
+
+
 def test_rendered_actions_follow_hop_edits_without_fetching_or_relabelling_applied_scene(overview_page):
     page, errors, calls, state = overview_page
     _loaded(page)

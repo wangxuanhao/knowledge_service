@@ -227,7 +227,7 @@
           <p data-ns="seed" class="neighborhood-seed" role="status">从图上选择起点，或在顶部搜索实体。</p>
           <div class="neighborhood-settings-grid">
             <label>遍历方向<select data-ns="direction"><option value="both">双向</option><option value="forward">沿关系箭头</option><option value="backward">逆关系箭头</option></select></label>
-            <label>最大跳数<input data-ns="hops" type="number" min="0" max="10" step="1" value="2" required></label>
+            <label>最大跳数<input data-ns="hops" type="number" inputmode="numeric" min="0" max="20" step="1" value="2" required></label>
           </div>
           <details class="neighborhood-types"><summary data-ns="types-summary">允许的关系类型 · 全部</summary><div data-ns="types"></div></details>
           <button data-ns="run">检索邻域</button>

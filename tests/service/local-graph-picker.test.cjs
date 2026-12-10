@@ -85,7 +85,7 @@ test('explicit local relation expands both endpoints while retaining its exact e
 
 test('invalid explicit local hops reject before reading or replacing a valid graph',async()=>{
   const subject=harness();const graph=subject.context.ui.graph={nodes:[],edges:[]};
-  await assert.rejects(subject.context.window.openKnowledgeRecord({id:'selected',kind:'entity',view:'local',hops:1.5}),/0–10/);
+  await assert.rejects(subject.context.window.openKnowledgeRecord({id:'selected',kind:'entity',view:'local',hops:1.5}),/0–20/);
   assert.equal(subject.requests.length,0);assert.equal(subject.context.ui.graph,graph);
 });
 
