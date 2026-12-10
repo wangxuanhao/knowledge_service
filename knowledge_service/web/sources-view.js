@@ -836,8 +836,10 @@
         return;
       }
       await content.render();
+      const importedTranscript=['provided_asr_json','provided_asr_txt'].includes(doc.metadata?.transcript_origin);
       window.SourceReader?.addVideoTranscript?.({host:body,projectId:project,versionId:version,
-        doc:media?.source||doc.metadata,view:content,location:media?.location});
+        doc:media?.source||doc.metadata,view:content,location:media?.location,
+        transcriptText:importedTranscript?(doc.text||''):undefined});
       if(media&&content.active()){
         const {location}=media;
         const positioned=Number.isFinite(location.start_ms)?content.seekVideo(location.asset_id,location.start_ms):

@@ -95,6 +95,7 @@
       const ticket=++serial,body={...clone(criteria),cursor:cursors[index],limit:50};
       const result=await request(body);if(ticket!==serial)return null;
       state={records:result.records||[],total:result.total,next_cursor:result.next_cursor||null,page:index};
+      if(result.endpoint_names!=null)state.endpoint_names=result.endpoint_names;
       return {...state};
     }
     return {

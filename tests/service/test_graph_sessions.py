@@ -219,6 +219,13 @@ def test_exact_page_record_ids_do_not_filter_relation_or_attribute_endpoints(tmp
     response = client.post(path,json={**scope,'record_ids':['r','p']})
     assert response.status_code == 200, response.text
     assert {row['id'] for row in response.json()['records']} == {'r','p'}
+    # The ledger obtains the names under the same snapshot as the qualified relation page.
+    response = client.post(path,json={**scope,'kinds':['relation'],'include_total':False})
+    assert response.status_code == 200, response.text
+    assert response.json()['endpoint_names'] == {'a':'甲','b':'乙'}
+    hidden_scope = {'filters':{'field':'metadata.region','op':'eq','value':'上海'}}
+    response = client.post(path,json={**hidden_scope,'kinds':['relation']})
+    assert response.json()['endpoint_names'] == {}
     assert client.post(path,json={'record_ids':['r'], 'filters':{'field':'metadata.region','op':'eq','value':'上海'}}).json()['records'] == []
 
 

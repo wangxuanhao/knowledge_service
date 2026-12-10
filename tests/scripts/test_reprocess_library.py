@@ -74,8 +74,22 @@ class LibraryRunTests(unittest.TestCase):
         self.assertEqual(self.requests[0], self.requests[1])
         self.assertEqual([item['document_ids'] for item in self.requests], [['a', 'b'], ['a', 'b'], ['c']])
         self.assertEqual(len(self.receipts), 2)
-        self.assertTrue(self.requests[0]['extract_attributes'])
+        self.assertFalse(self.requests[0]['extract_attributes'])
         self.assertEqual(self.requests[0]['extraction_context'], 'chunks')
+
+    def test_attribute_extraction_is_an_explicit_frozen_opt_in(self):
+        self.run_script(extract_attributes=True)
+        with self.assertRaises(ValueError):
+            self.run_script(execute=True, extract_attributes=False)
+        self.assertEqual(self.run_script(execute=True), 0)
+        self.assertTrue(all(item['extract_attributes'] for item in self.requests))
+
+    def test_plan_submits_only_its_frozen_model_profile(self):
+        self.run_script(llm_profile_id='fixture-flash')
+        with self.assertRaises(ValueError):
+            self.run_script(execute=True, llm_profile_id='fixture-dsv4')
+        self.assertEqual(self.run_script(execute=True), 0)
+        self.assertTrue(all(item['llm_profile_id'] == 'fixture-flash' for item in self.requests))
 
     def test_restart_during_poll_resumes_from_saved_receipt(self):
         self.run_script()
@@ -86,6 +100,25 @@ class LibraryRunTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.run_script(execute=True), 0)
         self.assertEqual(len(self.requests), 2)
+
+    def test_explicit_script_confirmation_runs_after_extraction_and_resumes(self):
+        self.run_script()
+        confirmations = []
+
+        def confirm(project, batch):
+            confirmations.append((project, batch))
+            if batch == 'batch-2' and len(confirmations) == 2:
+                raise InterruptedError('stopped after writing')
+            return {'status': 'completed', 'confirmed': 4, 'needs_review': 1}
+
+        with self.assertRaises(InterruptedError):
+            self.run_script(execute=True, confirm_batch=confirm)
+        self.assertEqual(self.run_script(execute=True, confirm_batch=confirm), 0)
+        self.assertEqual(confirmations, [('project', 'batch-1'), ('project', 'batch-2'),
+                                         ('project', 'batch-2')])
+        self.assertEqual(len(self.requests), 2)
+        state = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(state['batches']['2']['graph_confirmation']['confirmed'], 4)
 
     def test_paused_and_failed_batches_stop_new_work_until_resolved_or_allowed(self):
         self.run_script()

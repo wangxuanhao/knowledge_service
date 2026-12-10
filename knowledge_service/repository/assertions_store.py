@@ -191,15 +191,23 @@ class AssertionStore:
         with self._lock:
             return [dict(row) for row in self._db.execute(sql, values).fetchall()]
 
-    def export(self, project_id):
-        """导出该项目的全部断言与事件（供一致性快照）。"""
+    def export(self, project_id, *, adoption_ids=None):
+        """Keep every decided assertion and the untouched candidates being adopted."""
+        parameters = (project_id,)
+        scope = ''
+        joined = ''
+        if adoption_ids is not None:
+            scope = """AND (a.status<>'pending' OR a.decision_version<>1
+                         OR a.canonical_record_id IS NOT NULL OR a.id=ANY(?::text[]))"""
+            parameters = (project_id, adoption_ids)
+            joined = 'JOIN assertions a ON a.project_id=e.project_id AND a.id=e.assertion_id'
         with self._lock:
             assertions = [self._assertion(row) for row in self._db.execute(
-                'SELECT * FROM assertions WHERE project_id=? ORDER BY created_at,id',
-                (project_id,)).fetchall()]
+                f'SELECT a.* FROM assertions a WHERE a.project_id=? {scope} ORDER BY a.created_at,a.id',
+                parameters).fetchall()]
             events = [dict(row) for row in self._db.execute(
-                'SELECT * FROM assertion_events WHERE project_id=? ORDER BY created_at,seq',
-                (project_id,)).fetchall()]
+                f'SELECT e.* FROM assertion_events e {joined} WHERE e.project_id=? {scope} ORDER BY e.created_at,e.seq',
+                parameters).fetchall()]
         return assertions, events
 
     # ------------------------------------------------------------------ 状态机

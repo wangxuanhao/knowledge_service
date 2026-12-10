@@ -31,7 +31,8 @@ function harness({labels={}}={}){
   const modes=new Element(),buttons=['local','full'].map(mode=>Object.assign(new Element(),{dataset:{fgMode:mode}}));
   modes.groups=new Map([['[data-fg-mode]',buttons]]);
   const section=new Element(),parts=new Map();
-  for(const selector of ['.full-graph-host','.full-graph-progress','.full-graph-batches','.fg-scope-note','.full-graph-type-controls','.full-graph-type-summary','.full-graph-type-empty','.full-graph-type-heading','.full-graph-type-row','.full-graph-type-page','.full-graph-type-pagination',...['load','next','auto','pause','restart','cancel','reset','zoom-in','zoom-out','query','locate','edges','all-types','type-prev','type-next'].map(action=>'[data-fg="'+action+'"]')])parts.set(selector,new Element());
+  for(const selector of ['.full-graph-host','.full-graph-progress','.full-graph-batches','.fg-scope-note','.full-graph-type-controls','.full-graph-type-summary','.full-graph-type-empty','.full-graph-type-heading','.full-graph-type-row','.full-graph-type-page','.full-graph-type-pagination',...['load','next','auto','pause','restart','cancel','reset','zoom-in','zoom-out','query','locate','edges','tone','all-types','type-prev','type-next'].map(action=>'[data-fg="'+action+'"]')])parts.set(selector,new Element());
+  parts.get('[data-fg="tone"]').value='auto';
   section.children=parts;
   let created=0,cancelled=0,resizeCount=0,resetCount=0,projectChanges=0,drawerCloses=0,loaded=[],actions=[],manifestRequest=null;
   class GraphDataset {
@@ -43,6 +44,7 @@ function harness({labels={}}={}){
   const located=[],selected=[],filters=[],colors=[];
   class Renderer {
     constructor(host,options){this.setDataset(initialData());this.options=options;this.camera={scale:1};this.width=800;this.height=500;}
+    setCanvasTone(tone){this.canvasTone=tone;}
     resize(){resizeCount++;}reset(){resetCount++;}zoom(factor){this.camera.scale*=factor;}
     locate(id){if(!this.displayDataset.nodeIndex.has(id))return false;located.push(id);return true;}
     focusRecord(record){const accepted=focusRecord.call(this,record);if(accepted)located.push(record.id);return accepted;}
@@ -109,6 +111,17 @@ test('full loading and selection retain the page-owned metadata, temporal and on
   assert.equal(subject.selected.at(-1).id,'r1');
   assert.match(subject.parts.get('.full-graph-progress').textContent,/实体.*150,001/,'locating a record retains partial counts');
   subject.view.switchMode('local');assert.ok(subject.cancelled>0);
+});
+
+test('full graph settings label the relation checkbox and apply a canvas tone without reloading',async()=>{
+  const subject=harness();
+  assert.match(subject.section.innerHTML,/<label class="check"><input type="checkbox" data-fg="edges"/);
+  await subject.view.load();
+  assert.equal(subject.view.renderer.options.canvasTone,'auto');
+  const tone=subject.parts.get('[data-fg="tone"]');
+  tone.value='dark';tone.listeners.change();
+  assert.equal(subject.view.renderer.canvasTone,'dark');
+  assert.equal(subject.loaded.length,1);
 });
 
 test('full mode waits for explicit first batch and exposes partial counts with resume controls',async()=>{
@@ -213,7 +226,7 @@ test('restart keeps old categories and totals cleared while the new manifest is 
     assert.equal(subject.typeButtons().length,0,'the old begin/cancel progress must not repopulate cleared categories');
     assert.equal(subject.parts.get('.full-graph-type-summary').textContent,'');
     assert.equal(subject.parts.get('[data-fg="all-types"]').textContent,'全部类型 · 0');
-    assert.equal(subject.parts.get('.full-graph-progress').textContent,'正在核对图谱范围与完整清单…');
+    assert.equal(subject.parts.get('.full-graph-progress').textContent,'正在读取当前范围的首批图谱…');
   }finally{release();await pending;}
   assert.equal(subject.typeButtons().length,2);assert.equal(subject.view.renderer.typeFilter,null);
 });

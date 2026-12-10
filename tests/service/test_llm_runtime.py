@@ -1,5 +1,6 @@
 """An operation keeps its model even when another request changes the default."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 from types import SimpleNamespace
 
@@ -37,6 +38,57 @@ def test_dsv4_turns_off_thinking_in_semantica_requests(monkeypatch):
     assert completion_options('previous-model') == {}
     assert calls == [{'model': 'dsv4', 'messages': [{'role': 'user', 'content': 'Reply OK'}],
                       'temperature': 0.5, 'top_p': 0.95, 'chat_template_kwargs': {'thinking': False}}]
+
+
+def test_official_flash_uses_non_thinking_json_without_vllm_parameters(monkeypatch):
+    from knowledge_service.integrations import semantica_adapter
+
+    providers = pytest.importorskip('semantica.semantic_extract.providers')
+    OpenAI = pytest.importorskip('openai').OpenAI
+    calls = []
+
+    def respond(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={'choices': [{'message': {'content': '{}'}}]})
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(semantica_adapter, 'external_client',
+                        lambda *a, **kw: httpx.Client(transport=transport), raising=False)
+    url = 'https://api.deepseek.com'
+    with OpenAI(base_url=url, api_key='fixture',
+                http_client=httpx.Client(transport=transport)) as client:
+        monkeypatch.setattr(providers.OpenAIProvider, '_init_client',
+                            lambda provider: setattr(provider, 'client', client))
+        provider = providers.create_provider(semantica_adapter._semantica_provider('deepseek-flash', url),
+                                             use_pool=False, model='deepseek-flash', base_url=url)
+        assert provider.generate_structured('Return a JSON object') == {}
+    assert calls[0]['thinking'] == {'type': 'disabled'}
+    assert calls[0]['response_format'] == {'type': 'json_object'}
+    assert 'chat_template_kwargs' not in calls[0]
+
+
+def test_batch_profile_overrides_the_project_default_and_survives_resume():
+    from knowledge_service.core.llm_config import bound_llm
+    from knowledge_service.services.llm_models import LLMModels
+    from knowledge_service.services.llm_runtime import pin_project_llm
+
+    local, flash = config('dsv4'), config('deepseek-flash')
+    snapshots = {}
+    models = object.__new__(LLMModels)
+    models.repository = SimpleNamespace(unit_of_work=nullcontext)
+    models.catalog = SimpleNamespace(
+        store=SimpleNamespace(row=lambda key, **kw: {'kind': 'llm', 'enabled': True}),
+        resolve_id=lambda key: SimpleNamespace(llm_config=lambda: flash))
+    models.store = SimpleNamespace(snapshot=snapshots.get, revoked=lambda key: False,
+                                  pin=lambda key, data, identity: snapshots.setdefault(key, data))
+    models.resolve = lambda *_: local
+    models.seal = models.unseal = lambda value: value
+    with bound_llm(local):
+        assert pin_project_llm(models, 'ingest-batch:1', 'project', profile_id=flash.profile_id) == flash
+        assert pin_project_llm(models, 'ingest-batch:1', 'project') == flash
+        assert pin_project_llm(models, 'ingest-batch:2', 'project') == local
+        with pytest.raises(ValueError):
+            pin_project_llm(models, 'ingest-batch:1', 'project', profile_id=local.profile_id)
 
 
 def test_runtime_operation_resolves_once_and_restores_context():

@@ -6,7 +6,8 @@
   const host=$('records'), tab=$('tab-records');let rows=[],total=0,request=0,page=0,view='entity',loadedScope=null;
   const visible=()=>!tab.hidden&&!tab.classList.contains('hidden');
   const pageCounts=new Map();let pager=null,loading=false,searchTimer=null,operationsRequest=0,operationsState='idle';
-  let countRequest=0,countState='idle';
+  let countRequest=0,countState='idle',countScopeStamp=null;
+  let endpointNames=new Map();
   const pendingDeletes=new Set();
   const openCreator=(kind,options)=>{if(window.RecordCreate?.open)return window.RecordCreate.open(kind,options);status('知识创建组件未加载，请刷新页面重试。',true);};
   // 分页资料与按需打开的台账工具共享当前项目：
@@ -209,7 +210,7 @@
       decorateResults();
     };
   }
-  const nameOf=id=>{const row=wb.records.get(id)||rows.find(x=>x.id===id);return row?row.text:(id||'(未加载)');};
+  const nameOf=id=>{const row=wb.records.get(id)||rows.find(x=>x.id===id);return row?row.text:(endpointNames.get(id)??(id||'(未加载)'));};
   const shortId=id=>{const text=String(id==null?'':id);return !text?'未知 ID':(text.length>16?`${text.slice(0,9)}…${text.slice(-4)}`:text);};
   const versionFields=()=>{
     const context=wb.versionContext||{};
@@ -310,7 +311,7 @@
   function setView(key){
     if(!VIEW_ORDER.includes(key)){syncKindSelect();return;}
     if(key!==view&&exactLedgerId){pendingLedgerFocus=exactLedgerId=null;$('record-search').value='';}
-    view=key;syncKindSelect();renderTabs();return loadPage();
+    view=key;syncKindSelect();renderTabs();return loadPage(undefined,{reuseCounts:true});
   }
   function actionsCell(row,index){
       const box=node('div','record-actions');
@@ -880,14 +881,11 @@
   function guard(serial,p,stamp,ticket){return serial===request&&ownsCriteria(p,stamp,ticket);}
   async function loadCounts(p,criteria,stamp,ticket){
     const serial=countRequest,selected=criteria.kinds[0];
-    const kinds=VIEW_ORDER.filter(kind=>!pageCounts.has(kind));
     try{
-      const result=await api('/api/projects/'+encodeURIComponent(p)+'/records/counts',{...criteria,kinds});
+      const result=await api('/api/projects/'+encodeURIComponent(p)+'/records/counts',criteria);
       if(serial!==countRequest||!ownsCriteria(p,stamp,ticket))return;
-      for(const kind of kinds){
-        const count=result.counts?.[kind];
-        if(Number.isFinite(count))pageCounts.set(kind,count);
-      }
+      const count=result.counts?.[selected];
+      if(Number.isFinite(count))pageCounts.set(selected,count);
     }catch{
       if(serial!==countRequest||!ownsCriteria(p,stamp,ticket))return;
     }
@@ -922,43 +920,59 @@
     }catch{/* A missing reference remains an explicit ID in the table. */}}
     return found;
   }
-  async function loadPage(direction){
+  async function loadPage(direction,{reuseCounts=false}={}){
     if(!visible())return false;
     clearTimeout(searchTimer);const serial=++request,p=current,criteria=readCriteria(),stamp=JSON.stringify(criteria),ticket=window.WorkspaceContext?.ticket(p,'records');
+    const {kinds,query,record_ids,...recordScope}=criteria;
     if(!direction)countRequest++;
     if(!p){pager?.invalidate();rows=[];rowEnrichments=[];total=0;countState='idle';pageCounts.clear();renderTabs();$('record-count').textContent='';host.innerHTML='<div class="record-empty">请先在左侧选择项目</div>';return;}
     if(!window.RecordCreate?.createPager){host.textContent='记录分页组件未加载，请刷新页面重试。';return false;}
     pager??=window.RecordCreate.createPager(body=>api('/api/projects/'+encodeURIComponent(current)+'/records/page',body));
     loading=true;host.setAttribute('aria-busy','true');$('record-count').textContent='正在查询…';
     try{
-      if(!direction){pageCounts.clear();total=null;countState='loading';renderTabs();rows=[];rowEnrichments=[];assertions=null;host.innerHTML='<div class="record-empty" role="status">正在读取服务端分页…</div>';}
+      if(!direction){
+        const scopeStamp=JSON.stringify([p,recordScope,query,record_ids]);
+        if(!reuseCounts||scopeStamp!==countScopeStamp)pageCounts.clear();
+        countScopeStamp=scopeStamp;total=pageCounts.get(view)??null;countState=total===null?'loading':'idle';
+        renderTabs();rows=[];rowEnrichments=[];assertions=null;host.innerHTML='<div class="record-empty" role="status">正在读取服务端分页…</div>';
+      }
       const result=await (direction==='next'?pager.next():direction==='previous'?pager.previous():pager.load({...criteria,include_total:false}));
       if(!guard(serial,p,stamp,ticket)||!result)return;
-      rows=result.records;const {kinds,query,record_ids,...recordScope}=criteria;loadedScope=JSON.parse(JSON.stringify(recordScope));page=result.page;assertions=null;
-      if(!direction&&(record_ids||!result.next_cursor)){total=rows.length;pageCounts.set(view,total);}
+      rows=result.records;loadedScope=JSON.parse(JSON.stringify(recordScope));page=result.page;assertions=null;
+      endpointNames=new Map(Object.entries(result.endpoint_names||{}));
+      if(!direction&&(record_ids||!result.next_cursor)){total=rows.length;pageCounts.set(view,total);countState='idle';}
       // Exact navigation pins a globally unique record ID to its known kind.
       if(record_ids)for(const kind of VIEW_ORDER)if(kind!==view)pageCounts.set(kind,0);
       // Keep only bounded visible records in the ledger cache; other readers may own node caches separately.
       wb.records=new Map(rows.map(row=>[row.id,row]));loading=false;syncKindSelect();render();
       const accepts=()=>guard(serial,p,stamp,ticket);
       if(!accepts())return;
-      const readVersions=!ontology;
-      const versionsRequest=readVersions?api('/api/projects/'+encodeURIComponent(p)+'/ontologies?metadata_only=true',undefined,'GET').catch(()=>null):Promise.resolve(null);
-      const details=Promise.all([versionsRequest,pageAssertions(p,rows,accepts),pageReferences(p,rows,criteria,accepts)]);
-      if(!direction&&!record_ids)void loadCounts(p,criteria,stamp,ticket);
-      const [versions,lineage,references]=await details;
-      if(!guard(serial,p,stamp,ticket))return;
-      if(versions)ontology=buildOntology(versions.versions||[]);
-      assertions=lineage;
-      for(const record of references)wb.records.set(record.id,record);
-      if(readVersions)renderOntologyFilter();
-      let labelsChanged=false;
-      for(const row of rowEnrichments){
-        if(versions)row.refreshOntology();
-        row.refreshSupport();
-        for(const update of row.labelUpdates)labelsChanged=update()||labelsChanged;
-      }
-      if(labelsChanged)syncExcerptVisibility();
+      const versionsReady=ontology?null:api('/api/projects/'+encodeURIComponent(p)+'/ontologies?metadata_only=true',undefined,'GET')
+        .catch(()=>null).then(versions=>{
+          if(!accepts())return;
+          if(versions){
+            ontology=buildOntology(versions.versions||[]);
+            for(const row of rowEnrichments)row.refreshOntology();
+          }
+          renderOntologyFilter();
+        });
+      const assertionsReady=pageAssertions(p,rows,accepts).then(lineage=>{
+        if(!accepts())return;
+        assertions=lineage;
+        for(const row of rowEnrichments)row.refreshSupport();
+      });
+      const referencesReady=result.endpoint_names==null?pageReferences(p,rows,criteria,accepts).then(references=>{
+        if(!accepts())return;
+        for(const record of references)wb.records.set(record.id,record);
+        let labelsChanged=false;
+        for(const row of rowEnrichments){
+          for(const update of row.labelUpdates)labelsChanged=update()||labelsChanged;
+        }
+        if(labelsChanged)syncExcerptVisibility();
+      }):null;
+      if(!direction&&countState==='loading')void loadCounts(p,criteria,stamp,ticket);
+      await Promise.all([versionsReady,assertionsReady,referencesReady]);
+      if(!accepts())return;
       if(pendingLedgerFocus){const id=pendingLedgerFocus;pendingLedgerFocus=null;locateLedgerRow(id);}
       return true;
     }catch(error){if(guard(serial,p,stamp,ticket)){rowEnrichments=[];$('record-count').textContent='';host.textContent='读取失败：'+error.message+'；可点击“刷新列表”重试。';status(error.message,true);}return false;}
@@ -1071,7 +1085,7 @@
   $('project').addEventListener('change',()=>{
     $('ledger-delete-confirmation')?.close?.();
     request++;countRequest++;operationsRequest++;pager?.invalidate();clearTimeout(searchTimer);
-    rows=[];rowEnrichments=[];total=0;ontology=null;assertions=null;operations=[];pendingLedgerFocus=exactLedgerId=null;reclassifyPlan=undefined;
+    rows=[];rowEnrichments=[];total=0;ontology=null;assertions=null;endpointNames=new Map();operations=[];pendingLedgerFocus=exactLedgerId=null;reclassifyPlan=undefined;
     $('record-search').value='';
     if(governance){
       for(const id of ['resolve-text','keep-id','drop-id','alias-name'])$(id).value='';

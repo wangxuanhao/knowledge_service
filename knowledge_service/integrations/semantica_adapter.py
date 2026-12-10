@@ -12,12 +12,14 @@ import logging
 import re
 from threading import Lock, Thread
 from typing import Any, Callable, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel,Field,StrictBool,StrictFloat,StrictInt,StrictStr
 
 from ..core.time import normalize_time
 from ..core.llm_config import ExtractionContextLimit, completion_options, current_llm, extraction_context_limit
 from ..core.logging import log_operation
+from ..core.net import external_client
 from ..domain.ontology_names import canonical_name
 from ..utils.attributes import primitive_datatype
 from ..utils.diagnostics import event, redact, stage
@@ -69,7 +71,35 @@ def _create_dsv4_provider(*, stream_responses=False, **kwargs):
     return provider
 
 
-def _semantica_provider(model):
+def _create_official_deepseek_provider(**kwargs):
+    from semantica.semantic_extract.providers import OpenAIProvider
+
+    provider = OpenAIProvider(**kwargs)
+    if provider.client is None:
+        return provider
+    provider.client = provider.client.with_options(
+        http_client=external_client(90, proxy=current_llm().proxy), timeout=90, max_retries=1)
+    create = provider.client.chat.completions.create
+
+    @wraps(create)
+    def create_completion(**request):
+        request['extra_body'] = {**(request.get('extra_body') or {}), 'thinking': {'type': 'disabled'}}
+        request.setdefault('response_format', {'type': 'json_object'})
+        response = create(**request)
+        if response.choices and response.choices[0].finish_reason == 'length':
+            raise ExtractionContextLimit('llm_extraction_context_limit: finish_reason=length')
+        return response
+
+    provider.client.chat.completions.create = create_completion
+    return provider
+
+
+def _semantica_provider(model, base_url=''):
+    if urlsplit(base_url).hostname == 'api.deepseek.com' and model in ('deepseek-flash', 'deepseek-v4-flash'):
+        from semantica.semantic_extract.registry import provider_registry
+
+        provider_registry.register('deepseek-official', _create_official_deepseek_provider)
+        return 'deepseek-official'
     if model != 'dsv4':
         return 'openai'
     from semantica.semantic_extract.registry import provider_registry
@@ -697,7 +727,7 @@ class SemanticaExtractor:
             raise ValueError('抽取文本不能为空')
         exceptions=[]
         try:
-            config = dict(provider=_semantica_provider(llm.model), llm_model=llm.model,
+            config = dict(provider=_semantica_provider(llm.model, llm.base_url), llm_model=llm.model,
                           api_key=llm.api_key, base_url=llm.base_url,
                           silent_fail=False, max_tokens=_llm_max_tokens())
             if contextual:
@@ -798,7 +828,7 @@ class SemanticaExtractor:
             entity_types = [item['id'] for item in summary['classes']]
         if len(set(relation_types)) != len(relation_types):
             relation_types = [item['id'] for item in summary['relations']]
-        config = dict(provider=_semantica_provider(llm.model), llm_model=llm.model,
+        config = dict(provider=_semantica_provider(llm.model, llm.base_url), llm_model=llm.model,
                       api_key=llm.api_key, base_url=llm.base_url,
                       silent_fail=False, max_tokens=_llm_max_tokens())
         try:

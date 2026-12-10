@@ -93,7 +93,8 @@ def catalog_ids(client, project_path, maximum, material=None):
 
 def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
         poll_seconds=10, continue_on_errors=False, material=None, extraction_context=None, window_tokens=None,
-        first_batch_size=None, concurrency=None, max_batches=None, document_ids=None):
+        first_batch_size=None, concurrency=None, max_batches=None, document_ids=None, confirm_batch=None,
+        extract_attributes=None, llm_profile_id=None):
     base_url = str(client.base_url)
     project_path = f'/api/projects/{quote(project, safe="")}'
     if path.exists():
@@ -104,7 +105,9 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
                 extraction_context is not None and state.get('extraction_context', 'chunks') != extraction_context or
                 window_tokens is not None and state.get('window_tokens') != window_tokens or
                 first_batch_size is not None and state.get('first_batch_size') != first_batch_size or
-                concurrency is not None and state.get('requested_concurrency') != concurrency):
+                concurrency is not None and state.get('requested_concurrency') != concurrency or
+                extract_attributes is not None and state.get('extract_attributes', True) != extract_attributes or
+                llm_profile_id is not None and state.get('llm_profile_id') != llm_profile_id):
             raise ValueError('状态文件中的资料类别或抽取设置与本次参数不匹配')
     elif execute:
         raise ValueError('请先生成预览，核对后使用同一个状态文件执行')
@@ -134,14 +137,18 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
         state = {'version': 1, 'base_url': base_url, 'project': project, 'run_id': uuid4().hex,
                  'batch_size': size, 'document_ids': ids, 'batches': {}, 'material': material,
                  'extraction_context': extraction_context or 'chunks', 'window_tokens': window_tokens,
-                 'first_batch_size': first_batch_size, 'requested_concurrency': concurrency}
+                 'first_batch_size': first_batch_size, 'requested_concurrency': concurrency,
+                 'extract_attributes': bool(extract_attributes), 'llm_profile_id': llm_profile_id}
         write_state(path, state)
 
     ids, size = state['document_ids'], state['batch_size']
+    # Older saved plans sent true. Keep their request fingerprint on replay.
+    include_attributes = state.get('extract_attributes', True)
     first_size = min(len(ids), state.get('first_batch_size') or size)
     total = 1 + (len(ids) - first_size + size - 1) // size
     print(f'项目 {project} · {state.get("material") or "全库"} · {len(ids)} 份资料 · {total} 批 '
-          f'· 开放发现，含属性 · {state.get("extraction_context", "chunks")}', flush=True)
+          f'· 开放发现，{"含属性" if include_attributes else "仅实体和关系"} '
+          f'· {state.get("extraction_context", "chunks")}', flush=True)
     if not execute:
         return 0
 
@@ -154,7 +161,7 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
             stop = first_size if index == 0 else start + size
             payload = {
                 'document_ids': ids[start:stop],
-                'extraction_mode': 'discovery', 'extract_attributes': True,
+                'extraction_mode': 'discovery', 'extract_attributes': include_attributes,
                 'idempotency_key': f'library-discovery:{state["run_id"]}:{number}',
             }
             if 'extraction_context' in state:
@@ -163,6 +170,8 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
                 payload['extraction_window_tokens'] = state['window_tokens']
             if state.get('requested_concurrency') is not None:
                 payload['requested_concurrency'] = state['requested_concurrency']
+            if state.get('llm_profile_id') is not None:
+                payload['llm_profile_id'] = state['llm_profile_id']
             response = client.post(f'{project_path}/documents/reprocess', json=payload).raise_for_status().json()
             receipt = {'id': response['batch']['id'] if response['batch'] else None,
                        'skipped': [{'document_id': row['document_id'], 'code': row['code']}
@@ -190,6 +199,7 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
                     if status != 'running':
                         break
                     time.sleep(poll_seconds)
+                receipt['completed_at'] = batch.get('completed_at')
             receipt['status'] = status
             write_state(path, state)
         status = receipt['status']
@@ -197,6 +207,22 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
         if status not in ('completed', 'completed_with_errors', 'all_skipped'):
             print('请在构建与任务核对批次状态，再用同一个状态文件继续。', flush=True)
             return 2
+        previous_confirmation = receipt.get('graph_confirmation') or {}
+        needs_confirmation = (previous_confirmation.get('status') != 'completed'
+                              or receipt.get('graph_confirmation_at') != receipt.get('completed_at'))
+        if confirm_batch and receipt['id'] and needs_confirmation:
+            result = confirm_batch(project, receipt['id'])
+            receipt['graph_confirmation'] = result
+            receipt['graph_confirmation_at'] = receipt.get('completed_at')
+            write_state(path, state)
+            if result.get('status') == 'completed':
+                confirmed = result.get('confirmed', 0) + result.get('already_confirmed', 0)
+                print(f'本批已确认 {confirmed} 条候选 · 待复核 {result.get("needs_review", 0)} 条', flush=True)
+            else:
+                print('本批候选需要重新核对，详情见状态文件。', flush=True)
+                had_errors = True
+                if not continue_on_errors:
+                    return 2
         if status != 'completed' or receipt['skipped']:
             had_errors = True
             if not continue_on_errors:
@@ -240,10 +266,17 @@ def main(argv=None):
     parser.add_argument('--extraction-context', choices=('chunks', 'adaptive'),
                         help='预览时选择逐片或自适应长上下文抽取')
     parser.add_argument('--window-tokens', type=positive_int, help='预览时设定自适应窗口的 token 估算上限')
+    parser.add_argument('--extract-attributes', action=argparse.BooleanOptionalAction, default=None,
+                        help='仅在预览时显式开启属性抽取，默认关闭')
+    parser.add_argument('--llm-profile-id', help='生成预览时显式固定批次使用的模型配置版本')
     parser.add_argument('--poll-seconds', type=positive_int, default=10)
     parser.add_argument('--execute', action='store_true', help='执行或继续已有的预览')
+    parser.add_argument('--confirm-into-graph', action='store_true',
+                        help='执行时确认每个已结束批次中的明确候选，使用同一服务的本机数据库配置')
     parser.add_argument('--continue-on-errors', action='store_true', help='允许跳过有失败或跳过项的已结束批次')
     args = parser.parse_args(argv)
+    if args.confirm_into_graph and not args.execute:
+        parser.error('--confirm-into-graph 需与 --execute 一起使用')
     token = os.environ.get('KNOWLEDGE_LIBRARY_TOKEN', '').strip()
     username = os.environ.get('KNOWLEDGE_LIBRARY_USERNAME', '').strip()
     password = os.environ.get('KNOWLEDGE_LIBRARY_PASSWORD', '')
@@ -253,6 +286,12 @@ def main(argv=None):
     headers = {'Authorization': f'Bearer {token}'} if token else {}
     try:
         document_ids = json.loads(args.ids_file.read_text(encoding='utf-8-sig')) if args.ids_file else None
+        confirm_batch = None
+        if args.confirm_into_graph:
+            if httpx.URL(args.base_url).host not in ('127.0.0.1', 'localhost', '::1'):
+                parser.error('--confirm-into-graph 请在业务服务所在机器上运行，并使用本机服务地址')
+            from confirm_discovery_batch import confirm_local_batch
+            confirm_batch = confirm_local_batch
         with httpx.Client(base_url=args.base_url, headers=headers, auth=auth,
                           trust_env=False, timeout=60) as client:
             return run_with_retries(lambda: run(
@@ -261,7 +300,8 @@ def main(argv=None):
                 continue_on_errors=args.continue_on_errors, material=args.material,
                 extraction_context=args.extraction_context, window_tokens=args.window_tokens,
                 first_batch_size=args.first_batch_size, concurrency=args.concurrency, max_batches=args.max_batches,
-                document_ids=document_ids))
+                document_ids=document_ids, confirm_batch=confirm_batch,
+                extract_attributes=args.extract_attributes, llm_profile_id=args.llm_profile_id))
     except httpx.HTTPStatusError as exc:
         print(f'服务返回 HTTP {exc.response.status_code}。核对服务版本、权限及任务状态后，用原状态文件重试。',
               file=sys.stderr)

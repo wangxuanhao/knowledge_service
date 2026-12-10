@@ -1,7 +1,10 @@
 """A reviewed proposal acquires its type from its exact accepted binding."""
 import copy
+from contextlib import nullcontext
+from types import SimpleNamespace
 import unittest
 
+from knowledge_service.repository import Repository
 from test_identity_binding_validation_pure import entity, plan, remap_case, snapshot, support
 
 
@@ -96,6 +99,24 @@ class ReviewIdentityLineageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(value, records=[entity(type='http://ex/NotPublished')],
                  decisions=[decision()], operation='approve_review', suppress_auto_assertions=True)
+
+
+    def test_audited_entity_remap_can_use_scoped_records_but_cannot_write_source_documents(self):
+        value, new, audit, ledger = remap_case()
+        value['discovery_record_ids'] = [audit['id'], 'source']
+        saved = plan(value, records=[new, audit], operation='ontology_remap', ledger=ledger)
+        repo = SimpleNamespace(
+            _publish_fingerprint=Repository._publish_fingerprint, _formal_write_transaction=nullcontext,
+            _formal_write_snapshot_data=lambda project, **scope: (project, scope),
+            _formal_write_dependencies=lambda scope: saved['dependencies'],
+            _execute_formal_write_actions=lambda _: 'applied',
+        )
+        self.assertEqual(Repository.execute_formal_write(repo, saved), 'applied')
+
+        source = {'id': 'source', 'kind': 'document', 'type': 'text', 'text': 'Raw source', 'metadata': {}}
+        unscoped = plan(value, records=[new, audit, source], operation='ontology_remap', ledger=ledger)
+        with self.assertRaises(ValueError):
+            Repository.execute_formal_write(repo, unscoped)
 
 
 if __name__ == '__main__':

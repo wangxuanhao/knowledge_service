@@ -11,7 +11,9 @@ def project_llm(manager, project_id):
     return manager.resolve(project_id) if getattr(manager, 'catalog', None) else manager.resolve()
 
 
-def pin_project_llm(manager, task_id, project_id):
+def pin_project_llm(manager, task_id, project_id, *, profile_id=None):
+    if profile_id is not None:
+        return manager.pin(task_id, project_id=project_id, profile_id=profile_id)
     if getattr(manager, 'catalog', None):
         return manager.pin(task_id, project_id=project_id)
     return manager.pin(task_id)

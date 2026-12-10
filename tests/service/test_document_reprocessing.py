@@ -70,6 +70,38 @@ def test_bulk_reprocess_pins_explicit_attribute_setting_to_the_receipt(env):
     assert conflict.status_code == 409, conflict.text
 
 
+def test_bulk_model_selection_is_pinned_without_leaking_into_document_options(env, monkeypatch):
+    from knowledge_service.core.llm_config import current_llm
+    from knowledge_service.integrations.semantica_adapter import SemanticaExtractor
+
+    app, client = env
+    project, document, _, _ = saved_document(app)
+    service = app.state.service
+    catalog = service.model_profiles
+    default = catalog.create(kind='llm', name='Project default', model='dsv4',
+                             base_url='https://default.example/v1', api_key='fixture')
+    chosen = catalog.create(kind='llm', name='Batch model', model='deepseek-flash',
+                            base_url='https://batch.example/v1', api_key='fixture', extraction_concurrency=16)
+    catalog.bind(project, 'llm', default['id'])
+    body = {'document_ids': [document['id']], 'extraction_mode': 'discovery',
+            'idempotency_key': 'pinned-model', 'llm_profile_id': chosen['id']}
+    response = client.post(f'/api/projects/{project}/documents/reprocess', json=body)
+    assert response.status_code == 202, response.text
+    batch = response.json()['batch']
+    repo = service.repository
+    item = repo.ingest_batches.claim(batch['id'], 'test-worker', 120)
+    called = []
+
+    def discover(self, text, **kwargs):
+        called.append(current_llm().profile_id)
+        return []
+
+    monkeypatch.setattr(SemanticaExtractor, 'discover', discover)
+    run_item(app, item, batch['settings'])
+    assert called == [chosen['id']]
+    assert service.llm_models.resolve(project).profile_id == default['id']
+
+
 def test_single_reprocess_exposes_window_defaults_and_pins_selected_settings(env):
     app, client = env
     project, document, _, _ = saved_document(app)

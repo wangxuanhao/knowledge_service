@@ -2,7 +2,11 @@
 # 任务可在租约到期后被重新领取，完成更新必须由当前有效的租约持有人提交。
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from uuid import uuid4
+
+
+LOG = logging.getLogger(__name__)
 
 
 def now():
@@ -89,13 +93,29 @@ class TaskStore:
                 'SELECT payload FROM artifacts WHERE kind=? AND id=? FOR UPDATE',
                 (kind, task['id'])).fetchone()
             if row is None:
+                LOG.warning('后台任务状态写入被拒绝 · 原因=task_missing · 任务ID=%s · 记录类型=%s',
+                            task['id'], kind)
                 return None
             current = json.loads(row['payload'])
-            if (current.get('status') != 'running'
-                    or current.get('lease_token') != task.get('lease_token')
-                    or current.get('lease_until', '') <= now()):
+            status = current.get('status')
+            lease_until = current.get('lease_until') or ''
+            stamp = now()
+            reason = None
+            if status != 'running':
+                reason = 'status_changed'
+            elif current.get('lease_token') != task.get('lease_token'):
+                reason = 'lease_replaced'
+            elif lease_until <= stamp:
+                reason = 'lease_expired'
+            if reason:
+                log = LOG.debug if status == 'completed' and 'heartbeat_at' in updates else LOG.warning
+                log(
+                    '后台任务状态写入被拒绝 · 原因=%s · 任务ID=%s · 记录类型=%s · 尝试次数=%s '
+                    '· 当前状态=%s · 租约截止=%s · 最后心跳=%s · 检查时间=%s',
+                    reason, task['id'], kind, task.get('attempts', '-'), status,
+                    lease_until or '-', current.get('heartbeat_at') or '-', stamp)
                 return None
-            current.update(updates, updated_at=now())
+            current.update(updates, updated_at=stamp)
             self.repo.save_artifact(kind, current)
             return current
 

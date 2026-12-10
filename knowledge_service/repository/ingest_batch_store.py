@@ -12,11 +12,6 @@ ITEM_FAILURE_FIELDS = ('error_code', 'error_message', 'public_error', 'failed_ch
 _RESULT_REFERENCE_FIELDS = ('result_attempt', 'result_document_id', 'result_run_id')
 _RESULT_DOCUMENT = "COALESCE(NULLIF(result#>>'{document,id}',''),NULLIF(result->>'document_id',''))"
 _RESULT_RUN = "COALESCE(NULLIF(result->>'run_id',''),NULLIF(result#>>'{document,metadata,run_id}',''))"
-DISCOVERY_CONFIRMATION_JOB = 'discovery_confirmation'
-
-
-def discovery_confirmation_id(batch_id, completed_at):
-    return f'{DISCOVERY_CONFIRMATION_JOB}:{batch_id}:{completed_at}'
 
 
 def _json(value):
@@ -103,16 +98,6 @@ class IngestBatchStore:
             batch['counts'][row['status']] = row['count']
             batch['total'] += row['count']
             batch['total_bytes'] += row['total_bytes']
-        job_batches = {discovery_confirmation_id(batch['id'], batch['completed_at']): batch
-                       for batch in batches if batch.get('completed_at')
-                       and batch['settings'].get('extraction_mode') == 'discovery'}
-        if job_batches:
-            for row in self.db.execute("""SELECT id, payload::jsonb->>'status' AS status,
-                    payload::jsonb->'result' AS result FROM artifacts
-                    WHERE kind='job' AND id=ANY(?::text[])""", (list(job_batches),)):
-                result = row['result']
-                job_batches[row['id']]['discovery_confirmation'] = {
-                    'status': row['status'], 'result': json.loads(result) if isinstance(result, str) else result}
 
     def discovery_confirmation_sources(self, project_id, batch_id):
         """Read successful item receipts and their frozen document identities."""
@@ -130,23 +115,46 @@ class IngestBatchStore:
                 ORDER BY r.document_id,r.id
             ''', (project_id,batch_id)).fetchall()]
 
-    def queue_discovery_confirmation(self, project_id, batch_id):
-        """Create the follow-on job once per completed batch generation."""
-        with self.repo._transaction():
-            batch = _row(self.db.execute('''SELECT id,project_id,status,settings_json,completed_at
-                 FROM ingest_batches WHERE project_id=? AND id=? FOR UPDATE''',
-                 (project_id,batch_id)).fetchone())
-            if (not batch or batch['status'] != 'completed' or not batch['completed_at']
-                    or batch['settings'].get('extraction_mode') != 'discovery'
-                    or not batch['settings'].get('ontology_id')):
-                return None
-            job_id = discovery_confirmation_id(batch_id, batch['completed_at'])
-            job = {'id': job_id, 'kind': DISCOVERY_CONFIRMATION_JOB, 'project_id': project_id,
-                   'status': 'queued', 'progress': 0, 'attempts': 0, 'logs': ['等待核对本批知识'],
-                   'created_at': str(batch['completed_at']), 'payload': {'batch_id': batch_id}}
-            self.db.execute("""INSERT INTO artifacts(id,kind,project_id,payload)
-                VALUES (?,'job',?,?) ON CONFLICT(id) DO NOTHING""", (job_id,project_id,_json(job)))
-            return job_id
+    def discovery_bound_relation_replays(self, project_id, run_ids, batch_ids):
+        """Find pending edges whose two endpoints now have active formal IDs."""
+        if not run_ids or not batch_ids:
+            return []
+        with self.repo._lock:
+            return self.db.execute(f"""
+                WITH scoped_runs AS MATERIALIZED (
+                    SELECT DISTINCT run.project_id, run.id, run.document_id, run.document_version_id, item.batch_id
+                    FROM ingest_batch_items item
+                    JOIN ingest_runs run ON run.project_id=item.project_id
+                     AND run.id=COALESCE(item.result_run_id,{_RESULT_RUN})
+                     AND run.document_id=COALESCE(item.result_document_id,{_RESULT_DOCUMENT},item.document_id)
+                    WHERE item.project_id=? AND item.batch_id=ANY(?::text[]) AND item.status='succeeded'
+                      AND run.id=ANY(?::text[])
+                )
+                SELECT run.id AS run_id, run.batch_id,
+                       md5(string_agg(jsonb_build_array(edge.id, edge.decision_version,
+                           subject.decision_version, object.decision_version,
+                           left_fact.version_id, right_fact.version_id)::text, ',' ORDER BY edge.id)) AS digest
+                FROM scoped_runs run
+                JOIN assertions edge ON edge.project_id=run.project_id AND edge.document_id=run.document_id
+                 AND edge.document_version_id=run.document_version_id AND edge.kind='relation' AND edge.status='pending'
+                JOIN assertions subject ON subject.project_id=edge.project_id
+                 AND subject.id=edge.payload::jsonb->>'subject_id'
+                 AND subject.document_version_id=edge.document_version_id AND subject.kind='entity' AND subject.status='accepted'
+                JOIN assertions object ON object.project_id=edge.project_id
+                 AND object.id=edge.payload::jsonb->>'object_id'
+                 AND object.document_version_id=edge.document_version_id AND object.kind='entity' AND object.status='accepted'
+                JOIN record_versions left_fact ON left_fact.project_id=edge.project_id
+                 AND left_fact.id=subject.canonical_record_id AND left_fact.superseded_at IS NULL
+                 AND left_fact.read_kind='entity'
+                 AND left_fact.payload::jsonb#>>'{{metadata,_deleted}}' IS DISTINCT FROM 'true'
+                JOIN record_versions right_fact ON right_fact.project_id=edge.project_id
+                 AND right_fact.id=object.canonical_record_id AND right_fact.superseded_at IS NULL
+                 AND right_fact.read_kind='entity'
+                 AND right_fact.payload::jsonb#>>'{{metadata,_deleted}}' IS DISTINCT FROM 'true'
+                WHERE subject.canonical_record_id<>object.canonical_record_id
+                GROUP BY run.id, run.batch_id
+                ORDER BY count(*) DESC, run.id
+            """, (project_id, batch_ids, run_ids)).fetchall()
 
     def list_batches(self, project_id, limit=50, offset=0):
         limit, offset = self._page(limit, offset)
@@ -432,12 +440,13 @@ class IngestBatchStore:
             if batch['status'] not in allowed[action]:
                 raise ValueError('invalid batch transition')
             if action=='start' and batch['status']=='draft' and pin_llm:
-                mode=_row(batch)['settings'].get('extraction_mode','ontology')
+                settings = _row(batch)['settings']
+                mode = settings.get('extraction_mode', 'ontology')
                 if mode!='documents' or self.db.execute("""
                     SELECT 1 FROM ingest_batch_items WHERE batch_id=?
                      AND options_json->>'extraction_mode'<>'documents' LIMIT 1
                 """, (batch_id,)).fetchone():
-                    pin_llm()
+                    pin_llm(settings.get('llm_profile_id'))
             effective = batch['effective_concurrency']
             if server_concurrency_limit is not None and action in ('start', 'resume'):
                 requested = batch['requested_concurrency']
@@ -645,11 +654,8 @@ class IngestBatchStore:
                     sets.append(key+'=?'+('::jsonb' if key=='result' else ''))
                     args.append((None if reference else _json(value)) if key=='result' else value)
                 self.db.execute('UPDATE ingest_batch_items SET '+','.join(sets)+' WHERE id=?', (*args,item_id))
-                completed = self.db.execute('''UPDATE ingest_batches SET status='completed',completed_at=clock_timestamp(),updated_at=clock_timestamp()
-                    WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM ingest_batch_items WHERE batch_id=? AND status IN ('pending','running','retry_wait','interrupted'))
-                    RETURNING id''', (item['batch_id'],item['batch_id'])).fetchone()
-                if completed:
-                    self.queue_discovery_confirmation(item['project_id'],item['batch_id'])
+                self.db.execute('''UPDATE ingest_batches SET status='completed',completed_at=clock_timestamp(),updated_at=clock_timestamp()
+                    WHERE id=? AND status='running' AND NOT EXISTS (SELECT 1 FROM ingest_batch_items WHERE batch_id=? AND status IN ('pending','running','retry_wait','interrupted'))''', (item['batch_id'],item['batch_id']))
             return True
         except ValueError:
             return False

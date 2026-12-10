@@ -11,6 +11,18 @@ from .ontology_discovery import (
 )
 
 
+def _term_group_member(row):
+    kind = row['kind']
+    label = row.get('text')
+    if kind == 'relation':
+        label = ' → '.join(str(row.get(field) or '待确认')
+                           for field in ('subject', 'proposed_type', 'object'))
+    elif kind == 'attribute':
+        label = f"{row.get('subject') or '待确认'} · {row.get('proposed_type') or '属性'} = {row.get('value')}"
+    return {**_candidate_source_reference(row), 'candidate_kind': kind,
+            'candidate_label': str(label or '未命名候选').strip()[:240]}
+
+
 class OntologyDiscoveryWorkflow:
     def __init__(self, service):
         self.service = service
@@ -65,7 +77,7 @@ class OntologyDiscoveryWorkflow:
             if group is None:
                 raise KeyError(group_id)
             members = sorted(group['candidates'], key=lambda row: (row['document_id'], row['id']))
-            return {'items': [_candidate_source_reference(row) for row in members[offset:offset + limit]],
+            return {'items': [_term_group_member(row) for row in members[offset:offset + limit]],
                     'total': len(members), 'offset': offset, 'limit': limit,
                     'ontology_id': latest['id'] if latest else None}
 

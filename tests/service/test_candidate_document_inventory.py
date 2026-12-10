@@ -43,7 +43,7 @@ def test_term_groups_bind_published_aliases_without_merging_source_facts(monkeyp
         :Another a owl:Class ; skos:altLabel "主体"@zh .
     '''
     candidates = [
-        {'id': ident, 'kind': kind, 'proposed_type': label, 'document_id': doc,
+        {'id': ident, 'kind': kind, 'proposed_type': label, 'document_id': doc, 'text': '小红书',
          'assertion_id': ident, 'assertion_status': status, 'assertion_document_id': doc}
         for ident, kind, label, doc, status in [
             ('a', 'entity', '平台', 'one', 'pending'),
@@ -75,6 +75,7 @@ def test_term_groups_bind_published_aliases_without_merging_source_facts(monkeyp
     sources = workflow.term_groups('project', group_id=group['id'], offset=1, limit=1)
     assert sources['total'] == 2
     assert [row['assertion_id'] for row in sources['items']] == ['b']
+    assert [(row['candidate_kind'], row['candidate_label']) for row in sources['items']] == [('entity', '小红书')]
     assert {row['label'] for row in workflow.term_groups('project', state='review')['items']} == {'平台', '主体'}
 
 

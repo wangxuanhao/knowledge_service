@@ -129,7 +129,7 @@ def test_index_is_ready_only_after_successful_worker_write(tmp_path):
     assert not worker.reconcile(project)['ready']
 
 
-def test_worker_return_without_reaching_projection_watermark_cannot_complete(tmp_path):
+def test_worker_return_without_reaching_projection_watermark_cannot_complete(tmp_path, monkeypatch):
     repo, service, project = system(tmp_path)
     drained = []
 
@@ -148,17 +148,22 @@ def test_worker_return_without_reaching_projection_watermark_cannot_complete(tmp
     worker = OntologySync(service, configured=True)
     task = worker.repair(project)
 
-    assert worker.run_once()
+    def unexpected_scan(*args, **kwargs):
+        raise AssertionError('waiting for projection must not read project records')
 
-    result = repo.get_artifact('ontology_sync_job', task['id'])
-    assert drained == [project]
-    assert result['status'] == 'retry_wait'
-    assert result['error'] is None and result['stage']=='waiting_index'
-    assert result['attempts']==0
-    for _ in range(6):
-        repo.save_artifact('ontology_sync_job',{**result,'next_attempt_at':''})
+    with monkeypatch.context() as patch:
+        patch.setattr(Repository, 'current_records', unexpected_scan)
         assert worker.run_once()
-        result=repo.get_artifact('ontology_sync_job',task['id'])
-        assert result['status']=='retry_wait' and result['attempts']==0
+
+        result = repo.get_artifact('ontology_sync_job', task['id'])
+        assert drained == [project]
+        assert result['status'] == 'retry_wait'
+        assert result['error'] is None and result['stage']=='waiting_index'
+        assert result['attempts']==0
+        for _ in range(6):
+            repo.save_artifact('ontology_sync_job',{**result,'next_attempt_at':''})
+            assert worker.run_once()
+            result=repo.get_artifact('ontology_sync_job',task['id'])
+            assert result['status']=='retry_wait' and result['attempts']==0
     assert not repo.projection_ready(project, 'milvus', SCHEMA)
     assert not worker.reconcile(project)['ready']

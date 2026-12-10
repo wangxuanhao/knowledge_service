@@ -610,8 +610,7 @@
         const state=make('span',undefined,'source-video-state');video.after(state);
         const fail=bindVideoPreview(video,state,scope,()=>scope.release(video.src));
         if(!url){fail('视频未固化或地址不属于当前资料版本');continue;}
-        scope.loadBlob(url,(objectUrl,blob)=>{
-          if(blob.size>25_000_000){scope.release(objectUrl);fail('视频超过 25 MB 播放上限');return;}
+        scope.loadBlob(url,objectUrl=>{
           video.src=objectUrl;
           const start=pendingSeeks.get(video.dataset.assetId);
           if(start!==undefined)seekVideo(video.dataset.assetId,start);

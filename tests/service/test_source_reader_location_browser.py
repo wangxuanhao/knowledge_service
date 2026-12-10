@@ -274,10 +274,15 @@ if __name__ == '__main__':
 
 
 
-def test_standalone_video_transcript_seeks_in_the_reading_view(browser):
+@pytest.mark.parametrize('video_bytes', [None, 26_000_000], ids=['standard', 'over-25-mb'])
+def test_standalone_video_transcript_seeks_in_the_reading_view(browser, video_bytes):
     page = browser.new_page()
     page.set_default_timeout(5000)
     clip = (WEB.parents[1] / 'tests/docs/cases/spoken-video.mp4').read_bytes()
+    if video_bytes is not None:
+        # A valid MP4 free-space box increases the file size without altering its tracks.
+        padding = video_bytes - len(clip)
+        clip += padding.to_bytes(4, 'big') + b'free' + bytes(padding - 8)
     url = '/api/projects/p/source-documents/v'
     asset = dict(id='clip', kind='local', status='available', provenance={'media_type': 'video'})
     doc = dict(original_name='clip.mp4', version=1, sha256='hash', assets=[asset], blocks=[], chunks=[])
@@ -297,8 +302,8 @@ def test_standalone_video_transcript_seeks_in_the_reading_view(browser):
         else:
             request.fulfill(content_type='text/html', body='<body></body>')
 
-    page.route('http://test/**', route)
-    page.goto('http://test/')
+    page.route('http://127.0.0.1/**', route)
+    page.goto('http://127.0.0.1/')
     page.add_script_tag(path=str(WEB / 'source-content.js'))
     page.add_script_tag(path=str(WEB / 'source-reader.js'))
     page.evaluate('SourceReader.open({projectId:"p",versionId:"v"})')
@@ -308,6 +313,10 @@ def test_standalone_video_transcript_seeks_in_the_reading_view(browser):
     reader.get_by_role('button', name='00:04 语音片段').click()
     page.wait_for_function("Math.abs(document.querySelector('#source-reader video').currentTime - 4) < 0.01")
     assert reader.get_by_role('button', name='阅读视图').get_attribute('aria-pressed') == 'true'
+    video = reader.locator('video')
+    assert video.is_visible()
+    video.evaluate('(player) => { player.muted = true; return player.play(); }')
+    page.wait_for_function("document.querySelector('#source-reader video').currentTime > 4.2")
     page.close()
 
 

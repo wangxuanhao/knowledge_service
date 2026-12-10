@@ -24,7 +24,7 @@ test('reader provides ASR segments and routes their timestamps back to video rea
   for(const format of ['mp4','webm'])assert.equal(sourceInfo({original_name:'clip.'+format,source_format:format}).binary,true);
 });
 
-test('video session authenticates bytes, seeks after metadata and releases its blob on disposal',async()=>{
+test('video session authenticates assets over 25 MB, seeks after metadata and releases its blob on disposal',async()=>{
   const {createSession}=require('../../knowledge_service/web/source-content.js');
   const previous=globalThis.location;globalThis.location={origin:'https://reader.test'};
   const revoked=[],reads=[],events=new Map();let pauses=0,loads=0;
@@ -37,7 +37,7 @@ test('video session authenticates bytes, seeks after metadata and releases its b
   const host={ownerDocument:{createElement:tag=>tag==='template'?{content:{querySelectorAll:selector=>['*','img,video'].includes(selector)?[video]:[],cloneNode:()=>({})}}:{setAttribute:()=>{}}},
     querySelectorAll:selector=>selector.startsWith('video')?[video]:[],classList:{add:()=>{},remove:()=>{}},replaceChildren:()=>{}};
   const session=createSession({host,projectId:'p',versionId:'v',fetcher:async(url,options)=>{
-    reads.push({url,options});return {ok:true,text:async()=>'<video controls src="/api/projects/p/source-documents/v/assets/clip"></video>',blob:async()=>new Blob(['video'],{type:'video/mp4'})};
+    reads.push({url,options});return {ok:true,text:async()=>'<video controls src="/api/projects/p/source-documents/v/assets/clip"></video>',blob:async()=>new Blob([Buffer.alloc(25_000_001)],{type:'video/mp4'})};
   },urlApi:{createObjectURL:()=> 'blob:video',revokeObjectURL:url=>revoked.push(url)}});
   try{
     await session.render();session.seekVideo('clip',4200);

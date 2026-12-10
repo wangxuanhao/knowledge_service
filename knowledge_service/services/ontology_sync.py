@@ -61,8 +61,14 @@ class OntologySync:
         with log_context(project_id=task['project_id'], task_id=task['id'], task_kind='ontology_sync'):
             return self._sync_claimed(task)
 
+    @staticmethod
+    def _index_records(reader, project_id):
+        records = reader.current_records(project_id, kinds=('entity', 'relation', 'attribute', 'chunk'))
+        return [record for record in records if not record.get('metadata', {}).get('_deleted')]
+
     def _sync_claimed(self, task):
         started = perf_counter()
+        project_id = task['project_id']
         LOG.debug('开始同步本体索引 · 尝试次数=%s', task.get('attempts', '-'))
         heartbeat_stop = threading.Event()
 
@@ -92,17 +98,18 @@ class OntologySync:
                 state = {}
             if state.get('status') == 'rebuilding':
                 raise RuntimeError('索引重建中，发布同步等待重建完成')
-            ontology = self.repo.get_ontology(task['project_id'])
-            rows = [r for r in self.repo.current_records(task['project_id'])
-                    if r['kind'] in {'entity','relation','attribute','chunk'}
-                    and not r.get('metadata', {}).get('_deleted')]
-            signature = self._signature(rows)
             worker = getattr(self.service, 'projection_worker', None)
             if worker is None:
                 raise RuntimeError('Milvus projection worker is unavailable')
-            worker.wake(task['project_id'])
+            worker.wake(project_id)
             schema = worker.sync.schema_for('milvus')
-            if not self.repo.projection_ready(task['project_id'], 'milvus', schema):
+            # Waiting attempts only check the watermark. Capture the authority
+            # and readiness in one private snapshot once the projection catches up.
+            with self.repo.independent_read_view() as reader:
+                ontology = reader.get_ontology(project_id)
+                rows = (self._index_records(reader, project_id)
+                        if reader.projection_ready(project_id, 'milvus', schema) else None)
+            if rows is None:
                 # A long, healthy build is waiting work rather than a failed
                 # attempt. It must not exhaust the five-error retry budget.
                 self.repo.update_task('ontology_sync_job', task, {
@@ -113,10 +120,10 @@ class OntologySync:
                 LOG.debug('本体索引同步等待投影就绪 · 耗时=%.1f ms',
                           (perf_counter()-started)*1000)
                 return True
-            current = self.repo.get_ontology(task['project_id'])
-            latest_rows = [r for r in self.repo.current_records(task['project_id'])
-                          if r['kind'] in {'entity','relation','attribute','chunk'}
-                          and not r.get('metadata', {}).get('_deleted')]
+            signature = self._signature(rows)
+            with self.repo.independent_read_view() as reader:
+                current = reader.get_ontology(project_id)
+                latest_rows = self._index_records(reader, project_id)
             if (current['id'] != ontology['id']
                     or self._signature(latest_rows) != signature):
                 raise RuntimeError('同步期间权威版本已变更，重新排队补偿')
@@ -168,9 +175,8 @@ class OntologySync:
                                           'ontology-index:' + project_id)
         except KeyError:
             index = None
-        rows = [r for r in self.repo.current_records(project_id)
-                if r['kind'] in {'entity','relation','attribute','chunk'}
-                and not r.get('metadata', {}).get('_deleted')]
+        with self.repo.independent_read_view() as reader:
+            rows = self._index_records(reader, project_id)
         ready = bool(self.configured and self.service.milvus_store is not None
                      and self.service.milvus_store.available
                      and index and index.get('ontology_id') == ontology['id']

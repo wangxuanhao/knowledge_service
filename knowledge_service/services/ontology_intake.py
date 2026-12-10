@@ -16,12 +16,12 @@ from time import monotonic
 import os
 import secrets
 
-from httpx import HTTPError
+from httpx import HTTPError, HTTPStatusError
 from rdflib import Literal, RDF, RDFS, URIRef
 from rdflib.namespace import OWL, SKOS
 
 from .discovery_term_groups import PublishedTermIndex, read_term_bindings
-from .intake_vocabulary import IntakeVocabulary, suggest_type_equivalences
+from .intake_vocabulary import IntakeVocabulary, has_chinese_label, suggest_type_equivalences
 from .ontology import Ontology
 from .ontology_discovery import (
     _candidates, _iri, _materialize_candidates, _materialized_candidate_ids,
@@ -47,26 +47,31 @@ def _sign_preview(token, key):
     return hmac.new(key, b'ontology-intake-preview\0' + token.encode(), hashlib.sha256).hexdigest()
 
 
-def _preview_fingerprint(digest, equivalences, key):
-    encoded = json.dumps(equivalences, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+def _preview_fingerprint(digest, equivalences, key, *, labels=None):
+    decisions = {'equivalences': equivalences, 'labels': labels} if labels else equivalences
+    encoded = json.dumps(decisions, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     token = digest + '.' + urlsafe_b64encode(encoded.encode('utf-8')).decode('ascii')
     return token + '.' + _sign_preview(token, key)
 
 
-def _preview_equivalences(fingerprint, key):
+def _preview_term_decisions(fingerprint, key):
     """Replay the preview's model decisions without another external call."""
     if '.' not in fingerprint:
-        return {}
+        return {}, {}
     try:
         token, _, signature = fingerprint.rpartition('.')
         if len(token) > 1_000_000 or not hmac.compare_digest(_sign_preview(token, key), signature):
             raise ValueError
         _, _, encoded = token.partition('.')
-        result = json.loads(urlsafe_b64decode(encoded))
-        if (not isinstance(result, dict) or len(result) > 10_000
-                or not all(isinstance(value, str) for value in result.values())):
-            raise ValueError
-        return result
+        decisions = json.loads(urlsafe_b64decode(encoded))
+        labels = {}
+        if isinstance(decisions, dict) and 'labels' in decisions:
+            decisions, labels = decisions.get('equivalences'), decisions['labels']
+        for mapping in (decisions, labels):
+            if (not isinstance(mapping, dict) or len(mapping) > 10_000
+                    or not all(isinstance(value, str) for value in mapping.values())):
+                raise ValueError
+        return decisions, labels
     except (ValueError, TypeError) as exc:
         raise ValidationChanged('类型归并预览已变化，请重新预览') from exc
 
@@ -572,6 +577,7 @@ class OntologyIntake:
         graph = desired_ontology.graph
         vocabulary = IntakeVocabulary(selected, graph, mappings)
         vocabulary.validate(equivalences)
+        localized_labels = vocabulary.localized_labels(equivalences, request.get('type_labels') or {})
         original = set(graph)
         bindings, conflicts, dependencies = [], [], []
         normalized_types = {}
@@ -632,15 +638,17 @@ class OntologyIntake:
                         'target_label': label})
                     continue
                 term = possible[0] if possible else {}
-                label = term.get('label', label)
+                identity_label = term.get('label', label)
                 known_iri = term.get('iri')
+                label = identity_label if known_iri else localized_labels.get(
+                    kind + ':' + canonical_name(identity_label), identity_label)
                 matches = [x for x in terms if x['kind'] == kind and
                            (x['label'] == label or x['iri'] in (known_iri, candidate.get('iri')))]
                 if matches:
                     conflicts.append({'candidate_id': candidate['id'], 'code': 'mapping_confirmation_required',
                         'message': '请核对并明确确认正式术语映射', 'suggested_iri': matches[0]['iri']})
                     continue
-                iri = known_iri or str(_iri(f'urn:knowledge:ontology:{p}:', label))
+                iri = known_iri or str(_iri(f'urn:knowledge:ontology:{p}:', identity_label))
                 binding_kind = 'proposed'
                 node = URIRef(iri)
                 other_kinds = [k for k, rdf in RDF_KINDS.items()
@@ -675,7 +683,8 @@ class OntologyIntake:
                         normalized['separable_keys'].update((source_key, equivalences[source_key]))
                     if (canonical_name(label) != canonical_name(raw_label)
                             and not any(str(value) == raw_label for value in graph.objects(node, SKOS.altLabel))):
-                        graph.add((node, SKOS.altLabel, Literal(raw_label, lang='zh')))
+                        language = 'zh' if has_chinese_label(raw_label) else 'en' if raw_label.isascii() else None
+                        graph.add((node, SKOS.altLabel, Literal(raw_label, lang=language)))
             group = map_groups[MAPPING_GROUPS[candidate['kind']]]
             mapping_name = candidate['proposed_type']
             mapping_key = (kind, canonical_name(mapping_name))
@@ -796,7 +805,8 @@ class OntologyIntake:
                   'base_ontology_id': parent_id, 'create_new_draft': new_draft}
         source_hash = _fingerprint({'project_id': p, 'candidates': selected,
             'baseline': _fingerprint(baseline), 'mappings': mappings,
-            **({'type_equivalences': equivalences} if equivalences else {})})
+            **({'type_equivalences': equivalences} if equivalences else {}),
+            **({'type_labels': localized_labels} if localized_labels else {})})
         fingerprint = _fingerprint({'source': source_hash, 'target': target,
             'name': request.get('name'), 'suggestions': suggestions,
             'fact_context': sorted((x['id'], x.get('version_id')) for x in fact_context),
@@ -811,7 +821,8 @@ class OntologyIntake:
             'fact_outcomes': fact_outcomes,
             'conflicts': conflicts, 'warnings': warnings, 'missing_dependencies': dependencies,
             'source_fingerprint': source_hash,
-            'preview_fingerprint': (_preview_fingerprint(fingerprint, equivalences, self._preview_key)
+            'preview_fingerprint': (_preview_fingerprint(fingerprint, equivalences, self._preview_key,
+                                                         labels=localized_labels)
                                     if target_id or new_draft else fingerprint),
             'can_add': bool((target_id or (proposed and new_draft)) and not conflicts and not dependencies),
             'can_confirm_reuse': bool(reusable and not proposed and not conflicts and not dependencies
@@ -820,6 +831,7 @@ class OntologyIntake:
 
     def preview(self, p, request, *, retain_plan=False):
         compared_candidates = None
+        normalization_warning = None
         draft_target = request.get('create_new_draft') or request.get('target_draft_id')
         if draft_target:
             from .llm_runtime import project_llm, using_llm
@@ -832,14 +844,27 @@ class OntologyIntake:
                                                   request.get('confirmed_mappings'))
                 try:
                     with using_llm(self, model), log_operation(LOG, '候选术语模型归并'):
-                        equivalences = suggest_type_equivalences(model, vocabulary)
+                        equivalences, label_suggestions, failed_kinds = suggest_type_equivalences(model, vocabulary)
+                    if failed_kinds:
+                        labels = {'class': '实体类型', 'relation': '关系类型'}
+                        failed = '和'.join(labels[kind] for kind in failed_kinds)
+                        normalization_warning = (
+                            f'{failed}的模型归并未完成，相关类型按同名和已有别名预览。'
+                            '请人工核对近义术语后再确认。'
+                        )
                 except (HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-                    LOG.warning('草案候选类型语义归并失败 · %s', type(exc).__name__)
-                    raise ValueError('类型语义归并未完成，请重试预览或缩小所选范围。') from exc
+                    status = exc.response.status_code if isinstance(exc, HTTPStatusError) else '-'
+                    LOG.warning('草案候选类型语义归并失败 · 异常=%s HTTP=%s · 保留原类型预览',
+                                type(exc).__name__, status)
+                    equivalences = {}
+                    label_suggestions = {}
+                    normalization_warning = '模型归并未完成，本次按同名和已有别名预览。请人工核对近义术语后再确认。'
                 separate = set(request.get('separate_type_keys') or ())
                 equivalences = {source: target for source, target in equivalences.items()
                                 if source not in separate and target not in separate}
-                request = {**request, 'type_equivalences': equivalences}
+                request = {**request, 'type_equivalences': equivalences, 'type_labels': label_suggestions}
+            else:
+                normalization_warning = '默认模型未配置，本次仅核对同名和已有别名；请在确认前核对近义类型。'
         state = None
         # 用同一读取快照核对选中候选、目标草案、已发布术语与原文版本。返回的指纹用于稍后确认画面上看到的内容。
         with log_operation(LOG, '候选预览本地计算'), self.repository.read_snapshot():
@@ -849,9 +874,9 @@ class OntologyIntake:
                 state = PageReads(self.repository).intake_dependency_signature(p, request.get('target_draft_id'))
         if state is not None:
             self._remember_preview(self._preview_cache_identity(p, request, result), state, prepared)
-        if compared_candidates is None and draft_target:
+        if normalization_warning:
             result['warnings'].append({'code': 'semantic_normalization_unavailable',
-                'message': '默认模型未配置，本次仅核对同名和已有别名；请在确认前核对近义类型。'})
+                'message': normalization_warning})
         return result
 
     @staticmethod
@@ -876,10 +901,10 @@ class OntologyIntake:
 
     # 确认时基于已经预览的输入重取计划，避免将新出现的候选混入原有选择。
     def _frozen_plan(self, p, request):
-        equivalences = _preview_equivalences(request.get('preview_fingerprint') or '', self._preview_key)
+        equivalences, labels = _preview_term_decisions(request.get('preview_fingerprint') or '', self._preview_key)
         if prepared := self._recall_preview(p, request):
             return prepared
-        result, draft, inputs = self._plan(p, {**request, 'type_equivalences': equivalences})
+        result, draft, inputs = self._plan(p, {**request, 'type_equivalences': equivalences, 'type_labels': labels})
         if request.get('source_fingerprint') != result['source_fingerprint']:
             raise StaleSource('所选来源已变化，请重新预览')
         if request.get('preview_fingerprint') != result['preview_fingerprint']:

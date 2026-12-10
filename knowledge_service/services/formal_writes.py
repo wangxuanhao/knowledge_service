@@ -1049,6 +1049,8 @@ class FormalFactWriter:
             plan['ledger_record_ids'] = snapshot['ledger_record_ids']
         if 'discovery_record_ids' in snapshot:
             plan['discovery_record_ids'] = snapshot['discovery_record_ids']
+        if 'discovery_assertion_ids' in snapshot:
+            plan['discovery_assertion_ids'] = snapshot['discovery_assertion_ids']
         plan['fingerprint'] = _fingerprint(plan)
         return plan
 

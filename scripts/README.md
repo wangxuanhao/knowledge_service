@@ -34,6 +34,16 @@ python scripts/reprocess_library.py --project <项目ID> --state <状态文件.j
 
 按资料类别试跑时，用 `--material platform_rule` 或 `--material regulatory` 生成各自的状态文件。预览时可加 `--extraction-context adaptive`，让开放发现使用全文或长窗口，原检索切片仍用于溯源。`--window-tokens` 可设置窗口估算上限。执行和续跑读取同一状态文件里的范围及抽取设置。
 
+新计划默认只抽取实体和关系。如需抽取属性，生成计划时显式加 `--extract-attributes`。继续旧计划时沿用原有设置。
+
+需要为不同模型并行跑批时，每个计划使用互不重叠的资料清单，并在预览时加 `--llm-profile-id <模型配置版本ID>` 和所需的 `--concurrency`。每批在启动时固定该配置，执行与续跑均沿用它。服务的文件执行总并发须覆盖两路的并发之和。
+
+在服务所在机器执行预览清单时，可以显式加 `--confirm-into-graph`，令脚本在每批抽取结束后确认明确的候选并保存回执。续跑时仍使用同一状态文件和该参数。单独核对既有批次可用 `python scripts/confirm_discovery_batch.py --project <项目ID> --batch <批次ID>`，加 `--exclude-attributes` 可只核对实体和关系，核对后加 `--apply` 写入。两种脚本均使用同一服务的数据库配置和当前已发布本体，页面提交的批次沿用人工审核流程。
+
+需要让抽取与核对分别运行时，抽取脚本使用 `--execute`，核对脚本使用 `--follow-state <核对状态文件.json> --apply --extraction-plan <抽取状态文件.json>`。多个计划可重复指定，也可用 `--historical-batch <批次ID>` 纳入明确授权的历史批次。核对以单份资料完成抽取为起点。写入冲突的资料稍后重试，其余资料继续核对。
+
+已有抽取结果需要补核关系时，在原持续核对命令上加 `--replay-relations` 并继续使用原状态文件。脚本按已授权批次复用固定原文和候选断言，记录历史关系回放进度，并在有关系通过时一并处理必要的实体端点。新资料的核对同时继续。
+
 自适应正文默认上限为 18,000。已知模型额度时，取窗口上限与可用输入预算 80% 的较小值。支持 Token 计数的 DSV4 新批次按模型 Token 规划长文，其他情况以 UTF-8 字节保守估算。识别出超限或截断时，将失败窗口缩至原来的约 80%，余下正文另行处理并保留续跑进度。
 
 管理员可在模型档案接口 `/api/model-profiles` 添加 `context_window`、`max_input_tokens`、`max_output_tokens`。修改生成新模型版本，项目需选择该版本。额度未配置时，适应性模式仍使用保守的窗口估算。建议用已发布项目本体和固定样本先验证供应商额度及跨条款、原文回跳表现。

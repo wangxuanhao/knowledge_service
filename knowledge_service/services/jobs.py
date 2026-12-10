@@ -15,12 +15,14 @@ import traceback
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
+from ..core.database_errors import InterfaceError, OperationalError
 from ..core.time import utc_now
 from ..core.logging import copy_log_context, failure_location, log_context
 from ..repository.task_store import TaskStore
 from ..utils.diagnostics import redact
 
 LOG = logging.getLogger(__name__)
+TASK_LEASE_SECONDS = 180
 
 
 def concise(value,limit=1200):
@@ -99,7 +101,7 @@ class Jobs:
             if getattr(self.repo, 'closed', False):
                 return
             try:
-                task = self.repo.claim_task('job', self.owner, lease_seconds=180)
+                task = self.repo.claim_task('job', self.owner, lease_seconds=TASK_LEASE_SECONDS)
                 if task is not None:
                     self._run_durable(task)
                     continue
@@ -128,6 +130,8 @@ class Jobs:
         def persist(updates):
             saved = self.repo.update_task('job', task, updates)
             if saved is None:
+                LOG.warning('后台任务进度或结果写入被拒绝 · 阶段=%s · 请求状态=%s',
+                            redact(task.get('stage', '-')), updates.get('status', '-'))
                 lost.set()
                 raise RuntimeError('任务已取消或租约已失效')
             task.update(saved)
@@ -153,24 +157,65 @@ class Jobs:
                       task['progress'], (time.monotonic() - started) * 1000)
 
         def heartbeat():
-            while not heartbeat_stop.wait(min(self.heartbeat_seconds, 30)):
+            interval = min(self.heartbeat_seconds, 30)
+            wait_seconds = interval
+            lease_until = datetime.fromisoformat(task['lease_until'])
+            failed_renewals = 0
+            while not heartbeat_stop.wait(wait_seconds):
+                if self.stopped.is_set() or lost.is_set():
+                    return
+                if datetime.now(timezone.utc) >= lease_until:
+                    LOG.warning('后台任务租约到期 · 租约截止=%s · 连续续租异常=%s · 阶段=%s · 进度=%s%%',
+                                lease_until.isoformat(), failed_renewals,
+                                redact(task.get('stage', '-')), task.get('progress', '-'))
+                    lost.set()
+                    return
                 with progress_lock:
-                    timed_out = time.monotonic() - (last_progress_at if is_index else started) > 3600
+                    idle_seconds = time.monotonic() - (last_progress_at if is_index else started)
+                    timed_out = idle_seconds > 3600
                     if timed_out:
                         lost.set()
                 if timed_out:
                     error = '索引任务超过 3600 秒无进展，需重试' if is_index else '任务执行超过 3600 秒，需重试'
-                    self.repo.update_task('job', task,
-                        {'status': 'failed', 'error': error,
-                         'error_type': 'TaskTimeout'})
-                    LOG.warning('任务执行超时 · 耗时=%.1f ms', (time.monotonic() - started) * 1000)
+                    LOG.warning('后台任务超时 · 原因=%s · 计时=%.1f 秒 · 阶段=%s · 进度=%s%%',
+                                'no_progress' if is_index else 'execution_timeout', idle_seconds,
+                                redact(task.get('stage', '-')), task.get('progress', '-'))
+                    try:
+                        self.repo.update_task('job', task,
+                            {'status': 'failed', 'error': error, 'error_type': 'TaskTimeout'})
+                    except (OperationalError, InterfaceError) as exc:
+                        LOG.warning('后台任务超时状态写入失败 · SQLSTATE=%s · %s',
+                                    getattr(exc, 'sqlstate', None) or '-', failure_location(exc))
                     return
-                lease = (datetime.now(timezone.utc) + timedelta(seconds=180)).isoformat(
+                lease = (datetime.now(timezone.utc) + timedelta(seconds=TASK_LEASE_SECONDS)).isoformat(
                     timespec='microseconds').replace('+00:00', 'Z')
-                if self.repo.update_task('job', task,
-                        {'lease_until': lease, 'heartbeat_at': utc_now()}) is None:
+                renewal_started = time.monotonic()
+                try:
+                    saved = self.repo.update_task('job', task,
+                        {'lease_until': lease, 'heartbeat_at': utc_now()})
+                except (OperationalError, InterfaceError) as exc:
+                    failed_renewals += 1
+                    remaining = max(0, (lease_until - datetime.now(timezone.utc)).total_seconds())
+                    wait_seconds = min(interval, 5, remaining)
+                    LOG.warning(
+                        '后台任务续租暂时失败 · SQLSTATE=%s · 连续异常=%s · 租约剩余=%.1f 秒 '
+                        '· 续租耗时=%.1f ms · %s',
+                        getattr(exc, 'sqlstate', None) or '-', failed_renewals, remaining,
+                        (time.monotonic() - renewal_started) * 1000, failure_location(exc))
+                    continue
+                if heartbeat_stop.is_set():
+                    return
+                if saved is None:
+                    LOG.warning('后台任务续租被拒绝 · 上次确认的租约截止=%s · 续租耗时=%.1f ms',
+                                lease_until.isoformat(), (time.monotonic() - renewal_started) * 1000)
                     lost.set()
                     return
+                lease_until = datetime.fromisoformat(saved['lease_until'])
+                if failed_renewals:
+                    LOG.info('后台任务续租恢复 · 连续异常=%s · 新租约截止=%s',
+                             failed_renewals, lease_until.isoformat())
+                failed_renewals = 0
+                wait_seconds = interval
                 LOG.debug('任务仍在执行 · 阶段=%s 进度=%s%% 已运行=%.1f ms',
                           redact(task.get('stage', '-')), task.get('progress', '-'),
                           (time.monotonic() - started) * 1000)
@@ -206,6 +251,7 @@ class Jobs:
             # Cancellation is cooperative at their next progress checkpoint.
             threading.Thread(target=copy_log_context().run, args=(execute,), daemon=True,
                              name='knowledge-task-' + task['id']).start()
+            status_read_failed = False
             while True:
                 if lost.is_set() or self.stopped.is_set():
                     return
@@ -213,15 +259,37 @@ class Jobs:
                     success, result = completion.get(timeout=1)
                     break
                 except queue_lib.Empty:
-                    current = self.repo.get_artifact('job', task['id'])
-                    if (current['status'] != 'running'
-                            or current.get('lease_token') != task['lease_token']):
+                    try:
+                        current = self.repo.get_artifact('job', task['id'])
+                    except (OperationalError, InterfaceError) as exc:
+                        if not status_read_failed:
+                            LOG.warning('后台任务状态查询暂时失败 · SQLSTATE=%s · %s',
+                                        getattr(exc, 'sqlstate', None) or '-', failure_location(exc))
+                        status_read_failed = True
+                        continue
+                    except KeyError:
+                        LOG.warning('后台任务停止 · 原因=task_missing')
+                        lost.set()
+                        return
+                    status_read_failed = False
+                    status = current['status']
+                    reason = None
+                    if status != 'running':
+                        reason = 'status_changed'
+                    elif current.get('lease_token') != task['lease_token']:
+                        reason = 'lease_replaced'
+                    if reason:
+                        LOG.info('后台任务停止 · 原因=%s · 当前状态=%s · 租约截止=%s · 最后心跳=%s',
+                                 reason, status, current.get('lease_until') or '-',
+                                 current.get('heartbeat_at') or '-')
                         lost.set()
                         return
             if not success:
                 raise result
             if lost.is_set():
                 return
+            # The result is ready. The store checks the lease again during the final write.
+            heartbeat_stop.set()
             persist({'status': 'completed', 'result': result, 'progress': 100,
                      'completed_at': utc_now()})
             self._publish(task['id'], 'completed', {'status': 'completed', 'progress': 100})
@@ -236,8 +304,8 @@ class Jobs:
                 self._publish(task['id'], 'failed', {'status': 'failed', 'error': concise(exc)})
         finally:
             heartbeat_stop.set()
-            if lost.is_set() or self.stopped.is_set():
-                LOG.info('后台任务停止或失去租约 · 耗时=%.1f ms',
+            if self.stopped.is_set() and not lost.is_set():
+                LOG.info('后台任务执行器正在关闭 · 耗时=%.1f ms',
                          (time.monotonic() - started) * 1000)
 
     # ------------------------------------------------------------- 发布-订阅

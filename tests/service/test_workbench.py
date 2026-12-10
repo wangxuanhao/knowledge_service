@@ -30,8 +30,8 @@ def test_workbench_has_all_control_targets_and_no_native_dialogs():
     assert all(text in workspace for text in ('系统修订时间','当前系统版本','上一个已知变更节点','仅切换系统修订，业务时间独立','/timeline?limit=100'))
     timeline=workspace[workspace.index('function applyTimelinePoint('):workspace.index('function moveTimeline(')]
     assert "if(get('known-at').value===value){renderTimelinePoints();return;}" in timeline
-    assert "...WorkspaceContext.read(current,'search'),known_at:value||null" in timeline
-    assert "WorkspaceContext.store.apply(current,'search')" in timeline
+    assert "WorkspaceContext.edit(current,{...WorkspaceContext.read(current,'search'),known_at:value||null" in timeline
+    assert "...(material?{material}:{})},'search')" in timeline
     assert "get('valid-at').value=" not in timeline
     # 时间轴切换不再各处直清图谱：统一发 scope-changed，检索页自己的刷新链路处理
     # （refreshOwnedScope 里清空图谱工作区，有检索词时按新时间点自动重查）。
@@ -228,14 +228,14 @@ def test_knowledge_history_excludes_document_receipts_and_sources_show_build_sta
     assert views and re.findall(r"'([^']+)'",views.group(1)) == ['entity','relation','attribute','chunk']
     set_view=records[records.index('function setView('):records.index('function actionsCell(')]
     assert 'if(!VIEW_ORDER.includes(key)){syncKindSelect();return;}' in set_view
-    assert 'view=key;syncKindSelect();renderTabs();return loadPage();' in set_view
+    assert 'view=key;syncKindSelect();renderTabs();return loadPage(undefined,{reuseCounts:true});' in set_view
     criteria=records[records.index('const readCriteria='):records.index('function guard(')]
     assert '...scope(),...versionFields(),kinds:[view]' in criteria
     assert "query:$('record-search').value.trim()" in criteria
     assert "window.RecordCreate.createPager(body=>api('/api/projects/'+encodeURIComponent(current)+'/records/page',body))" in records
-    assert "direction==='next'?pager.next():direction==='previous'?pager.previous():pager.load(criteria)" in records
-    # 服务端游标分页三件套：行、总数、页码都来自 pager 结果本体。
-    assert all(fragment in records for fragment in ('rows=result.records','total=result.total','page=result.page'))
+    assert "direction==='next'?pager.next():direction==='previous'?pager.previous():pager.load({...criteria,include_total:false})" in records
+    # 行和页码随游标返回，总数按同一范围单独加载。
+    assert all(fragment in records for fragment in ('rows=result.records','page=result.page','void loadCounts(p,criteria,stamp,ticket)'))
     creator=(ROOT/'record-create.js').read_text(encoding='utf-8')
     assert 'cursor:cursors[index],limit:50' in creator
     assert 'criteria=clone(next);cursors=[null]' in creator

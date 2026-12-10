@@ -1,8 +1,10 @@
+import logging
 import time
-from threading import Event
+from threading import Event, current_thread
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.errors import LockNotAvailable
 
 from knowledge_service.api import create_app
 from knowledge_service.integrations.embeddings import HashingEncoder
@@ -19,6 +21,21 @@ def wait_job(repo, task_id, status):
             return task
         time.sleep(.02)
     raise AssertionError(task)
+
+
+@pytest.fixture
+def lease_logs(caplog, monkeypatch):
+    loggers = [logging.getLogger(name) for name in (
+        'knowledge_service.services.jobs', 'knowledge_service.repository.task_store')]
+    for logger in loggers:
+        caplog.set_level('INFO', logger=logger.name)
+        monkeypatch.setattr(logger, 'propagate', False)
+        logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        for logger in loggers:
+            logger.removeHandler(caplog.handler)
 
 
 def test_global_job_list_reads_only_latest_receipts(tmp_path, monkeypatch):
@@ -135,6 +152,25 @@ def test_new_worker_recovers_persisted_queued_input(tmp_path):
         jobs.close()
 
 
+def test_legacy_discovery_confirmation_routes_queued_batch_to_manual_review(tmp_path):
+    app = create_app(tmp_path / 'legacy-discovery-job', encoder=HashingEncoder())
+    repo = app.state.service.repository
+    project = repo.create_project('Legacy discovery')['id']
+    repo.save_artifact('job', {'id': 'legacy-confirmation', 'kind': 'discovery_confirmation',
+        'project_id': project, 'status': 'queued', 'payload': {'batch_id': 'previous-batch'},
+        'logs': [], 'progress': 0})
+    jobs = app.state.jobs
+    try:
+        jobs.start()
+        task = wait_job(repo, 'legacy-confirmation', 'completed')
+        assert task['result'] == {'status': 'manual_review_required', 'batch_id': 'previous-batch'}
+        assert any('人工审核' in line for line in task['logs'])
+        assert repo.list_assertions(project) == []
+    finally:
+        jobs.close()
+        repo.close()
+
+
 def test_second_instance_does_not_interrupt_durable_ingestion(tmp_path):
     repo = Repository(tmp_path / 'shared.sqlite')
     project = repo.create_project('shared')['id']
@@ -148,7 +184,7 @@ def test_second_instance_does_not_interrupt_durable_ingestion(tmp_path):
     assert repo.get_ingest_run(project, run['id'])['status'] == 'running'
 
 
-def test_cancelled_handler_cannot_complete_and_does_not_block_next_job(tmp_path):
+def test_cancelled_handler_cannot_complete_and_does_not_block_next_job(tmp_path, lease_logs):
     repo = Repository(tmp_path / 'durable.sqlite')
     entered, release = Event(), Event()
     effects = []
@@ -172,6 +208,8 @@ def test_cancelled_handler_cannot_complete_and_does_not_block_next_job(tmp_path)
         time.sleep(.1)
         assert first['id'] not in effects
         assert repo.get_artifact('job', first['id'])['status'] == 'cancelled'
+        assert '原因=status_changed' in lease_logs.text
+        assert '当前状态=cancelled' in lease_logs.text
     finally:
         release.set()
         jobs.close()
@@ -220,4 +258,77 @@ def test_semantic_index_timeout_tracks_new_progress_only(tmp_path, monkeypatch):
     finally:
         repeat_requested.set()
         release.set()
+        jobs.close()
+
+
+def test_heartbeat_retries_a_transient_database_error(tmp_path, monkeypatch, lease_logs):
+    repo = Repository(tmp_path / 'heartbeat-retry')
+    repo_update_task = repo.update_task
+    failed, renewed = Event(), Event()
+
+    def update_task(kind, task, updates):
+        if 'heartbeat_at' not in updates:
+            return repo_update_task(kind, task, updates)
+        if not failed.is_set():
+            failed.set()
+            raise LockNotAvailable('injected heartbeat lock timeout')
+        saved = repo_update_task(kind, task, updates)
+        if saved:
+            renewed.set()
+        return saved
+
+    def handler(_payload, _project, _progress, _task_id):
+        return {'renewed': renewed.wait(3)}
+
+    monkeypatch.setattr(repo, 'update_task', update_task)
+    jobs = Jobs(repo, handlers={'semantic_index': handler}, heartbeat_seconds=.02, workers=1)
+    try:
+        task = jobs.enqueue('semantic_index', {})
+        completed = wait_job(repo, task['id'], 'completed')
+        assert failed.is_set()
+        assert completed['result'] == {'renewed': True}
+        assert completed['attempts'] == 1
+        assert 'SQLSTATE=55P03' in lease_logs.text
+        assert '后台任务续租恢复' in lease_logs.text
+    finally:
+        jobs.close()
+
+
+def test_expired_task_lease_logs_rejection_reason(tmp_path, lease_logs):
+    repo = Repository(tmp_path / 'expired-lease')
+    repo.save_artifact('job', {'id': 'expired', 'status': 'queued', 'kind': 'semantic_index'})
+    task = repo.claim_task('job', 'test-worker')
+    repo.save_artifact('job', {**task, 'lease_until': '2000-01-01T00:00:00.000000Z'})
+
+    assert repo.update_task('job', task, {'status': 'completed'}) is None
+    assert '原因=lease_expired' in lease_logs.text
+    assert '租约截止=2000-01-01T00:00:00.000000Z' in lease_logs.text
+    assert task['lease_token'] not in lease_logs.text
+
+
+def test_job_status_poll_recovers_after_transient_database_error(tmp_path, monkeypatch, lease_logs):
+    repo = Repository(tmp_path / 'status-poll-retry')
+    repo_get_artifact = repo.get_artifact
+    failed, polled = Event(), Event()
+
+    def get_artifact(kind, task_id):
+        if current_thread().name.startswith('knowledge-durable-'):
+            if not failed.is_set():
+                failed.set()
+                raise LockNotAvailable('injected status poll timeout')
+            polled.set()
+        return repo_get_artifact(kind, task_id)
+
+    def handler(_payload, _project, _progress, _task_id):
+        return {'polled': polled.wait(4)}
+
+    monkeypatch.setattr(repo, 'get_artifact', get_artifact)
+    jobs = Jobs(repo, handlers={'semantic_index': handler}, workers=1)
+    try:
+        task = jobs.enqueue('semantic_index', {})
+        completed = wait_job(repo, task['id'], 'completed')
+        assert completed['result'] == {'polled': True}
+        assert completed['attempts'] == 1
+        assert '后台任务状态查询暂时失败' in lease_logs.text
+    finally:
         jobs.close()

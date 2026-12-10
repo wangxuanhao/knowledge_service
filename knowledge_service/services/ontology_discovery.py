@@ -50,7 +50,8 @@ def _candidate_outcome_skip(item, outcome):
     }
 
 
-def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), *, repository=None):
+def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), *, repository=None,
+                            candidate_types=None):
     """把已审核候选转换为可追溯的正式记录，无需再次调用模型。"""
     candidates=draft.get('candidate_snapshot') or []
     excluded=set(draft.get('excluded_candidate_ids') or [])
@@ -63,7 +64,8 @@ def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), 
     skipped=[_candidate_outcome_skip(item,outcomes[item.get('id')]) for item in candidates
         if item.get('id') in outcomes]
     for item in entities:
-        type_iri=entity_types.get(item.get('proposed_type'))
+        type_iri=(candidate_types.get(item['id']) if candidate_types is not None
+                  else entity_types.get(item.get('proposed_type')))
         if not type_iri or not str(item.get('text','')).strip():
             skipped.append({'candidate_id':item.get('id'),'kind':'entity','reason':'实体名称或类型未通过审核'});continue
         record_id=_formal_id(project_id,item);document_key=item.get('document_version_id') or item.get('document_id')
@@ -110,7 +112,9 @@ def _materialize_candidates(project_id,draft,ontology_id,candidate_outcomes=(), 
         if (item.get('kind')!='relation' or item.get('id') in excluded
                 or item.get('id') in outcomes):continue
         document_key=item.get('document_version_id') or item.get('document_id');local=by_document[document_key]
-        subject=local.get(item.get('subject_id'));obj=local.get(item.get('object_id'));type_iri=relation_types.get(item.get('proposed_type'))
+        subject=local.get(item.get('subject_id'));obj=local.get(item.get('object_id'))
+        type_iri=(candidate_types.get(item['id']) if candidate_types is not None
+                  else relation_types.get(item.get('proposed_type')))
         if not subject or not obj or not type_iri:
             skipped.append({'candidate_id':item.get('id'),'kind':'relation','reason':'关系类型或端点未通过审核'});continue
         records.append({'id':_formal_id(project_id,item),'kind':'relation','type':type_iri,

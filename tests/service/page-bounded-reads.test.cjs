@@ -21,6 +21,107 @@ test('a 50 row ledger uses one bounded lineage batch and keeps all assertion det
   assert.match([cell,...cell.children].map(node=>node.textContent).join(' '),/1/);
 });
 
+const ledgerText=node=>typeof node==='string'?node:[node.textContent,...node.children.map(ledgerText)].join(' ');
+
+test('relation pages render included endpoint names without a reference request',async()=>{
+  const env=fixture(),requests=[];let finishAssertions;
+  env.context.api=async(url,body)=>{
+    if(url.endsWith('/records/page')){
+      requests.push(body);
+      if(body.record_ids)return {records:[]};
+      const id=body.cursor?'next':'first';
+      return {records:[{id,kind:'relation',text:'Relation',subject_id:'source-'+id,object_id:'target-'+id,version:1}],
+        endpoint_names:{['source-'+id]:'Source '+id,['target-'+id]:'Target '+id},next_cursor:body.cursor?null:'next'};
+    }
+    if(url.endsWith('/assertions/batch'))return new Promise(resolve=>finishAssertions=()=>resolve({assertions_by_record:{}}));
+    if(url.endsWith('/records/counts'))return {counts:{relation:51}};
+    if(url.endsWith('/ontologies?metadata_only=true'))return {versions:[]};
+    throw Error('Unexpected request '+url);
+  };
+  const first=env.created.find(node=>node.dataset.ledgerView==='relation').click();
+  const name=()=>ledgerText(env.get('tbody').children.at(-1).children[0]);
+  await settle();
+  try{assert.match(name(),/Source first.*Target first/);}
+  finally{finishAssertions();await first;}
+  const next=env.get('records-next').onclick();
+  await settle();
+  try{assert.match(name(),/Source next.*Target next/);}
+  finally{finishAssertions();await next;}
+  assert.equal(requests.length,2);
+});
+
+for(const [view,ready] of [['entity','assertions'],['relation','assertions'],['relation','references'],['relation','ontology']]){
+  test(`${view} ledger shows ${ready} while other details are still loading`,async()=>{
+    const row={id:'record',kind:view,text:'Record',version:1,ontology_id:'release',
+      ...(view==='relation'?{subject_id:'from-id',object_id:'to-id'}:{})};
+    const env=fixture({rows:[row]});
+    const responses={
+      assertions:{assertions_by_record:{record:[{id:'a',canonical_record_id:'record',status:'accepted'}]}},
+      references:{records:[{id:'from-id',text:'From name'},{id:'to-id',text:'To name'}]},
+      ontology:{versions:[{id:'release',version:2}]},
+    };
+    const release={};
+    const hold=key=>new Promise(resolve=>release[key]=()=>resolve(responses[key]));
+    env.context.api=async(url,body)=>{
+      if(url.endsWith('/assertions/batch'))return hold('assertions');
+      if(url.endsWith('/ontologies?metadata_only=true'))return hold('ontology');
+      if(url.endsWith('/records/counts'))return {counts:{[view]:1}};
+      if(url.endsWith('/records/page'))return body.record_ids?hold('references'):{records:[row],next_cursor:null};
+      throw Error('Unexpected request '+url);
+    };
+    const loading=env.created.find(node=>node.dataset.ledgerView===view).click();
+    await settle();
+    const tr=env.get('tbody').children.at(-1);
+    const text=key=>ledgerText(tr.children[{assertions:4,references:0,ontology:2}[key]]);
+    const loadingText={assertions:/读取中/,references:/from-id.*to-id/,ontology:/本体归属读取中/};
+    const readyText={assertions:/已采纳 1/,references:/From name.*To name/,ontology:/本体 v2/};
+    const groups=view==='entity'?['assertions','ontology']:['assertions','references','ontology'];
+    try{
+      for(const key of groups)assert.match(text(key),loadingText[key]);
+      release[ready]();
+      await settle();
+      assert.equal(env.get('tbody').children.at(-1),tr,'enrichment keeps the rendered row');
+      assert.match(text(ready),readyText[ready]);
+      for(const key of groups.filter(key=>key!==ready))assert.match(text(key),loadingText[key]);
+    }finally{
+      for(const resolve of Object.values(release))resolve();
+      await loading;
+    }
+    for(const key of groups)assert.match(text(key),readyText[key]);
+  });
+}
+
+test('late ledger details cannot overwrite the new project after a switch',async()=>{
+  const env=fixture(),release=[];
+  env.context.api=async(url,body)=>{
+    const old=url.includes('/projects/p/');
+    const row={id:old?'old-record':'new-record',kind:'relation',text:'Relation',version:1,
+      subject_id:old?'old-endpoint':'new-endpoint',ontology_id:old?'old-release':'new-release'};
+    if(url.endsWith('/records/counts'))return {counts:{relation:1}};
+    if(url.endsWith('/records/page')&&!body.record_ids)return {records:[row],next_cursor:null};
+    const result=url.endsWith('/assertions/batch')
+      ?{assertions_by_record:{[row.id]:[{id:row.id+'-assertion',canonical_record_id:row.id,status:'accepted'}]}}
+      :url.endsWith('/ontologies?metadata_only=true')
+        ?{versions:[{id:row.ontology_id,version:old?1:2}]}
+        :{records:[{id:row.subject_id,text:old?'Old endpoint':'New endpoint'}]};
+    return old?new Promise(resolve=>release.push(()=>resolve(result))):result;
+  };
+  const oldLoad=env.created.find(node=>node.dataset.ledgerView==='relation').click();
+  await settle();
+  assert.equal(release.length,3);
+  env.context.current='next';
+  await env.get('load-records').onclick();
+  for(const resolve of release)resolve();
+  await oldLoad;
+
+  const tr=env.get('tbody').children.at(-1);
+  assert.equal(tr.dataset.recordId,'new-record');
+  assert.match(ledgerText(tr.children[0]),/New endpoint/);
+  assert.match(ledgerText(tr.children[2]),/本体 v2/);
+  assert.match(ledgerText(tr.children[4]),/已采纳 1/);
+  assert.equal(env.context.wb.records.has('old-endpoint'),false);
+});
+
 test('ledger endpoint reference reads are bounded pages and stop after their context is stale',async()=>{
   const rows=Array.from({length:60},(_,i)=>({id:'relation-'+i,kind:'relation',subject_id:'subject-'+i,object_id:'object-'+i,text:'R',version:1,metadata:{}}));
   const env=fixture({rows}),batches=[];let resolve;

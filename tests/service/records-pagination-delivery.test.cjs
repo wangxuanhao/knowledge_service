@@ -51,6 +51,21 @@ test('ledger ignores old counts when a fresh search fails to count without losin
   assert.doesNotMatch(get('record-count').textContent,/123/);
   assert.equal(get('records-next').disabled,false);
 });
+test('ledger reuses totals for visited categories within the same search',async()=>{
+  const {get,calls,created}=fixture({recordCounts:body=>({counts:{[body.kinds[0]]:75}})});
+  const open=kind=>created.find(node=>node.dataset.ledgerView===kind).click();
+  await get('load-records').onclick();
+  await open('relation');
+  await open('entity');
+  const counts=()=>calls.filter(call=>call.url.endsWith('/records/counts')).map(call=>Array.from(call.body.kinds));
+  assert.deepEqual(counts(),[['entity'],['relation']]);
+  assert.match(get('record-count').textContent,/共 75 条/);
+  get('record-search').value='不同范围';
+  await open('relation');
+  assert.deepEqual(counts(),[['entity'],['relation'],['relation']]);
+  await get('load-records').onclick();
+  assert.equal(counts().length,4,'an explicit refresh invalidates the cached total');
+});
 test('knowledge review and structured creation have stable toolbar entries; writes are admin-only',()=>{
   const {created,context}=fixture();
   const review=created.find(node=>node.id==='ledger-open-reviews');assert.ok(review);review.onclick();assert.equal(context.reviewOpened,true);

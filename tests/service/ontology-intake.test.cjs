@@ -167,7 +167,8 @@ test('term groups show their matching basis and link frozen evidence to scoped c
   const group={id:'group',kind:'class',state:'published',label:'平台',labels:['平台','服务平台'],candidate_count:2,document_count:2};
   const read=[];
   const f=uiFixture({readTermGroups:url=>url.includes('group_id=group')?{
-    items:[{assertion_id:'a',document_id:'doc',document_version_id:'pinned-v1',document_title:'规则一',evidence_preview:'固定引文'}],total:2,limit:30,
+    items:[{assertion_id:'a',document_id:'doc',document_version_id:'pinned-v1',document_title:'规则一',
+      candidate_kind:'entity',candidate_label:'小红书',evidence_preview:'固定引文'}],total:2,limit:30,
   }:{items:[group],total:1,limit:30,counts:{total:1,published:1,review:0,candidate_count:2}}});
   f.context.window.SourceReader={open:options=>read.push(options)};
   f.ui.openTermGroups();
@@ -177,6 +178,8 @@ test('term groups show their matching basis and link frozen evidence to scoped c
   const entry=f.all(f.drawers[0].content).find(item=>item.tag==='button'&&item.children.some(child=>child.textContent==='平台'));
   await entry.onclick();
   assert.ok(f.find('已匹配正式术语'));
+  assert.ok(f.find('候选实体 · 小红书'));
+  assert.ok(f.find('来源资料 · 规则一'));
   assert.ok(f.find('固定引文'));
   f.find('查看固定版本原文').onclick();
   assert.equal(read[0].assertionId,'a');

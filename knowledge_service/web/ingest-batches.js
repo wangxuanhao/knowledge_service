@@ -195,8 +195,7 @@
     const overview=node('div','','batch-overview'),identity=node('div','','batch-identity');
     const heading=node('h3'),created=node('p','','batch-created'),badge=node('span','','batch-status');
     const extraction=node('p','','batch-created batch-extraction-context');
-    const confirmation=node('p','','batch-created');confirmation.hidden=true;confirmation.setAttribute('role','status');
-    const description=node('div','','batch-identification');description.append(heading,created,extraction,confirmation);
+    const description=node('div','','batch-identification');description.append(heading,created,extraction);
     const counts=node('div','','batch-counts'),progress=node('progress'),progressLabel=node('span'),progressRow=node('div','','batch-progress');
     const detail=node('div','','batch-detail');detail.id='batch-detail-'+(++overviewSequence);detail.hidden=true;
     const toggle=button('查看批次详情',()=>{
@@ -219,21 +218,6 @@
         extraction.textContent=settings.extraction_context==='adaptive'
           ?'自适应长上下文 · 正文窗口 '+(Number.isInteger(upperLimit)?upperLimit.toLocaleString('en-US')+'（上限）':'使用服务默认')
           :'按现有切片抽取';
-      }
-      const admission=batch.discovery_confirmation;
-      confirmation.hidden=!admission;
-      if(admission){
-        const result=admission.result||{};
-        if(result.status==='needs_review'){
-          confirmation.textContent='本体版本已变化 · 本批需重新核对';
-        }else if(admission.status==='completed'){
-          const confirmed=Number(result.confirmed||0)+Number(result.already_confirmed||0);
-          confirmation.textContent='已确认入图 '+confirmed+' 条 · 待复核 '+Number(result.needs_review||0)+' 条';
-        }else if(pollingStates.has(admission.status)){
-          confirmation.textContent=admission.status==='running'?'正在核对本批知识':'等待核对本批知识';
-        }else{
-          confirmation.textContent='自动确认需检查 · 可在后台任务中重试';
-        }
       }
       const time=window.DisplayTime.format(batch.created_at,'');
       created.textContent=['批次 #'+String(batch.id).slice(0,8),time].filter(Boolean).join(' · ');
@@ -409,7 +393,7 @@
         }
         nextCursor=list.next_cursor;pages.replaceChildren();if(cursor)pages.append(button('回到首页',()=>{cursor='';return reload();}));if(nextCursor)pages.append(button('下一页',()=>{cursor=nextCursor;return reload();}));
       }catch(e){if(accepts()&&e.name!=='AbortError')error.textContent='批次更新失败：'+(e.message==='Failed to fetch'?'无法连接服务，请检查连接后重试。':e.message);}
-      finally{if(read===inFlight){inFlight=null;if(visible()&&(pollingStates.has(batch.status)||pollingStates.has(batch.discovery_confirmation?.status)))timer=setTimeout(refresh,2000);}}
+      finally{if(read===inFlight){inFlight=null;if(visible()&&pollingStates.has(batch.status))timer=setTimeout(refresh,2000);}}
       })();return read.promise;
     }
     function abortRead(){generation++;clearTimeout(timer);inFlight?.controller?.abort();inFlight=null;}

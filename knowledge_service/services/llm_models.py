@@ -217,11 +217,26 @@ class LLMModels:
         except (InvalidToken, ValueError, TypeError, UnicodeError):
             raise LLMKeyError(_KEY_ERROR) from None
 
-    def pin(self, task_id: str, *, project_id=None) -> LLMConfig:
+    def resolve_batch_profile(self, profile_id):
+        if self.catalog is None:
+            raise ValueError('当前服务未启用模型档案')
+        row = self.catalog.store.row(profile_id)
+        if row['kind'] != 'llm' or not row['enabled']:
+            raise ValueError('请选择已启用的大语言模型配置')
+        config = self.catalog.resolve_id(profile_id).llm_config()
+        if not config.configured:
+            raise ValueError('所选模型配置缺少可用凭据')
+        return config
+
+    def pin(self, task_id: str, *, project_id=None, profile_id=None) -> LLMConfig:
         existing = self.store.snapshot(task_id)
         if existing:
-            return self.unseal(existing)
-        config = bound_llm_config() or (self.resolve(project_id) if project_id else self.resolve())
+            config = self.unseal(existing)
+            if profile_id is not None and config.profile_id != profile_id:
+                raise ValueError('批次已固定到另一份模型配置')
+            return config
+        config = (self.resolve_batch_profile(profile_id) if profile_id is not None else
+                  bound_llm_config() or (self.resolve(project_id) if project_id else self.resolve()))
         if self.catalog is None:
             sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
             return self.unseal(sealed)
@@ -230,7 +245,9 @@ class LLMModels:
                 raise LLMKeyError('该任务使用的模型配置已删除，请重新创建任务')
             if not config.configured:
                 return config
-            self.catalog.store.row(config.profile_id, lock=True)
+            row = self.catalog.store.row(config.profile_id, lock=True)
+            if profile_id is not None and not row['enabled']:
+                raise ValueError('所选模型配置已停用')
             sealed = self.store.pin(task_id, self.seal(config), config.public_identity())
             return self.unseal(sealed)
 

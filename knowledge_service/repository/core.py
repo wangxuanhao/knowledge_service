@@ -243,15 +243,6 @@ class Repository:
             finally:
                 reader.closed = True
 
-    @contextmanager
-    def independent_writer(self):
-        """Use a separate connection for a bounded background write."""
-        writer = Repository(self._db._dsn, bootstrap=False)
-        try:
-            yield writer
-        finally:
-            writer.close()
-
     def _verify_schema(self):
         """确认迁移已应用到最新版本。
 
@@ -1293,6 +1284,46 @@ class Repository:
         return FormalWriteExecutor(self).execute(
             plan, operation_context=operation_context)
 
+    @staticmethod
+    def _scoped_entity_reclassification(plan):
+        """Allow the discovery read scope for audited revisions of existing entities."""
+        if plan['operation'] != 'ontology_remap':
+            return False
+        actions = plan['actions']
+        ledgers = [action for action in actions if action['kind'] == 'merge_ledger']
+        if len(ledgers) != 1:
+            return False
+        ledger = ledgers[0]
+        if ledger['operation'] != 'ontology_remap' or ledger['redirects'] or ledger['assertion_moves']:
+            return False
+        previous = {row['id']: row for row in ledger['before_state'] if row['kind'] == 'entity'}
+        audit_id = f"audit:{ledger['id']}"
+        if not previous or audit_id not in plan['discovery_record_ids']:
+            return False
+        updated = set()
+        for action in actions:
+            if action is ledger:
+                continue
+            if action['kind'] == 'identity_key_release' and set(action['record_ids']) <= previous.keys():
+                continue
+            if action['kind'] != 'record_put':
+                return False
+            row = action['record']
+            rid = row['id']
+            if rid == audit_id:
+                meta = row.get('metadata') or {}
+                if (row['kind'] != 'document' or action['expected_version'] != 0
+                        or meta.get('_audit') is not True or meta.get('operation') != 'reclassify'
+                        or meta.get('operation_id') != ledger['id']):
+                    return False
+            else:
+                old = previous.get(rid)
+                if (old is None or row['kind'] != 'entity' or (row.get('metadata') or {}).get('_deleted')
+                        or action['expected_version'] != old['version'] or row['text'] != old['text']):
+                    return False
+            updated.add(rid)
+        return updated == previous.keys() | {audit_id}
+
     # 执行前重新校验计划所依赖的版本，再在正式写入事务内应用动作。
     def execute_formal_write(self, plan):
         """CAS-check and mechanically execute a detached service-owned plan."""
@@ -1316,14 +1347,23 @@ class Repository:
                 snapshot = self._formal_write_snapshot_data(
                     plan['project_id'], ledger_record_ids=plan['ledger_record_ids'])
             elif 'discovery_record_ids' in plan:
-                if plan['operation'] != 'adopt_discovery':
-                    raise ValueError('候选事实写入范围只用于开放发现接收')
+                if plan['operation'] != 'adopt_discovery' and not Repository._scoped_entity_reclassification(plan):
+                    raise ValueError('候选事实写入范围需要开放发现接收或带审计的实体重分类')
+                adoption_ids = plan.get('discovery_assertion_ids')
+                if adoption_ids is not None:
+                    allowed = set(adoption_ids)
+                    if plan['operation'] != 'adopt_discovery' or any(
+                            action['kind'] in {'assertion_create', 'assertion_move', 'assertion_transition'}
+                            or (action['kind'] == 'assertion_accept' and action['assertion']['id'] not in allowed)
+                            for action in plan['actions']):
+                        raise ValueError('开放发现计划超出选定断言范围')
                 snapshot = self._formal_write_snapshot_data(
-                    plan['project_id'], discovery_record_ids=plan['discovery_record_ids'])
+                    plan['project_id'], discovery_record_ids=plan['discovery_record_ids'],
+                    discovery_assertion_ids=adoption_ids)
             else:
                 snapshot = self._formal_write_snapshot_data(plan['project_id'])
             if snapshot is None or self._formal_write_dependencies(snapshot) != plan['dependencies']:
-                raise ValueError('版本冲突：正式写入依赖已变更')
+                raise FormalWriteConflict('stale_snapshot', '版本冲突：正式写入依赖已变更')
             return self._execute_formal_write_actions(plan)
 
     def _document_completion_snapshot(self, project_id, document, chunks, pending_assertions=()):
@@ -1403,7 +1443,8 @@ class Repository:
                 for row in snapshot['resolution_reviews']},
         }
 
-    def _formal_write_snapshot_data(self, project_id, *, ledger_record_ids=None, discovery_record_ids=None):
+    def _formal_write_snapshot_data(self, project_id, *, ledger_record_ids=None,
+                                    discovery_record_ids=None, discovery_assertion_ids=None):
         """Read the complete detached state consulted by formal-write planning."""
         self.get_project(project_id)
         record_ids = ledger_record_ids if ledger_record_ids is not None else discovery_record_ids
@@ -1420,7 +1461,7 @@ class Repository:
                    and (row.get('source_id') or SOURCE_METADATA.intersection(row.get('metadata') or {}))
                    for row in records):
                 return None
-        assertions, events = self._assertions.export(project_id)
+        assertions, events = self._assertions.export(project_id, adoption_ids=discovery_assertion_ids)
         ontology_id = self._latest_ontology_id(project_id)
         snapshot = {
             'project_id': project_id,
@@ -1475,6 +1516,8 @@ class Repository:
             snapshot['ledger_record_ids'] = ledger_record_ids
         if discovery_record_ids is not None:
             snapshot['discovery_record_ids'] = discovery_record_ids
+        if discovery_assertion_ids is not None:
+            snapshot['discovery_assertion_ids'] = discovery_assertion_ids
         snapshot['fingerprint'] = self._publish_fingerprint(snapshot)
         return snapshot
 
@@ -1505,10 +1548,11 @@ class Repository:
         with self._transaction(repeatable_read_only=True):
             return self._formal_write_snapshot_data(project_id, ledger_record_ids=record_ids)
 
-    def discovery_write_snapshot(self, project_id, record_ids):
+    def discovery_write_snapshot(self, project_id, record_ids, *, assertion_ids=None):
         """Retain all formal facts and the selected candidate sources at intake."""
         with self._transaction(repeatable_read_only=True):
-            scoped = self._formal_write_snapshot_data(project_id, discovery_record_ids=record_ids)
+            scoped = self._formal_write_snapshot_data(
+                project_id, discovery_record_ids=record_ids, discovery_assertion_ids=assertion_ids)
             return scoped if scoped is not None else self._formal_write_snapshot_data(project_id)
 
     def formal_write_snapshot(self, project_id):

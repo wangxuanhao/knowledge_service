@@ -83,14 +83,14 @@ class DocumentReprocessing:
 
     def create_bulk(self, project_id, document_ids, extraction_mode, idempotency_key, actor=None, *,
                     extract_attributes=None, extraction_context=None, extraction_window_tokens=None,
-                    requested_concurrency=None):
+                    requested_concurrency=None, llm_profile_id=None):
         """Register selected immutable sources and commit the retry receipt with their batch."""
         repo = self.service.repository
         repo.get_project(project_id)
         overrides = _context_options(extraction_mode, extraction_context, extraction_window_tokens)
         requested_options = {'extract_attributes': extract_attributes, 'extraction_context': extraction_context,
                              'extraction_window_tokens': extraction_window_tokens,
-                             'requested_concurrency': requested_concurrency}
+                             'requested_concurrency': requested_concurrency, 'llm_profile_id': llm_profile_id}
         if extract_attributes is not None:
             overrides['extract_attributes'] = extract_attributes
         document_ids = sorted(set(document_ids))
@@ -110,6 +110,15 @@ class DocumentReprocessing:
                 batch = self.store.get_batch(project_id, previous['batch_id']) if previous['batch_id'] else None
                 return {'batch': batch, 'accepted_count': previous['accepted_count'], 'skipped': previous['skipped']}
 
+            if llm_profile_id is not None:
+                manager = getattr(self.service, 'llm_models', None)
+                if extraction_mode == 'documents' or manager is None:
+                    raise DocumentReprocessingError('invalid_llm_profile', '当前处理方式不支持指定抽取模型。')
+                try:
+                    manager.resolve_batch_profile(llm_profile_id)
+                except (KeyError, ValueError):
+                    raise DocumentReprocessingError('invalid_llm_profile', '请选择可用的大语言模型配置。') from None
+
             limit = self.batches.limits.max_batch_items
             if len(document_ids) > limit:
                 raise DocumentReprocessingError('reprocess_batch_limit', f'每批最多重新处理 {limit} 份资料。')
@@ -128,6 +137,7 @@ class DocumentReprocessing:
             if eligible:
                 ontology_id = self._ontology_id(project_id, extraction_mode, extraction_context)
                 batch_settings = IngestBatchSettings(extraction_mode=extraction_mode, ontology_id=ontology_id,
+                    llm_profile_id=llm_profile_id,
                     requested_concurrency=requested_concurrency if requested_concurrency is not None else
                         (1 if len(eligible) == 1 else 'auto')).model_dump()
                 batch_settings.update(overrides)
@@ -147,7 +157,7 @@ class DocumentReprocessing:
                 batch = self.batches.control(project_id, batch['id'], 'start')
             repo.save_artifact(receipt_kind, {'id': receipt_id, 'project_id': project_id,
                 'document_ids': document_ids, 'extraction_mode': extraction_mode,
-                **overrides, 'requested_concurrency': requested_concurrency,
+                **overrides, 'requested_concurrency': requested_concurrency, 'llm_profile_id': llm_profile_id,
                 'batch_id': batch['id'] if batch else None, 'accepted_count': len(eligible), 'skipped': skipped})
             return {'batch': batch, 'accepted_count': len(eligible), 'skipped': skipped}
 
@@ -175,6 +185,7 @@ class DocumentReprocessing:
     @staticmethod
     def _settings(document, previous, extraction_mode, ontology_id, *, concurrency='auto', overrides=None):
         settings = {key: value for key, value in previous.items() if key in IngestBatchSettings.model_fields}
+        settings.pop('llm_profile_id', None)
         metadata = deepcopy(document.get('metadata') or {})
         # Preserve applicability and business dates without carrying over previous execution outputs.
         for field in ('status', 'active_stage', 'readiness', 'run_id', 'warnings', 'batch_id',

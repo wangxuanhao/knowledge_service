@@ -361,22 +361,26 @@
       const search=node('input'),submit=node('button','om-btn primary','搜索');
       search.type='search';search.maxLength=200;search.placeholder='输入平台、商品类目等名称';search.setAttribute('aria-label','搜索术语名称或别名');
       submit.type='submit';form.append(search,submit);
+      const noPublished=node('p','oi-term-meta','当前项目尚未发布本体，下方是模型提出的术语，待核对后纳入工作草案。');
+      noPublished.hidden=true;
       const rules=node('details','oi-term-rules');
       rules.append(node('summary',null,'分组规则'),
         node('p',null,'先区分实体类型、关系类型和属性。用候选名称核对正式名称和别名，也核对术语标识（IRI）。只有一个同类匹配时，归入该正式术语组。'),
         node('p',null,'核对过的历史映射随固定版本原文保留。其余候选按规范化名称同名分组。比较时统一全角半角、空白和英文大小写。'));
       filters.setAttribute('role','group');filters.setAttribute('aria-label','按匹配结果筛选');
-      listView.append(form,filters,rules,groups);detailView.append(sourceHeader,sources);detailView.hidden=true;
+      listView.append(form,filters,noPublished,rules,groups);detailView.append(sourceHeader,sources);detailView.hidden=true;
       content.append(listView,detailView);
       termDrawer?.close({restoreFocus:false});
       termDrawer=root.WorkspaceDrawers.create({id:'ontology-term-groups-drawer',title:'按术语查重',content,
-        description:'查看哪些候选可复用正式术语，点开一组查看原文。',onClose:()=>{
+        description:'每行是一个术语组。点开查看具体实体、关系或属性和原文，再判断该用哪个定义。',onClose:()=>{
           ++termSerial;termDrawer.dialog.remove();termDrawer=null;
         }});
       termDrawer.dialog.classList.add('ontology-intake-drawer','oi-term-drawer');
       termDrawer.open({trigger});
       const action=(label,callback)=>{const item=node('button','om-btn',label);item.type='button';item.onclick=callback;return item;};
-      const kind={class:'实体类型',relation:'关系类型',attribute:'属性'};
+      const kind={class:'实体类别',relation:'关系类型',attribute:'属性'};
+      const candidateKind={entity:'候选实体',relation:'候选关系',attribute:'候选属性'};
+      const groupKind={class:'实体候选',relation:'关系候选',attribute:'属性候选'};
       const labels={published:'已匹配正式术语',review:'待确认对应术语'};
       const format=value=>value.toLocaleString('zh-CN');
       let state='',query='',listScroll=0,lastGroupButton=null;
@@ -402,7 +406,7 @@
         const title=node('h3',null,group.label||'未命名术语');title.tabIndex=-1;
         sourceHeader.replaceChildren(action('返回术语列表',returnToList),title,
           node('p','oi-term-meta',`${kind[group.kind]} · ${labels[group.state]} · ${format(group.document_count)} 份资料`),
-          node('p',null,group.state==='published'?'这组候选已对应当前正式术语，可在处理资料时批量采用建议。':'这组候选使用同一规范化名称，请结合原文判断是否可以复用正式术语。'));
+          node('p',null,group.state==='published'?'这组候选有对应的正式定义，可到「按资料处理」核对并采用。':'请核对这组候选是否该用同一个定义。分错的候选可以到「按资料处理」调整。'));
         title.focus({preventScroll:true});
         return load(sources,0,group);
       }
@@ -410,16 +414,21 @@
         const entry=action(undefined,()=>openGroup(group,entry));
         entry.classList.add('oi-term-row');
         const label=node('strong',null,group.label||'未命名术语');
-        const detail=node('span','oi-term-meta',`${kind[group.kind]} · ${labels[group.state]}`);
+        const detail=node('span','oi-term-meta',`${group.state==='review'?'模型建议的':''}${kind[group.kind]} · ${labels[group.state]}`);
         const aliases=group.labels.filter(name=>name&&name!==group.label);
-        entry.append(label,node('span','oi-term-volume',`${format(group.candidate_count)} 条候选`),detail,
+        entry.append(label,node('span','oi-term-volume',`${format(group.candidate_count)} 条${groupKind[group.kind]||'候选'}`),detail,
           node('span','oi-term-meta oi-term-volume',`${format(group.document_count)} 份资料`));
-        if(aliases.length)entry.append(node('span','oi-term-aliases',`候选名称 ${aliases.join('、')}`));
+        if(aliases.length)entry.append(node('span','oi-term-aliases',`原始术语名称 ${aliases.join('、')}`));
         return entry;
       }
       function sourceRow(item){
         const row=node('article','oi-term-source');
-        row.append(node('strong',null,sourceName(item)));
+        if(item.candidate_label&&candidateKind[item.candidate_kind]){
+          row.append(node('strong',null,`${candidateKind[item.candidate_kind]} · ${item.candidate_label}`),
+            node('p','oi-term-meta',`来源资料 · ${sourceName(item)}`));
+        }else{
+          row.append(node('strong',null,sourceName(item)));
+        }
         if(item.evidence_preview)row.append(node('blockquote',null,item.evidence_preview));
         const actions=node('div','oi-term-source-actions');
         if(item.document_version_id&&item.assertion_id&&root.SourceReader?.open)actions.append(action('查看固定版本原文',()=>root.SourceReader.open({
@@ -448,7 +457,7 @@
         try{
           const data=await request('/term-groups?'+params,undefined,'GET');
           if(serial!==termSerial||context().project!==project)return;
-          if(!group){counts=data.counts;renderFilters();}
+          if(!group){counts=data.counts;noPublished.hidden=data.ontology_id!==null;renderFilters();}
           const unit=group?'条原文候选':'个术语组';
           status.textContent=data.items.length?`第 ${format(offset+1)}–${format(offset+data.items.length)} 项，共 ${format(data.total)} ${unit}`:'当前没有匹配结果。';
           results.append(...data.items.map(group?sourceRow:termRow));

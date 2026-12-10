@@ -27,7 +27,7 @@ def capabilities():
     return IngestCapabilities(max_batch_items=min(1000,_positive('KNOWLEDGE_INGEST_MAX_ITEMS',1000)),
         max_file_bytes=_positive('KNOWLEDGE_INGEST_MAX_FILE_BYTES',25_000_000),
         max_batch_bytes=_positive('KNOWLEDGE_INGEST_MAX_BATCH_BYTES',1_000_000_000),
-        concurrency_choices=['auto',1,2,4,8],server_concurrency_limit=_positive('KNOWLEDGE_INGEST_DOCUMENT_CONCURRENCY',4),
+        concurrency_choices=['auto',1,2,4,8,16],server_concurrency_limit=_positive('KNOWLEDGE_INGEST_DOCUMENT_CONCURRENCY',4),
         llm_concurrency_limit=(_positive('KNOWLEDGE_LLM_CONCURRENCY',2)
                                if os.getenv('KNOWLEDGE_LLM_CONCURRENCY','').strip() else None),
         ocr_concurrency_limit=_positive('KNOWLEDGE_OCR_CONCURRENCY',1),
@@ -73,9 +73,6 @@ class IngestBatches:
         self.service=service;self.store=store;self.limits=limits or capabilities();self.sources=sources
     def create(self,project_id,settings,actor=None):
         self.service.data.get_project(project_id)
-        settings = settings.model_dump() if hasattr(settings, 'model_dump') else dict(settings)
-        if settings.get('extraction_mode') == 'discovery' and not settings.get('ontology_id'):
-            settings['ontology_id'] = self.service.data.current_ontology_id(project_id)
         batch = self.store.create_batch(project_id,settings,actor)
         with log_context(project_id=project_id, batch_id=batch['id']):
             LOG.info('已创建摄取批次')
@@ -152,7 +149,8 @@ class IngestBatches:
             return result
         from .llm_runtime import pin_project_llm
         manager = getattr(self.service, 'llm_models', None)
-        pin_llm = (lambda: pin_project_llm(manager, 'ingest-batch:' + batch_id, project_id)) if manager else None
+        pin_llm = (lambda profile_id: pin_project_llm(
+            manager, 'ingest-batch:' + batch_id, project_id, profile_id=profile_id)) if manager else None
         result = self.store.transition(project_id,batch_id,action,
                                        server_concurrency_limit=self.limits.server_concurrency_limit, pin_llm=pin_llm)
         with log_context(project_id=project_id, batch_id=batch_id):

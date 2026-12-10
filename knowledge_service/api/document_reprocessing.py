@@ -31,6 +31,7 @@ class ReprocessDocuments(ReprocessDocument):
     document_ids: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(min_length=1, max_length=1000)
     extract_attributes: bool | None = None
     requested_concurrency: IngestConcurrency | None = None
+    llm_profile_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def install(app, service):
@@ -44,7 +45,7 @@ def install(app, service):
             result = operations.create_bulk(project_id, body.document_ids, body.extraction_mode,
                 body.idempotency_key, audit_actor(request), extract_attributes=body.extract_attributes,
                 extraction_context=body.extraction_context, extraction_window_tokens=body.extraction_window_tokens,
-                requested_concurrency=body.requested_concurrency)
+                requested_concurrency=body.requested_concurrency, llm_profile_id=body.llm_profile_id)
         except DocumentReprocessingError as exc:
             raise HTTPException(status_code=exc.status_code, detail={
                 'code': exc.code, 'message': str(exc), **exc.details}) from exc

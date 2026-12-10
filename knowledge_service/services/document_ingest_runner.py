@@ -220,6 +220,7 @@ class DocumentIngestRunner:
         # 批次为大量文件提供默认设置，单个文件的选项可以覆盖默认值，例如文档标题、适用范围和解析方式。
         options = {**settings, **(item.get('options') or {})}
         options.pop('requested_concurrency', None)
+        options.pop('llm_profile_id', None)
         title = options.pop('title', None) or item['original_name']
         if item.get('source_version_id'):
             source = self.sources.get(item['project_id'], item['source_version_id'])

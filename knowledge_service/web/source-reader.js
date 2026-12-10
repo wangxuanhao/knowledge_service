@@ -120,13 +120,21 @@
     const run=(result.runs||[]).find(item=>item.id===runId)||result.run||{status:'pending'};
     return {run,segments:run.segments||result.segments||[]};
   }
-  function addVideoTranscript({host,projectId,versionId,doc,view,location}){
+  function addVideoTranscript({host,projectId,versionId,doc,view,location,transcriptText}){
     if(!view.active()||!window.SourceContent.isVideoSource(doc))return;
     host.classList.add('source-standalone-video');
     view.addCleanup(()=>host.classList.remove('source-standalone-video'));
     const assetId=host.querySelector('video[data-asset-id]')?.dataset.assetId;
     if(!assetId)return;
     const transcript=make('details',undefined,'source-video-transcript');
+    if(typeof transcriptText==='string'){
+      const paragraphs=transcriptText.split(/\n+/).map(text=>text.trim()).filter(Boolean);
+      const body=make('div');
+      body.append(...(paragraphs.length?paragraphs.map(text=>make('p',text)):
+        [make('p','这条视频没有可用的转写正文。','source-reader-note')]));
+      transcript.append(make('summary','语音转写'),body);host.append(transcript);
+      return;
+    }
     const state=make('p',undefined,'source-reader-note');state.setAttribute('role','status');
     transcript.append(make('summary','语音转写'),state);host.append(transcript);
     let requested=false;

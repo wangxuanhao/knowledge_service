@@ -339,10 +339,11 @@ class IngestCapabilities(BaseModel):
     source_reader: bool
 
 # 批次请求给出期望并发，执行时仍会按当前服务器并发上限确定实际并发。
-IngestConcurrency = Literal['auto', 1, 2, 4, 8]
+IngestConcurrency = Literal['auto', 1, 2, 4, 8, 16]
 
 class IngestBatchSettings(IngestSettings):
     requested_concurrency: IngestConcurrency = 'auto'
+    llm_profile_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 class IngestBatchCreate(Request):
     settings: IngestBatchSettings = Field(default_factory=IngestBatchSettings)
