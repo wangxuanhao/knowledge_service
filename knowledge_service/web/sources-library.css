@@ -130,6 +130,11 @@
 #tab-sources .source-item__name b{display:block;font-size:14px;font-weight:600;line-height:1.5;color:var(--ks-ink,#124242);overflow-wrap:anywhere}
 #tab-sources .source-item__name small{display:block;margin-top:1px;color:var(--ks-muted,#688585);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 #tab-sources .source-item__sub{margin-top:3px;font-size:11px;color:var(--ks-muted,#688585);line-height:1.5;overflow-wrap:anywhere}
+.source-scope-tags{display:grid;min-width:0;gap:4px;margin-top:3px}
+.source-scope-group{display:flex;min-width:0;flex-wrap:wrap;align-items:baseline;gap:4px;font-size:11px;color:var(--ks-ink-2)}
+.source-scope-group strong{margin-inline-end:2px;font-weight:600}
+.source-scope-tag{max-width:100%;padding:1px 6px;border:1px solid var(--ks-line);border-radius:5px;background:var(--ks-surface);white-space:normal;overflow-wrap:anywhere}
+#source-detail-drawer .source-summary-box>.source-scope-tags{grid-column:1/-1;margin-top:0}
 #tab-sources .source-item__task{color:var(--ks-ink-2);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 #tab-sources .source-item__side .source-state{white-space:nowrap}
 #tab-sources .source-item__match{grid-column:2/4;margin-top:2px;padding:9px 12px;border-left:3px solid var(--ui-warn,#ca8a04);border-radius:4px;background:var(--ui-warn-dim,#fbf0cf);color:var(--ks-ink-2,#3d5e5e);font-size:12.5px;line-height:1.8;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere}

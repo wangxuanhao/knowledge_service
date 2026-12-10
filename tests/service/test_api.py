@@ -50,6 +50,46 @@ def test_project_applicability_values_endpoint_returns_current_dictionary(client
     }
 
 
+def test_project_applicability_values_are_scoped_to_current_visible_documents(client):
+    project_id = project(client, use_default_ontology=False)
+    repo = client.app.state.service.repository
+
+    def put(identifier, value, category=None, *, kind='document', flag=None, expected_version=None):
+        metadata = {'applicability': {'businesses': {'mode': 'specific', 'values': [value]}}}
+        if category is not None:
+            metadata['material_category'] = category
+        if flag:
+            metadata[flag] = True
+        return repo.put_record(project_id, {'id': identifier, 'kind': kind, 'text': identifier,
+                                            'metadata': metadata}, expected_version=expected_version)
+
+    previous = put('law', '法规历史值', 'regulatory')
+    put('law', '法规当前值', 'regulatory', expected_version=previous['version'])
+    put('rule', '平台当前值', 'platform_rule')
+    put('legacy', '平台旧资料值')
+    put('other', '其他分类值', 'other')
+    put('chunk', '仅片段值', 'regulatory', kind='chunk')
+    put('deleted', '已删除资料值', 'regulatory', flag='_deleted')
+    put('audit', '审计资料值', 'regulatory', flag='_audit')
+    put('quarantined', '已隔离资料值', 'regulatory', flag='_quarantined')
+    legacy_law = put('legacy-law', '法规旧目录资料值', 'regulatory')
+    with repo.unit_of_work():
+        repo._db.execute('DELETE FROM source_directory_fields WHERE project_id=? AND version_id=?',
+                         (project_id, legacy_law['version_id']))
+
+    url = f'/api/projects/{project_id}/applicability-values'
+    assert client.get(url, params={'material_category': 'regulatory'}).json() == {
+        'platforms': [], 'businesses': sorted(['法规当前值', '法规旧目录资料值']), 'audiences': [],
+    }
+    assert client.get(url, params={'material_category': 'platform_rule'}).json() == {
+        'platforms': [], 'businesses': sorted(['平台当前值', '平台旧资料值']), 'audiences': [],
+    }
+    assert set(client.get(url).json()['businesses']) == {
+        '法规当前值', '法规旧目录资料值', '平台当前值', '平台旧资料值', '其他分类值', '仅片段值', '审计资料值', '已隔离资料值',
+    }
+    assert client.get(url, params={'material_category': 'other'}).status_code == 422
+
+
 def test_project_cards_report_real_ontology_publications(client):
     empty = project(client, use_default_ontology=False)
     published = project(client)

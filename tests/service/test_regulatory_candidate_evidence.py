@@ -56,6 +56,58 @@ def test_keyword_evidence_is_retained_and_vector_can_fill_a_gap():
     assert calls == ['keyword']
 
 
+def test_automatic_pairs_accept_a_verified_citation_across_businesses_and_roles():
+    from knowledge_service.domain.applicability import matches_applicability
+    from knowledge_service.services.regulatory_comparison import synchronized_scope_key
+    from knowledge_service.utils.filters import matches_filter
+
+    def applicability(platform, business, audience):
+        return {key: {'mode': 'specific', 'values': [value]}
+                for key, value in [('platforms', platform), ('businesses', business), ('audiences', audience)]
+                if value}
+
+    def scope(record, platform, business, audience, start=None, end=None):
+        record['metadata']['applicability'] = applicability(platform, business, audience)
+        record.update(valid_from=start, valid_until=end)
+        return record
+
+    law = scope(chunk('law', '第九条 平台经营者应核验商户身份。', title='网络交易监督管理办法',
+                      article='第九条', regulatory=True),
+                '京东', '网络交易管理', '网络交易平台经营者', '2025-01-01', '2026-01-01')
+    citation = '根据《网络交易监督管理办法》第九条，入驻商户应提交材料。'
+    good = scope(chunk('different-role', citation),
+                 '京东', '商户入驻', '入驻商户', '2025-06-01', '2026-07-01')
+    unknown = chunk('unknown-date-and-platform', citation)
+    wrong_platform = scope(chunk('other-platform', citation), '淘宝', None, None)
+    expired = scope(chunk('expired', citation), '京东', None, None, end='2025-01-01')
+    unrelated = scope(chunk('no-evidence', '经营者应依法提供优质服务。'),
+                      '京东', '网络交易管理', '网络交易平台经营者')
+    calls = []
+
+    def search(_, request, **options):
+        calls.append(request)
+        candidates = [good, unknown, wrong_platform, expired, unrelated, law]
+        return {'hits': [row for row in candidates
+                         if matches_filter(row, request['filters'])
+                         and matches_applicability(row, request['applicability'])]}
+
+    comparison = RegulatoryComparison(SimpleNamespace(repository=SimpleNamespace(_db=None), search=search))
+    assert [rule['id'] for _, rule, _ in comparison.synchronized_pairs('p', law, 'regulation', None, {})] == [
+        'different-role', 'unknown-date-and-platform',
+    ]
+    assert calls[0]['applicability'] == {'platforms': {'mode': 'specific_or_unknown', 'values': ['京东']}}
+    assert [regulation['id'] for regulation, _, _ in
+            comparison.synchronized_pairs('p', good, 'rule', None, {})] == ['law']
+    # The final evidence gate independently checks rows from the direct citation lookup.
+    comparison.service.search = lambda *args, **options: {'hits': [unrelated]}
+    other_law = chunk('other-law', citation, regulatory=True)
+    assert comparison.synchronized_pairs('p', law, 'regulation', None, {},
+                                         cited_rows=[wrong_platform, expired, unrelated, other_law]) == []
+    different_tags = scope(chunk('law-variant', law['text'], regulatory=True),
+                           '京东', '另一项业务', '另一种受众', law['valid_from'], law['valid_until'])
+    assert synchronized_scope_key(law, 'regulation') == synchronized_scope_key(different_tags, 'regulation')
+
+
 def test_automatic_queue_limits_the_matches_and_deduplicates_the_same_source():
     text = '平台应在保存期限届满后删除个人信息。'
     law = chunk('law', text, regulatory=True)

@@ -12,6 +12,7 @@
   let vocabulary={},vocabularyRequest=0,vocabularyStatus='';
   let types=new Set(),issuers=new Set(),issuerValues=[],issuerRequest=0,issuerTimer=null;
   const category=()=>context.page==='sources'?context.sourceCategory():context.page==='search'?materialSource.value:'';
+  const vocabularyKey=(project,material)=>JSON.stringify([project,material]);
   const materialValue=()=>category()?{category:category(),
     ...(category()==='regulatory'?{types:[...types],issuers:[...issuers]}:{})}:undefined;
   function option(value,label,values){
@@ -62,8 +63,8 @@
   function renderMaterial(){
     get('scope-material-source').hidden=context.page!=='search';
     get('scope-material-fields').hidden=category()!=='regulatory';
-    get('scope-applicability').open=category()!=='regulatory'&&
-      (context.page!=='search'||category()==='platform_rule'||get('scope-purpose').value!=='graph');
+    get('scope-applicability').open=context.page!=='search'||category()==='platform_rule'||
+      (category()!=='regulatory'&&get('scope-purpose').value!=='graph');
     if(category()==='regulatory'){
       const options=typePicker.querySelector('.scope-choice-options');
       options.replaceChildren(...Object.entries(window.ScopeFields.regulatoryTypes)
@@ -82,6 +83,17 @@
     renderMaterial();
   }
   const picker=name=>get('query-'+name);
+  const pickerSearch=name=>get('scope-'+name+'-query');
+  function filterPicker(name){
+    const input=pickerSearch(name);
+    if(!input)return;
+    const query=input.value.trim().toLowerCase();
+    const options=picker(name).querySelector('.scope-choice-options');
+    for(const row of options.querySelectorAll('label')){
+      const box=row.firstChild;
+      row.hidden=Boolean(box.value&&!box.checked&&!box.value.toLowerCase().includes(query));
+    }
+  }
   const selected=name=>Array.from(picker(name)?.querySelectorAll?.('input:checked')||[],input=>input.value);
   function updatePicker(name){
     const label=picker(name)?.querySelector?.('summary span');
@@ -108,19 +120,28 @@
         const message=document.createElement('small');message.textContent=vocabularyStatus||'当前项目没有已填写的值';options.append(message);
       }
       updatePicker(name);
+      filterPicker(name);
     }
   }
   async function loadVocabulary(){
-    if(!current)return;
-    const project=current,request=++vocabularyRequest;
-    const active=()=>request===vocabularyRequest&&project===current&&details.open;
+    if(!current||!details.open||!get('scope-applicability').open)return;
+    const project=current,material=category(),request=++vocabularyRequest;
+    const key=vocabularyKey(project,material);
+    const ownsSession=window.Auth?.scopeCacheOwner?.();
+    const active=()=>request===vocabularyRequest&&project===current&&material===category()&&
+      details.open&&get('scope-applicability').open&&(!ownsSession||ownsSession());
     const draft=()=>window.ApplicabilityUI?.readQueryScope?.().applicability;
-    if(vocabularyLookup.peek(project)===vocabulary)return;
-    const url=endpoint('/applicability-values');
-    if(!vocabularyLookup.peek(project)){vocabularyStatus='正在读取项目选项…';renderPickers(draft());}
+    const cached=vocabularyLookup.peek(key);
+    if(cached){
+      if(cached!==vocabulary||vocabularyStatus){vocabulary=cached;vocabularyStatus='';renderPickers(draft());}
+      return;
+    }
+    vocabulary={};vocabularyStatus='正在读取选项…';renderPickers(draft());
+    const suffix=material?'?material_category='+encodeURIComponent(material):'';
+    const url=endpoint('/applicability-values'+suffix);
     try{
-      const values=await vocabularyLookup.read(project,()=>api(url,undefined,'GET'));
-      if(!active()||vocabularyLookup.peek(project)!==values)return;
+      const values=await vocabularyLookup.read(key,()=>api(url,undefined,'GET'));
+      if(!active()||vocabularyLookup.peek(key)!==values)return;
       vocabulary=values||{};vocabularyStatus='';
     }catch{
       if(!active())return;
@@ -171,9 +192,13 @@
     if(allowed&&!window.GraphWorkspaceLayout?.placeScope(panel))placePanel(page);
     const value=context.read(current);
     restoreMaterial();
-    vocabulary=vocabularyLookup.peek(current)||{};
+    vocabularyRequest++;
+    vocabulary=vocabularyLookup.peek(vocabularyKey(current,category()))||{};
     vocabularyStatus=current?'':'请先选择项目';
-    for(const name of dimensions)picker(name).open=false;
+    for(const name of dimensions){
+      picker(name).open=false;
+      const input=pickerSearch(name);if(input)input.value='';
+    }
     renderPickers(value.applicability);
     const time=window.TemporalScope.restore(value);
     get('known-at').value=value.known_at||'';get('scope-known-at').value=time.knownAt;get('scope-valid-at').value=time.validAt;
@@ -224,7 +249,7 @@
           window.ScopeFields.regulatoryTypes[item]||item:item).join('、'),remove(){delete value.material[key];}});
       }
     }
-    for(const [key,label] of [['platforms','平台'],['businesses','业务'],['audiences','对象']]){
+    for(const [key,label] of [['platforms','平台'],['businesses','适用业务'],['audiences','适用对象']]){
       const labels=(window.ApplicabilityUI?.selectionLabels?.(value.applicability?.[key])||[])
         .map(label=>label==='未填写'?'待确认':label);
       if(labels.length)parts.push({label:label+'：'+labels.join('、'),key});
@@ -299,10 +324,12 @@
     get('scope-purpose').value='graph';renderMaterial();
     get('scope-heading').textContent='图谱筛选';
     if(category()==='regulatory'&&issuerPicker.open)void loadIssuers();
+    void loadVocabulary();
   });
   get('scope-purpose').addEventListener('change',event=>{
     get('scope-heading').textContent=event.target.value==='graph'?'图谱筛选':'检索与问答范围';
     renderMaterial();
+    void loadVocabulary();
   });
   typePicker.addEventListener('change',event=>{
     const box=event.target;
@@ -326,6 +353,9 @@
     if(issuerInput.value.trim())issuerTimer=setTimeout(loadIssuers,220);
     else void loadIssuers();
   });
-  for(const name of dimensions)picker(name).addEventListener('change',()=>updatePicker(name));
+  for(const name of dimensions){
+    picker(name).addEventListener('change',()=>{updatePicker(name);filterPicker(name);});
+    pickerSearch(name)?.addEventListener('input',()=>filterPicker(name));
+  }
   context.register({restore,apply,reset});
 })();

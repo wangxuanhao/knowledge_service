@@ -31,6 +31,7 @@ from ..domain.applicability import (
 from ..domain.formal_facts import SOURCE_METADATA
 from ..domain.ontology_publication import OntologyPublicationConflict
 from .snapshot_validation import validate_restore_snapshot
+from .source_directory_fields import source_directory_from, source_metadata
 from .connection import (
     DeadlockDetected, LockNotAvailable, SerializationFailure)
 
@@ -1672,15 +1673,26 @@ class Repository:
         from .source_contexts import SourceContexts
         return SourceContexts(self).diagnostics(project_id)
 
-    def distinct_applicability_values(self, project_id):
-        """Return canonical values from current, non-deleted record versions."""
+    def distinct_applicability_values(self, project_id, *, material_category=None):
+        """Return current values, restricted to visible documents for a material category."""
         self.get_project(project_id)
-        # The visibility flag proves that ordinary rows are not deleted. Audit
-        # rows and legacy flags still use the directory's original deletion rule.
+        params = [project_id]
+        source = 'record_versions r'
+        if material_category is None:
+            # Keep the project dictionary available to the pages that include audit rows.
+            visibility = """CASE WHEN r.read_visible THEN TRUE
+                            ELSE r.payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true'
+                            END"""
+        else:
+            source = source_directory_from()
+            category = source_metadata('r', 'material_category', 'directory')
+            visibility = f"""r.read_visible AND NOT r.read_quarantined AND r.read_kind='document'
+                AND COALESCE({category}, '"platform_rule"'::jsonb) = to_jsonb(?::text)"""
+            params.append(material_category)
         with self._lock:
-            rows = self._db.execute("""
+            rows = self._db.execute(f"""
                 SELECT DISTINCT d.dimension, choice.value
-                FROM record_versions r
+                FROM {source}
                 CROSS JOIN LATERAL (VALUES
                     ('platforms', r.platform_mode, r.platform_values),
                     ('businesses', r.business_mode, r.business_values),
@@ -1688,10 +1700,8 @@ class Repository:
                 ) AS d(dimension, mode, choices)
                 CROSS JOIN LATERAL unnest(d.choices) AS choice(value)
                 WHERE r.project_id=? AND r.superseded_at IS NULL AND d.mode='specific'
-                  AND CASE WHEN r.read_visible THEN TRUE
-                           ELSE r.payload::jsonb#>>'{metadata,_deleted}' IS DISTINCT FROM 'true'
-                      END
-            """, (project_id,)).fetchall()
+                  AND {visibility}
+            """, params).fetchall()
         values = {dimension: [] for dimension in DIMENSIONS}
         for row in rows:
             values[row['dimension']].append(row['value'])

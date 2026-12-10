@@ -3,7 +3,7 @@
 import logging
 
 from ..core.logging import failure_location
-from ..domain.applicability import DIMENSIONS, normalize_applicability
+from ..domain.applicability import comparison_scope_conflict, normalize_applicability
 from ..repository.regulatory_comparison import RegulatoryComparisonStore
 from ..utils.filters import matches_filter
 from .regulatory_evidence import citation_queries, controls, match_basis
@@ -35,24 +35,24 @@ def _rankable_material_scope(document_ids, reverse):
                     for start in range(0, len(document_ids), 80)]}
 
 
+def _platform_scope(row):
+    return normalize_applicability(row.get('metadata', {}).get('applicability'))['platforms']
+
+
 def _pair_platform(rule):
-    platforms = normalize_applicability(rule.get('metadata', {}).get('applicability'))['platforms']
+    platforms = _platform_scope(rule)
     return platforms['values'][0] if platforms['mode'] == 'specific' and len(platforms['values']) == 1 else ''
 
 
 def _pair_scope_matches(law, rule):
-    if any(left.get('valid_until') and right.get('valid_from') and left['valid_until'] <= right['valid_from']
-           for left, right in ((law, rule), (rule, law))):
-        return False
-    a, b = (normalize_applicability(row.get('metadata', {}).get('applicability')) for row in (law, rule))
-    return all(left['mode'] != 'specific' or right['mode'] != 'specific' or
-               bool(set(left['values']).intersection(right['values'])) for left, right in ((a[key], b[key]) for key in DIMENSIONS))
+    return comparison_scope_conflict(law, rule, _platform_scope(law), _platform_scope(rule)) is None
 
 
 def _compatible_search_scope(anchor, materials):
-    applicability = {name: {'mode': 'specific_or_unknown', 'values': scope['values']}
-                     for name, scope in normalize_applicability(anchor.get('metadata', {}).get('applicability')).items()
-                     if scope['mode'] == 'specific'}
+    platforms = _platform_scope(anchor)
+    applicability = {}
+    if platforms['mode'] == 'specific':
+        applicability['platforms'] = {'mode': 'specific_or_unknown', 'values': sorted(platforms['values'])}
     filters = [materials]
     for field, op, value in (('valid_until', 'gt', anchor.get('valid_from')), ('valid_from', 'lt', anchor.get('valid_until'))):
         if value:
@@ -63,10 +63,10 @@ def _compatible_search_scope(anchor, materials):
 
 
 def synchronized_scope_key(anchor, side):
-    applicability = normalize_applicability((anchor or {}).get('metadata', {}).get('applicability'))
-    return (side, (anchor or {}).get('valid_from') or '', (anchor or {}).get('valid_until') or '',
-            tuple((name, tuple(scope['values'])) for name, scope in applicability.items()
-                  if scope['mode'] == 'specific'))
+    anchor = anchor or {}
+    platforms = _platform_scope(anchor)
+    values = tuple(sorted(platforms['values'])) if platforms['mode'] == 'specific' else ()
+    return side, anchor.get('valid_from') or '', anchor.get('valid_until') or '', values
 
 
 class ComparisonConflict(ValueError):
@@ -202,7 +202,8 @@ class RegulatoryComparison:
         def add_rows(rows, minimum_basis=1):
             for row in rows:
                 law, rule = (anchor, row) if forward else (row, anchor)
-                if not _pair_scope_matches(law, rule):
+                if (not matches_filter(law, REGULATORY_MATERIALS) or not matches_filter(rule, PLATFORM_MATERIALS)
+                        or not _pair_scope_matches(law, rule)):
                     continue
                 basis = match_basis(law, rule)
                 if basis >= minimum_basis:

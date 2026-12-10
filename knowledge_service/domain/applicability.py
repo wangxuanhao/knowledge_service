@@ -170,6 +170,22 @@ def build_scope_predicate(scope=None, valid_at=None, include_unknown=True):
     )
 
 
+def comparison_scope_conflict(left, right, left_platforms, right_platforms):
+    """Check the hard scope gates for linking rules to regulations.
+
+    Business and audience tags describe each source independently.
+    An explicit conflict requires two known platform scopes or date bounds.
+    """
+    if (left_platforms['mode'] == right_platforms['mode'] == 'specific'
+            and not set(left_platforms['values']).intersection(right_platforms['values'])):
+        return 'platforms'
+    for earlier, later in ((left, right), (right, left)):
+        end, start = earlier.get('valid_until'), later.get('valid_from')
+        if end and start and end <= start:
+            return 'business_dates'
+    return None
+
+
 def matches_applicability(record, selected):
     return build_scope_predicate(selected).matches(record)
 

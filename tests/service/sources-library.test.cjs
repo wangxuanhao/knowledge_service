@@ -618,3 +618,26 @@ test('a failed refresh leaves a retry state with no previous detail or status co
   for(const name of ['ready','processing','failed','all'])assert.equal(String(env.get(name+'-count').textContent),'—');
   assert.equal(env.document.querySelector('.source-filter-bar').getAttribute('aria-busy'),'false');
 });
+
+
+test('source cards and details display business and audience tags separately from platform',async()=>{
+  const doc=documentRow('applicability');
+  doc.metadata.applicability={
+    platforms:{mode:'specific',values:['京东']},
+    businesses:{mode:'specific',values:['网络交易','长标签：网络交易平台治理与商户入驻资质管理']},
+    audiences:{mode:'specific',values:['网络交易平台经营者','商户']},
+  };
+  const env=setup({documents:[doc]});
+  await settle();
+  const row=env.rows()[0];
+  assert.match(row.textContent,/适用平台 京东/);
+  const group=container=>Array.from(container.querySelectorAll('.source-scope-tag'),chip=>chip.textContent.trim());
+  const expected=['网络交易','长标签：网络交易平台治理与商户入驻资质管理','网络交易平台经营者','商户'];
+  assert.deepEqual(group(row),expected);
+  assert.match(row.textContent,/适用业务/);
+  assert.match(row.textContent,/适用对象/);
+  await row.click();
+  const detail=env.document.querySelector('.source-summary-box');
+  assert.deepEqual(group(detail),expected);
+  assert.match(detail.textContent,/适用平台\s*京东/);
+});

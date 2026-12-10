@@ -5,6 +5,7 @@ PostgreSQL 主表 + FTS + Milvus 分区 + Neo4j 副本（外部副本失败不�
 """
 import logging
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from anyio import CapacityLimiter, to_thread
@@ -109,13 +110,16 @@ def install(app, service):
     # 为适用范围的筛选器提供平台、业务和受众三个维度的实际可选值。
     # 查询限定在该项目当前且未删除的记录版本，并提取显式指定的值，避免把历史值和通用规则当成选项。
     # 先确认项目存在，让客户端可区分无可选值的空项目与失效的项目链接。
-    def read_applicability_values(project_id):
+    def read_applicability_values(project_id, material_category):
         with repository.independent_read_view() as reader:
-            return reader.distinct_applicability_values(project_id)
+            if material_category is None:
+                return reader.distinct_applicability_values(project_id)
+            return reader.distinct_applicability_values(project_id, material_category=material_category)
 
     @router.get('/api/projects/{project_id}/applicability-values')
-    async def applicability_values(project_id: str):
-        return await to_thread.run_sync(read_applicability_values, project_id,
+    async def applicability_values(project_id: str,
+                                   material_category: Literal['regulatory', 'platform_rule'] | None = None):
+        return await to_thread.run_sync(read_applicability_values, project_id, material_category,
                                         limiter=statistics_budget)
 
     # 项目名称编辑框提交新名称，路径继续用原项目 ID，因此已有链接和知识归属仍可沿用。

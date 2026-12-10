@@ -6,7 +6,7 @@ import json
 from psycopg.errors import DeadlockDetected, LockNotAvailable, SerializationFailure, UniqueViolation
 
 from ..core.time import normalize_time
-from ..domain.applicability import DIMENSIONS, normalize_applicability
+from ..domain.applicability import DIMENSIONS, comparison_scope_conflict, normalize_applicability
 from ..repository.document_scope_correction import DocumentScopeStore
 
 
@@ -104,15 +104,29 @@ def _chunk_change(chunk, before, after, changed):
     return (_revision(chunk, after, revised) if revised else None), inherited, explicit
 
 
-def _scope_contains(container, source):
-    for dimension in DIMENSIONS:
+def _filled_descriptive_dimensions(before, after, changed):
+    if changed != ['applicability']:
+        return ()
+    previous, current = before['applicability'], after['applicability']
+    dimensions = tuple(name for name in DIMENSIONS if previous[name] != current[name])
+    if all(name in {'businesses', 'audiences'} and previous[name]['mode'] == 'unknown'
+           and current[name]['mode'] == 'specific' for name in dimensions):
+        return dimensions
+    return ()
+
+
+def _scope_contains(container, source, *, filled_dimensions=()):
+    for dimension in filled_dimensions or DIMENSIONS:
         proposed = container['applicability'][dimension]
         original = source['applicability'][dimension]
-        if proposed['mode'] == 'all' or proposed == original:
+        # Filling a missing document tag leaves unknown evidence on its original pin.
+        if proposed['mode'] == 'all' or proposed == original or (filled_dimensions and original['mode'] == 'unknown'):
             continue
         if (proposed['mode'] != 'specific' or original['mode'] != 'specific' or
                 not set(original['values']).issubset(proposed['values'])):
             return False
+    if filled_dimensions:
+        return True
     start, end = container['valid_from'], container['valid_until']
     return (not start or (source['valid_from'] is not None and start <= source['valid_from'])) and (
         not end or (source['valid_until'] is not None and end >= source['valid_until']))
@@ -126,9 +140,9 @@ def _pinned_scope(assertion, before):
             **{key: normalize_time(payload[key]) if key in payload else before[key] for key in DATE_FIELDS}}
 
 
-def _support_within_scope(assertion, before, after):
+def _support_within_scope(assertion, before, after, filled_dimensions):
     try:
-        return _scope_contains(after, _pinned_scope(assertion, before))
+        return _scope_contains(after, _pinned_scope(assertion, before), filled_dimensions=filled_dimensions)
     except ValueError:
         # A malformed legacy occurrence is insufficient to certify changed scope.
         return False
@@ -147,15 +161,8 @@ def _comparison_basis(comparison, regulation, rule):
                 return 'platform'
     if rule is None:
         return None
-    for dimension in DIMENSIONS:
-        left, right = regulation['applicability'][dimension], rule['applicability'][dimension]
-        if (left['mode'] == right['mode'] == 'specific' and
-                not set(left['values']).intersection(right['values'])):
-            return dimension
-    if ((regulation['valid_until'] and rule['valid_from'] and regulation['valid_until'] <= rule['valid_from']) or
-            (rule['valid_until'] and regulation['valid_from'] and rule['valid_until'] <= regulation['valid_from'])):
-        return 'business_dates'
-    return None
+    return comparison_scope_conflict(regulation, rule, regulation['applicability']['platforms'],
+                                     rule['applicability']['platforms'])
 
 
 class DocumentScopeCorrection:
@@ -257,6 +264,7 @@ class DocumentScopeCorrection:
         scope_changed = bool(set(changed).intersection({'applicability', *DATE_FIELDS}))
         material_changed = any(not _equal_scope_value(key, before[key], after[key]) for key in MATERIAL_QUALIFIERS)
         review_links = scope_changed or material_changed
+        filled_dimensions = _filled_descriptive_dimensions(before, after, changed)
         assertions_to_review = []
         for assertion in assertions:
             label = str(assertion['payload'].get('name') or assertion.get('quote') or assertion['id'])[:160]
@@ -265,16 +273,23 @@ class DocumentScopeCorrection:
                       'decision_version': assertion['decision_version'], 'status': assertion['status']}
             if assertion['document_version_id']:
                 items['evidence'].append({**pinned, 'disposition': 'preserve_pin'})
-            if assertion['status'] in {'pending', 'contradicting'}:
-                items['pending_assertions'].append({**pinned, 'disposition': 'needs_review' if review_links else 'preserve_pin'})
-            if (assertion['kind'] in FACT_GROUPS and assertion['status'] in {'pending', 'accepted'}
-                    and (material_changed or (scope_changed and not _support_within_scope(assertion, before, after)))):
+            needs_review = (assertion['kind'] in FACT_GROUPS and assertion['status'] in {'pending', 'accepted'}
+                            and (material_changed or (scope_changed and
+                                 not _support_within_scope(assertion, before, after, filled_dimensions))))
+            if needs_review:
                 assertions_to_review.append(assertion)
+            if assertion['status'] in {'pending', 'contradicting'}:
+                review_pending = review_links and (not filled_dimensions or needs_review
+                                                   or assertion['status'] == 'contradicting')
+                items['pending_assertions'].append({
+                    **pinned, 'disposition': 'needs_review' if review_pending else 'preserve_pin'})
+        reviewed_fact_ids = {row['canonical_record_id'] for row in assertions_to_review}
         for fact in facts:
             others = support_by_fact.get(fact['id'], set())
+            review_fact = review_links and (not filled_dimensions or fact['id'] in reviewed_fact_ids)
             items[FACT_GROUPS[fact['kind']]].append({
                 'id': fact['id'], 'version_id': fact['version_id'], 'label': fact['label'],
-                'disposition': 'needs_review' if review_links else 'preserve_pin',
+                'disposition': 'needs_review' if review_fact else 'preserve_pin',
                 'manual_scope': bool(fact['manual_actor']),
                 'other_support_count': len(others), 'other_document_ids': sorted(item for item in others if item),
             })

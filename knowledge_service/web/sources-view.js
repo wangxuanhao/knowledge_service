@@ -262,6 +262,19 @@
     if(platforms?.mode==='specific'&&Array.isArray(platforms.values))return platforms.values.join('、');
     return '';
   }
+  function scopeTags(doc){
+    const applicability=doc.metadata?.applicability;
+    const groups=[];
+    for(const [dimension,label,all] of [['businesses','适用业务','全部业务'],['audiences','适用对象','全部对象']]){
+      const scope=applicability?.[dimension];
+      if(scope?.mode!=='all'&&scope?.mode!=='specific')continue;
+      const values=scope.mode==='all'?[all]:scope.values;
+      if(!Array.isArray(values)||!values.length)continue;
+      const chips=values.map(value=>'<span class="source-scope-tag">'+esc(value)+'</span>').join('');
+      groups.push('<span class="source-scope-group"><strong>'+label+'</strong>'+chips+'</span>');
+    }
+    return groups.length?'<span class="source-scope-tags">'+groups.join('')+'</span>':'';
+  }
   function renderMeta(doc,state){
     const metadata=doc.metadata||{},parser=metadata.document_parser||'';
     const file=documentFile(metadata);
@@ -285,7 +298,7 @@
       <div class="source-meta__mapping"><h4>资料状态</h4><p>${esc(state.detail)}</p></div>
       ${window.DocumentTemporalUI?.render(doc)||''}
       <dl><dt>资料编号</dt><dd>${esc(doc.id)}</dd>${metadata.source_document_version_id?`<dt>原始文件版本编号</dt><dd>${esc(metadata.source_document_version_id)}</dd>`:''}${parser?`<dt>解析器</dt><dd>${esc(parser)}</dd>`:''}</dl>
-    </div></details></section>`;
+    </div></details>${scopeTags(doc)}</section>`;
     const warnings=Array.isArray(metadata.warnings)?metadata.warnings:[];
     const paths=[...new Set(warnings.filter(w=>w?.code==='source_asset_missing'&&w.severity==='warning')
       .map(w=>w.path||w.message||'未记录图片路径'))];
@@ -607,6 +620,7 @@
     button.innerHTML=`<span class="source-item__icon source-item__icon--${file.type}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="${FILE_ICONS[file.type]}"/></svg></span>
         <span class="source-item__main"><span class="source-item__name"><b>${esc(title)}</b>${filename?`<small>${esc(filename)}</small>`:''}</span>
         <span class="source-item__sub">${esc(bits.join(' · '))}</span>
+        ${scopeTags(doc)}
         ${taskDetails.length?`<span class="source-item__task">${esc(taskDetails.join(' · '))}</span>`:''}</span>
         <span class="source-item__side"><span class="source-state ${shownState.className}">${esc(shownState.label)}</span></span>`;
     if(appliedQuery&&doc.match&&window.SourceMatchView){

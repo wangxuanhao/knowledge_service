@@ -134,6 +134,85 @@ def test_scope_invalidates_current_comparison_but_preserves_confirmed_pinned_evi
     assert archived['scope_review']['status'] == 'reviewed'
     assert client.post(review_url, json=decision).status_code == 409
 
+def test_business_and_audience_correction_preserves_confirmed_cross_role_evidence(setup):
+    app, client, repo = setup
+    project, old, _, _ = saved_document(app)
+    _, regulation, _, _ = saved_document(app, '监管条款', project=project)
+    law_scope = {**scope('淘宝'), 'businesses': {'mode': 'specific', 'values': ['电商平台治理']},
+                 'audiences': {'mode': 'specific', 'values': ['网络交易平台经营者']}}
+    changes = {'material_category': 'regulatory', 'applicability': law_scope}
+    preview = request(client, project, regulation, 'preview', changes).json()
+    assert apply(client, project, regulation, changes, preview).status_code == 200
+    rule, = repo.document_chunks(project, old['id'])
+    clause, = repo.document_chunks(project, regulation['id'])
+    store = RegulatoryComparisonStore(repo)
+    assert store.link(project, clause, rule, '淘宝', '人工确认', 'reviewer')
+    confirmed, = store.listing(project, document=old['id'], status='confirmed')
+    store.add(project, clause, '', '待审核候选', [rule], True)
+    pending, = store.listing(project, document=old['id'], status='pending')
+
+    changes = {'applicability': {**scope('淘宝'),
+               'businesses': {'mode': 'specific', 'values': ['商户入驻']},
+               'audiences': {'mode': 'specific', 'values': ['商户']}}}
+    preview = request(client, project, old, 'preview', changes).json()
+    impacts = {item['id']: item for item in preview['impact']['regulatory_comparisons']['items']}
+    assert impacts[confirmed['id']]['disposition'] == 'preserve_pin'
+    assert impacts[confirmed['id']]['basis'] is None
+    assert impacts[pending['id']]['basis'] == 'source_revision'
+    response = apply(client, project, old, changes, preview)
+    assert response.status_code == 200, response.text
+    active, = store.listing(project, document=old['id'], status='confirmed')
+    assert active['id'] == confirmed['id'] and active['scope_review'] is None
+    assert active['rule_chunk_version'] == rule['version_id']
+    assert active['regulation_chunk_version'] == clause['version_id']
+
+
+def test_filling_unknown_descriptive_tags_preserves_assertion_pins(setup):
+    app, client, repo = setup
+    project, document, _, _ = saved_document(app)
+    chunk, = repo.document_chunks(project, document['id'])
+    source_version = document['metadata']['source_document_version_id']
+    original_location = SourceStore(repo).locate(project, source_version, chunk_version_id=chunk['version_id'])
+    fact = repo.put_record(project, {'kind': 'entity', 'text': '餐饮食品经营者'})
+    desired = {'businesses': {'mode': 'specific', 'values': ['餐饮']},
+               'audiences': {'mode': 'specific', 'values': ['餐饮经营者']}}
+    disjoint = {'businesses': {'mode': 'specific', 'values': ['个人数据保护']}}
+
+    def assertion(identifier, applicability=None):
+        payload = {'name': identifier}
+        if applicability is not None:
+            payload['metadata'] = {'applicability': applicability}
+        return repo.create_assertion(project, {'id': identifier, 'kind': 'entity', 'document_id': document['id'],
+            'document_version_id': document['version_id'], 'payload': payload, 'quote': document['text']})
+
+    inferred = assertion('inherited')
+    repo.transition_assertion(project, inferred['id'], inferred['decision_version'], 'accepted',
+                              '人工核实原文', 'reviewer', canonical_record_id=fact['id'])
+    event = repo.list_assertion_events(project, inferred['id'])[-1]
+    repo.add_record_version_assertion(project, fact['id'], fact['version_id'], inferred['id'], event['id'])
+    original_support = repo.current_source_contexts(project, [fact['id']])[fact['id']]
+    assert original_support[0]['document_version_id'] == document['version_id']
+    assertion('compatible', desired)
+    assertion('disjoint', disjoint)
+
+    changes = {'applicability': desired}
+    preview = request(client, project, document, 'preview', changes).json()
+    assert {row['id']: row['disposition'] for row in preview['impact']['pending_assertions']['items']} == {
+        'compatible': 'preserve_pin', 'disjoint': 'needs_review',
+    }
+    assert preview['impact']['entities']['items'][0]['disposition'] == 'preserve_pin'
+    response = apply(client, project, document, changes, preview)
+    assert response.status_code == 200, response.text
+    assert repo.get_assertion(project, 'inherited')['status'] == 'accepted'
+    assert repo.get_assertion(project, 'compatible')['status'] == 'pending'
+    assert repo.get_assertion(project, 'disjoint')['status'] == 'contradicting'
+    assert repo.current_source_contexts(project, [fact['id']])[fact['id']] == original_support
+    assert response.json()['document']['metadata']['source_document_version_id'] == source_version
+    assert SourceStore(repo).locate(project, source_version, chunk_version_id=chunk['version_id']) == original_location
+    current, = repo.document_chunks(project, document['id'])
+    assert all(current['metadata']['applicability'][name] == value for name, value in desired.items())
+
+
 def test_rechecks_only_the_edited_source_and_preserves_other_and_manual_support(setup):
     app, client, repo = setup
     project, old, _, _ = saved_document(app)

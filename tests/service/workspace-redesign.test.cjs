@@ -137,3 +137,74 @@ test('scope UI restores applied state without importing hidden form values',()=>
   assert.deepEqual(store.read('a','search').filters,applied);
   assert.deepEqual(JSON.parse(get('filters').value),applied);
 });
+
+
+test('source scope uses the active library vocabulary and ignores stale results',async()=>{
+  const vm=require('node:vm'),fields=new Map(),requests=[];
+  let category='regulatory',bridge;
+  function element(tag){
+    const node={tag,open:false,value:'',children:[],events:{},classList:{toggle(){}},setAttribute(){},focus(){},prepend(){},
+      addEventListener(name,callback){this.events[name]=callback;},
+      get firstChild(){return this.children[0];},
+      append(...children){this.children.push(...children);},
+      replaceChildren(...children){this.children=children;},
+      querySelector(selector){
+        this.queries??=new Map();
+        if(!this.queries.has(selector))this.queries.set(selector,element());
+        return this.queries.get(selector);
+      },
+      querySelectorAll(selector){return this.children.filter(child=>child.tag===selector);}};
+    return node;
+  }
+  const get=id=>{if(!fields.has(id))fields.set(id,element());return fields.get(id);};
+  const window={
+    WorkspaceContext:{page:'sources',createLookup:context.createLookup,isContentPage:()=>true,
+      read:()=>({}),material:()=>undefined,sourceCategory:()=>category,register(value){bridge=value;bridge.restore();}},
+    TemporalScope:require('../../knowledge_service/web/temporal-scope.js'),
+    ScopeFields:require('../../knowledge_service/web/scope-fields.js'),
+    ApplicabilityUI:{readQueryScope:()=>({})},
+  };
+  vm.runInNewContext(fs.readFileSync('knowledge_service/web/workspace-context-ui.js','utf8'),{
+    window,document:{getElementById:get,createElement:element,addEventListener(){}},current:'project',
+    endpoint:path=>'/api/projects/project'+path,api:url=>new Promise((resolve,reject)=>requests.push({url,resolve,reject})),
+  });
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const options=()=>get('query-businesses').querySelector('.scope-choice-options').children;
+  const labels=()=>options().map(row=>row.children[1]).filter(Boolean);
+  get('scope-toggle').onclick();
+  await settle();
+  assert.equal(get('scope-applicability').open,true);
+  assert.match(requests[0].url,/\\?material_category=regulatory$/);
+
+  category='platform_rule';
+  bridge.restore();
+  get('scope-toggle').onclick();
+  await settle();
+  assert.match(requests[1].url,/\\?material_category=platform_rule$/);
+  requests[1].resolve({businesses:['平台值']});
+  requests[0].reject(Error('过期的请求失败'));
+  await settle();
+  assert.deepEqual(labels(),['平台值','待确认']);
+  assert.ok(options().every(row=>!row.textContent?.includes('读取失败')));
+
+  category='regulatory';
+  bridge.restore();
+  get('scope-toggle').onclick();
+  await settle();
+  assert.deepEqual(labels(),['待确认']);
+  const longLabel='网络交易平台经营者资质审查与网络餐饮食品安全管理';
+  requests[2].resolve({businesses:['法规值',longLabel]});
+  await settle();
+  assert.deepEqual(labels(),['法规值',longLabel,'待确认']);
+
+  const search=get('scope-businesses-query'),choices=options().slice();
+  choices[0].firstChild.checked=true;
+  search.value='资质审查';
+  search.events.input();
+  assert.equal(choices[0].hidden,false,'keep an already-selected value visible');
+  assert.equal(choices[1].hidden,false,'match text inside a long label');
+  choices[0].firstChild.checked=false;
+  search.events.input();
+  assert.equal(choices[0].hidden,true);
+  assert.equal(choices[2].hidden,false,'keep the unknown option available');
+});
