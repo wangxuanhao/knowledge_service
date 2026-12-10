@@ -350,6 +350,39 @@ def test_full_graph_theme_stays_light_across_batches_and_dark_after_manual_switc
     assert errors == []
 
 
+def test_full_graph_all_types_button_fits_large_counts(overview_page):
+    page, errors, _, _ = overview_page
+    _loaded(page)
+    button = page.locator('[data-fg-types-all]')
+    for width, count in [(1920, 32032), (1024, 1234567), (390, 1234567)]:
+        page.set_viewport_size(dict(width=width, height=900))
+        if width == 1024 and not page.locator('#graph-workspace-panel').is_visible():
+            page.locator('#graph-results-toggle').click()
+        if width == 390 and page.locator('#graph-workspace-panel').is_visible():
+            page.locator('#graph-results-toggle').click()
+        page.evaluate('() => GraphWorkspaceLayout.settled()')
+        layout = button.evaluate("""(button, count) => {
+            button.textContent = '全部类型 · ' + count.toLocaleString();
+            const label = new Range();
+            label.selectNodeContents(button);
+            const text = label.getBoundingClientRect();
+            const box = button.getBoundingClientRect();
+            const filter = button.nextElementSibling;
+            const toggle = filter.getBoundingClientRect();
+            label.selectNodeContents(filter);
+            const filterText = label.getBoundingClientRect();
+            const strip = button.closest('.full-graph-types').getBoundingClientRect();
+            return {space: box.right - text.right, gap: toggle.left - box.right,
+                    filterRoom: strip.right - toggle.right, filterSpace: toggle.right - filterText.right,
+                    pageFits: document.documentElement.scrollWidth <= innerWidth};
+        }""", count)
+        assert layout['space'] >= 4, (width, count, layout)
+        assert layout['gap'] >= 4 and layout['filterRoom'] >= -1, (width, count, layout)
+        assert layout['filterSpace'] >= 16, (width, count, layout)
+        assert layout['pageFits'], (width, layout)
+    assert errors == []
+
+
 def test_auto_continue_renews_a_stale_session_once_and_keeps_the_camera(overview_page):
     page, errors, _, state = overview_page
     _loaded(page)
