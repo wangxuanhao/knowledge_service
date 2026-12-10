@@ -308,6 +308,48 @@ def test_large_graph_stops_after_first_page_and_manual_cancel_survives_reentry(o
     assert errors == []
 
 
+def test_full_graph_theme_stays_light_across_batches_and_dark_after_manual_switch(overview_page):
+    page, errors, calls, state = overview_page
+    _loaded(page)
+    host = page.locator('.full-graph-host')
+    state.update(
+        nodes=[dict(id=f'n{i}', kind='entity', type='Thing', text=f'实体{i}', version=1) for i in range(1000)],
+        edges=[dict(id=f'edge-{i}', kind='relation', type='knows', subject_id=f'n{i}',
+                    object_id=f'n{i + 1}', version=1) for i in range(900)],
+        entity_count=1000, relation_count=900,
+    )
+    page.evaluate("""() => {
+        const host = document.querySelector('.full-graph-host');
+        window.previousCanvasThemes = [];
+        new MutationObserver(records => {
+            previousCanvasThemes.push(...records.map(record => record.oldValue));
+        }).observe(host, {attributes: true, attributeFilter: ['data-canvas-tone'], attributeOldValue: true});
+    }""")
+    _restart(page)
+    page.wait_for_function("() => FullGraphView.loader?.state === 'paused'")
+    assert host.evaluate('(element) => getComputedStyle(element).backgroundColor') == 'rgb(255, 255, 255)'
+    assert page.evaluate('() => FullGraphView.loader.dataset.nodeCount') < 800
+    page.locator('[data-fg="next"]').click()
+    page.wait_for_function("() => FullGraphView.loader.state === 'paused' && FullGraphView.loader.dataset.edgeCount === 400")
+    assert host.get_attribute('data-canvas-tone') == 'light'
+    page.locator('[data-fg="auto"]').click()
+    _loaded(page)
+    assert page.evaluate('() => FullGraphView.loader.dataset.nodeCount') == 1000
+    assert host.get_attribute('data-canvas-tone') == 'light'
+    assert page.evaluate('() => previousCanvasThemes') == []
+
+    before = len(calls)
+    page.locator('.full-graph-options > summary').click()
+    page.get_by_label('画布主题').select_option('dark')
+    assert host.get_attribute('data-canvas-tone') == 'dark'
+    assert not any('/graph-sessions' in path for path, _ in calls[before:])
+    page.locator('#full-graph-settings-drawer').get_by_role('button', name='关闭').click()
+    _restart(page)
+    page.wait_for_function("() => FullGraphView.loader.state === 'paused'")
+    assert host.get_attribute('data-canvas-tone') == 'dark'
+    assert errors == []
+
+
 def test_auto_continue_renews_a_stale_session_once_and_keeps_the_camera(overview_page):
     page, errors, _, state = overview_page
     _loaded(page)

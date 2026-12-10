@@ -32,7 +32,7 @@ function harness({labels={}}={}){
   modes.groups=new Map([['[data-fg-mode]',buttons]]);
   const section=new Element(),parts=new Map();
   for(const selector of ['.full-graph-host','.full-graph-progress','.full-graph-batches','.fg-scope-note','.full-graph-type-controls','.full-graph-type-summary','.full-graph-type-empty','.full-graph-type-heading','.full-graph-type-row','.full-graph-type-page','.full-graph-type-pagination',...['load','next','auto','pause','restart','cancel','reset','zoom-in','zoom-out','query','locate','edges','tone','all-types','type-prev','type-next'].map(action=>'[data-fg="'+action+'"]')])parts.set(selector,new Element());
-  parts.get('[data-fg="tone"]').value='auto';
+  parts.get('[data-fg="tone"]').value='light';
   section.children=parts;
   let created=0,cancelled=0,resizeCount=0,resetCount=0,projectChanges=0,drawerCloses=0,loaded=[],actions=[],manifestRequest=null;
   class GraphDataset {
@@ -113,11 +113,13 @@ test('full loading and selection retain the page-owned metadata, temporal and on
   subject.view.switchMode('local');assert.ok(subject.cancelled>0);
 });
 
-test('full graph settings label the relation checkbox and apply a canvas tone without reloading',async()=>{
+test('full graph keeps its canvas theme before loading and supports an explicit switch',async()=>{
   const subject=harness();
   assert.match(subject.section.innerHTML,/<label class="check"><input type="checkbox" data-fg="edges"/);
+  assert.match(subject.section.innerHTML, /data-fg="tone"><option value="light">/);
+  assert.equal(subject.parts.get('.full-graph-host').dataset.canvasTone,'light');
   await subject.view.load();
-  assert.equal(subject.view.renderer.options.canvasTone,'auto');
+  assert.equal(subject.view.renderer.options.canvasTone,'light');
   const tone=subject.parts.get('[data-fg="tone"]');
   tone.value='dark';tone.listeners.change();
   assert.equal(subject.view.renderer.canvasTone,'dark');
