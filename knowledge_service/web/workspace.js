@@ -583,8 +583,9 @@
   }
   window.selectEntityDetail=selectEntityDetail;
   function readGraphHops(value=get('graph-hops')?.value){
-    if(value===''||value==null||!Number.isInteger(Number(value))||Number(value)<0||Number(value)>10)throw Error('扩展跳数请输入 0–10 的整数');
-    return Number(value);
+    const hops=Number(value);
+    if(value===''||value==null||!Number.isInteger(hops)||hops<0||hops>20)throw Error('扩展跳数请输入 0–20 的整数');
+    return hops;
   }
   // Full graph, source assertions and exact lookup share the same live inspector
   // and its revision/permission-checked record editor, without loading an option prefix.
@@ -844,13 +845,15 @@
     let bar=get('graph-type-buttons');
     if(!bar){bar=make('section','','graph-type-buttons');bar.id='graph-type-buttons';get('graph-canvas').after(bar);}
     const baseEntities=GraphTypeFilter.entityNodes(base);
-    const groups=[...new Set(baseEntities.map(n=>n.type))];
+    const typeCounts=new Map();
+    for(const entity of baseEntities)typeCounts.set(entity.type,(typeCounts.get(entity.type)||0)+1);
+    const groups=[...typeCounts.keys()];
     const nodeColor=n=>window.GraphAppearance?GraphAppearance.colorFor(n):(window.GraphPalette?GraphPalette.colorFor(n.type):'#5470c6');
     const typeLabels=new Map(baseEntities.map(n=>[n.type,n.type_label||displayType(n.type)]));
     const typeLabel=type=>typeLabels.get(type)||displayType(type);
     const attrColor=window.GraphPalette?GraphPalette.attribute:'#8c7b68';
     const dot=type=>type?`<i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${nodeColor({type})};margin-right:5px;vertical-align:middle"></i>`:'';
-    bar.innerHTML='<small>按实体类型查看 · 只显示所选类型，不展开邻居</small><div>'+['',...groups].map((type,i)=>`<button class="secondary" data-type-index="${i}" aria-pressed="${type===selectedType}" title="${esc(type?term(type):'恢复当前检索范围全部类型')}">${dot(type)}${esc(type?typeLabel(type):'全部类型')} <b>${type?baseEntities.filter(n=>n.type===type).length:baseEntities.length}</b></button>`).join('')+'</div>';
+    bar.innerHTML='<small>按实体类型查看 · 只显示所选类型，不展开邻居</small><div>'+['',...groups].map((type,i)=>`<button class="secondary" data-type-index="${i}" aria-pressed="${type===selectedType}" title="${esc(type?term(type):'恢复当前检索范围全部类型')}">${dot(type)}${esc(type?typeLabel(type):'全部类型')} <b>${type?typeCounts.get(type):baseEntities.length}</b></button>`).join('')+'</div>';
     bar.querySelectorAll('button').forEach(button=>button.onclick=()=>renderGraph(base,['',...groups][Number(button.dataset.typeIndex)],base));
     window.GraphTypeMenu?.mount(bar,{row:bar.querySelector('div'),description:bar.querySelector('small'),total:groups.length,selectedLabel:selectedType?typeLabel(selectedType):''});
     const positioned=GraphWorkbench.positions(result,current);
@@ -858,6 +861,7 @@
     ui.graph=result;wb.nodes=new Map(result.nodes.map(n=>[n.id,n]));
     const categoryKey=n=>window.GraphAppearance?GraphAppearance.categoryKey(n):(GraphTypeFilter.isAttributeNode(n)?'attribute:':'entity:'+String(n.type||''));
     const chart=initChart(), types=[...new Set(result.nodes.map(categoryKey))], matched=new Set(result.matched_ids||[]);
+    const seeds=new Set(result.neighborhood?.seeds||[]);
     const categoryLabel=key=>key==='attribute:'?'属性值':typeLabel(key.slice(7));
     const resizeChart=()=>{
       const {clientWidth:width,clientHeight:height}=chart.getDom();
@@ -893,12 +897,12 @@
     const catIndex=label=>Math.max(0,types.indexOf(label));
     const nodeSize=result.nodes.length>300?10:result.nodes.length>200?14:16;
     const nodeSizes=window.GraphAppearance?.sizesFor?.(result.nodes,result.edges);
-    const preferredLabels=[get('graph-node').value,...matched];
+    const preferredLabels=[get('graph-node').value,...seeds,...matched];
     const labelIds=window.GraphAppearance?GraphAppearance.labelsFor(positioned,preferredLabels,result.nodes.length<=20?50:20):new Set([...new Set([...preferredLabels,...positioned.map(n=>n.id)])].slice(0,50));
     // ECharts 5's series-wide label manager detaches graph edge text and applies
     // its inverse graph scale a second time. GraphWorkbench culls node names; let
     // native graph edge labels retain their own screen-space transform.
-chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor:'#ffffff',borderColor:'#e1e2e8',textStyle:{color:'#27272a'},padding:16,extraCssText:'border-radius:10px;box-shadow:0 8px 24px #10182824;max-width:310px'},legend:[{show:false,type:'scroll',data:types,formatter:categoryLabel,bottom:0,textStyle:{fontSize:12,color:'#627b82'}}],series:[{type:'graph',layout:'none',draggable:true,roam:'scale',scaleLimit:{min:.05,max:4},...GraphWorkbench.bounds(positioned,chart.getWidth(),chart.getHeight()),center:null,zoom:1,...viewport,selectedMode:'single',select:{itemStyle:{borderColor:appearance.selected,borderWidth:3},lineStyle:{color:appearance.selected,width:appearance.selectedEdgeWidth??2,opacity:1},label:{show:showLabels,fontWeight:600},edgeLabel:{show:showEdgeLabels}},labelLayout:null,label:{show:showLabels,position:'right',fontSize:window.GraphAppearance?.labelSize?.(result.nodes.length)||12,color:appearance.text,distance:6,width:128,overflow:'truncate',backgroundColor:null,padding:0,borderRadius:0},edgeSymbol:['none','arrow'],edgeSymbolSize:[0,appearance.edgeArrowSize??[5,8]],edgeLabel:{show:showEdgeLabels&&result.nodes.length<=20,formatter:'{c}',fontSize:12,color:'#506570',opacity:1},emphasis:{focus:'adjacency',lineStyle:{color:appearance.selected,width:1.5,opacity:.7},label:{show:showLabels,color:'#3f3f46'},edgeLabel:{show:showEdgeLabels}},force:{repulsion:320,edgeLength:100,gravity:.1,initLayout:'circular',layoutAnimation:false},categories:types.map(name=>({name,itemStyle:{color:name==='attribute:'?attrColor:nodeColor({type:name.slice(7)})}})),data:positioned.map(n=>{const attribute=GraphTypeFilter.isAttributeNode(n),label=attribute?'属性值':(n.type_label||displayType(n.type));const index=catIndex(categoryKey(n)),size=nodeSizes?.get(n.id)||nodeSize;return {id:n.id,name:n.text,x:n.x,y:n.y,category:index,categoryName:label,symbol:attribute?'roundRect':'circle',symbolSize:attribute?[72,22]:(matched.has(n.id)?Math.max(18,size+6):size),label:{show:labelIds.has(n.id)?undefined:false},itemStyle:{color:attribute?attrColor:nodeColor(n),borderColor:appearance.outline,borderWidth:result.nodes.length>100?0:(appearance.nodeOutlineWidth??1.2),...(attribute&&n.status==='contradicting'?{borderColor:'#b42318',borderWidth:2,borderType:'dashed'}:{}),...(matched.has(n.id)?{borderColor:appearance.selected,borderWidth:3}:{})}}}),links:localGraphLinks(result.edges,displayType),lineStyle:{color:appearance.edge,opacity:appearance.edgeOpacity??.55,width:appearance.edgeWidth??1.2,curveness:appearance.edgeCurveness??.1}}]},{replaceMerge:['series']});
+chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor:'#ffffff',borderColor:'#e1e2e8',textStyle:{color:'#27272a'},padding:16,extraCssText:'border-radius:10px;box-shadow:0 8px 24px #10182824;max-width:310px'},legend:[{show:false,type:'scroll',data:types,formatter:categoryLabel,bottom:0,textStyle:{fontSize:12,color:'#627b82'}}],series:[{type:'graph',layout:'none',draggable:true,roam:'scale',scaleLimit:{min:.05,max:4},...GraphWorkbench.bounds(positioned,chart.getWidth(),chart.getHeight()),center:null,zoom:1,...viewport,selectedMode:'single',select:{itemStyle:{borderColor:appearance.selected,borderWidth:3},lineStyle:{color:appearance.selected,width:appearance.selectedEdgeWidth??2,opacity:1},label:{show:showLabels,fontWeight:600},edgeLabel:{show:showEdgeLabels}},labelLayout:null,label:{show:showLabels,position:'right',fontSize:window.GraphAppearance?.labelSize?.(result.nodes.length)||12,color:appearance.text,textBorderColor:appearance.background||'#fff',textBorderWidth:2,distance:6,width:128,overflow:'truncate',backgroundColor:null,padding:0,borderRadius:0},edgeSymbol:['none','arrow'],edgeSymbolSize:[0,appearance.edgeArrowSize??[5,8]],edgeLabel:{show:showEdgeLabels&&result.nodes.length<=20,formatter:'{c}',fontSize:12,color:'#506570',opacity:1},emphasis:{focus:'adjacency',lineStyle:{color:appearance.selected,width:1.5,opacity:.7},label:{show:showLabels,color:'#3f3f46'},edgeLabel:{show:showEdgeLabels}},force:{repulsion:320,edgeLength:100,gravity:.1,initLayout:'circular',layoutAnimation:false},categories:types.map(name=>({name,itemStyle:{color:name==='attribute:'?attrColor:nodeColor({type:name.slice(7)})}})),data:positioned.map(n=>{const attribute=GraphTypeFilter.isAttributeNode(n),label=attribute?'属性值':(n.type_label||displayType(n.type));const index=catIndex(categoryKey(n)),size=nodeSizes?.get(n.id)||nodeSize,seed=seeds.has(n.id);return {id:n.id,name:n.text,x:n.x,y:n.y,category:index,categoryName:label,symbol:attribute?'roundRect':'circle',symbolSize:attribute?[72,22]:(matched.has(n.id)||seed?Math.max(18,size+6):size),label:{show:labelIds.has(n.id)?undefined:false,fontWeight:seed?600:undefined},itemStyle:{color:attribute?attrColor:nodeColor(n),borderColor:appearance.outline,borderWidth:result.nodes.length>100?0:(appearance.nodeOutlineWidth??1.2),...(attribute&&n.status==='contradicting'?{borderColor:'#b42318',borderWidth:2,borderType:'dashed'}:{}),...(matched.has(n.id)?{borderColor:appearance.selected,borderWidth:3}:seed?{borderColor:'#0e7c7b',borderWidth:3}:{})}}}),links:localGraphLinks(result.edges,displayType),lineStyle:{color:appearance.edge,opacity:appearance.edgeOpacity??.55,width:appearance.edgeWidth??1.2,curveness:appearance.edgeCurveness??.1}}]},{replaceMerge:['series']});
     const visibleEntities=GraphTypeFilter.entityNodes(result),visibleRelations=GraphTypeFilter.relationEdges(result),attributeCount=result.nodes.length-visibleEntities.length;
     GraphWorkbench.mount(chart,result,current,inspect,effectiveGraphScope(),options);
     bindLocalExploration(result,selectedType);
@@ -1176,14 +1180,14 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
   // 有种子时向邻域接口提交方向、跳数和节点、边预算。局部扩展只有在起点仍在同一项目及范围的画布中时才可继续。
   // 每次新请求先取消上次读取，并校验项目、范围和画布当前筛选。精确定位还核对实体版本或关系两端能否展示。
   window.drawGraph=async(node=null,hops=1,options={})=>{
-    if(hops===''||!Number.isInteger(Number(hops))||Number(hops)<0||Number(hops)>10)throw Error('扩展跳数请输入 0–10 的整数');
+    hops=readGraphHops(hops);
     const id=node||get('graph-node').value||null;
     if(!id){const empty=graphRequests.begin(current,graphScope(),null);graphRequests.release(empty);get('graph-summary').textContent='请选择实体后展开局部邻域；查看当前范围全部实体请切换“全量大图”。';return null;}
     if(!options.staged){changedGraph=null;knowledgeRefreshGeneration++;window.GraphOverview?.explicit();}
     const sceneStamp=window.FullGraphView?.mode==='full'?JSON.stringify(window.FullGraphView.filters):null;
     const project=current,ownerSnapshot=graphScope(),scopeSnapshot=options.scope||effectiveGraphScope();
     const branchKey=JSON.stringify([project,scopeSnapshot]),expanding=options.expand&&localBranches&&localBranchScope===branchKey&&ui.graph?.nodes.some(row=>row.id===id);
-    const replacingBase=expanding&&id===localBranches.seed&&Number(hops)!==ui.graph.neighborhood?.hops;
+    const replacingBase=expanding&&id===localBranches.seed&&hops!==ui.graph.neighborhood?.hops;
     const branchTicket=expanding?localBranches.begin(id,branchKey):null;
     if(expanding&&!branchTicket)return null;
     const ticket=graphRequests.begin(project,scopeSnapshot,id),scopeTicket=window.WorkspaceContext?.ticket(project,'search');
@@ -1191,10 +1195,10 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     pendingLocalGraph=controller;
     const isCurrent=()=>graphRequests.isCurrent(ticket,current,scopeSnapshot,id)&&JSON.stringify(ownerSnapshot)===JSON.stringify(graphScope())&&(!sceneStamp||sceneStamp===JSON.stringify(window.FullGraphView?.filters))&&(!options.accepts||options.accepts())&&(!scopeTicket||window.WorkspaceContext.accepts(scopeTicket,current,'search'));
     const {entity_type,predicate,...appliedScope}=scopeSnapshot;
-    const neighborhood={seeds:options.seeds||[id],hops:Number(hops),direction:options.direction||get('graph-direction')?.value||'both',
+    const neighborhood={seeds:options.seeds||[id],hops,direction:options.direction||get('graph-direction')?.value||'both',
       max_nodes:options.maxNodes||Number(get('graph-max-nodes')?.value)||500,max_edges:options.maxEdges||Number(get('graph-max-edges')?.value)||1000};
     const done=kgTime('graph-neighborhood');
-    window.GraphWorkspaceLayout?.setState('loading',{message:'正在读取 '+(options.exactRecord?.text||id)+' 的 '+Number(hops)+' 跳邻域…'});
+    window.GraphWorkspaceLayout?.setState('loading',{message:'正在读取 '+(options.exactRecord?.text||id)+' 的 '+hops+' 跳邻域…'});
     try{
       let result;
       try{result=await api('/api/projects/'+encodeURIComponent(project)+'/graph-neighborhood',{...appliedScope,...neighborhood},'POST',{signal:controller.signal});}
@@ -1403,6 +1407,11 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
     window.GraphWorkspaceLayout?.setState('partial',{message:'跳数已修改；原图保留，请再次点击展开。'});
   };
   get('graph-hops').addEventListener('input',graphHopsEdited);get('graph-hops').addEventListener('change',graphHopsEdited);
+  get('graph-hops').addEventListener('keydown',event=>{
+    if(event.key!=='Enter'||event.isComposing||event.repeat)return;
+    event.preventDefault();
+    get('graph-expand').click();
+  });
   // 「展开邻域」与「绘制图谱」共用同一份渲染器：绑定从 workbench.js 移到这里，
   // 同一个按钮不再被两个文件各绑一次。没选中实体时给出明确提示，而不是等后端返回空图。
   act('graph-expand',async()=>{

@@ -106,8 +106,9 @@ def test_search_and_graph_share_one_workspace_with_single_mode_and_hop_controls(
     assert re.search(r'if\(!id\)\{[^}]*return null;\}',local_graph)
     assert local_graph.index('if(!id)') < local_graph.index("'/graph-neighborhood'")
     # 局部图谱请求：种子默认是当前选中实体（可被显式 seeds 覆盖），跳数经同一校验转换。
-    assert 'seeds:options.seeds||[id]' in local_graph and 'hops:Number(hops)' in local_graph
-    assert 'Number(hops)>10' in local_graph and 'Number.isInteger(Number(hops))' in local_graph
+    assert 'seeds:options.seeds||[id],hops,' in local_graph
+    assert 'hops=readGraphHops(hops)' in local_graph
+    assert 'hops>20' in workspace and 'Number.isInteger(hops)' in workspace
     assert all(control in local_graph for control in ('graph-direction','graph-max-nodes','graph-max-edges'))
     assert 'max_nodes:' in local_graph and 'max_edges:' in local_graph
     assert "'/graph-neighborhood',{...appliedScope,...neighborhood}" in local_graph

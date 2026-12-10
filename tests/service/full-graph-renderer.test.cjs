@@ -605,12 +605,12 @@ test('dense palette groups stay bounded and selection retains original record in
   assert.equal(points.length,1,'large type sets need one draw for normal points');
   const [normal]=points;
   assert.equal(normal.count,renderer.dataset.nodeCount);
-  assert.equal(normal.program,renderer.program,'dense normal points use the simple program');
+  assert.equal(normal.program,renderer.pointProgram,'four-pixel points use the circular shader');
   assert.equal(normal.uniforms.get('u_vertexColor'),true);
-  const color=normal.attributes.get(renderer.locations.typeColor);
+  const color=normal.attributes.get(renderer.pointLocations.typeColor);
   assert.equal(color.normalized,true);
   assert.equal(color.type,renderer.gl.UNSIGNED_BYTE);
-  const positions=buffers.get(normal.attributes.get(renderer.locations.position).buffer),colors=buffers.get(color.buffer);
+  const positions=buffers.get(normal.attributes.get(renderer.pointLocations.position).buffer),colors=buffers.get(color.buffer);
   const expected=new Map(renderer.dataset.records.map((record,i)=>[renderer.dataset.positions[i*2],appearance.rgbFor(record)]));
   assert.equal(new Set(renderer.dataset.records.map(record=>Array.from(appearance.rgbFor(record)).join(','))).size,types.length);
   for(let i=0;i<normal.count;i++)assert.deepEqual(Array.from(colors.slice(i*3,i*3+3)),Array.from(expected.get(positions[i*2])));

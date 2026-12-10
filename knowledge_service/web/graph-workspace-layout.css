@@ -30,7 +30,25 @@ body main #tab-search #graph-workspace-surface .graph-presentation-actions{gap:5
 body main #tab-search #graph-workspace-surface #graph-results-toggle{height:30px;margin:0;padding:4px 8px;font-size:12px;white-space:nowrap}
 body main #tab-search #graph-workspace-surface :is(.graph-toolbar,.full-graph-toolbar){grid-row:2;display:flex;align-items:center;align-content:center;flex-wrap:nowrap;gap:6px;min-width:0;height:36px;margin:0;padding:0;border:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}
 body main #tab-search #graph-workspace-surface .graph-toolbar :is(.graph-view-tools,.graph-tool-actions){display:contents}
-body main #tab-search #graph-workspace-surface #graph-expand-target{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+body main #tab-search #graph-workspace-surface .graph-toolbar>.graph-hop-control{
+ display:inline-flex;align-items:center;gap:6px;min-height:32px;margin:0;padding:2px 7px 2px 9px;
+ box-sizing:border-box;border:1px solid var(--ui-line-2);border-radius:7px;background:var(--ui-surface);
+ color:var(--ui-ink);font-size:12px;font-weight:600
+}
+body main #tab-search #graph-workspace-surface .graph-hop-control:focus-within{border-color:var(--ui-accent)}
+body main #tab-search #graph-workspace-surface #graph-hops{
+ width:44px;min-width:0;height:25px;min-height:0;margin:0;padding:2px 3px;border:0;border-radius:4px;
+ background:var(--ui-surface-2);color:var(--ui-ink);font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;text-align:center
+}
+body main #tab-search #graph-workspace-surface #graph-hops:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px}
+body main #tab-search #graph-workspace-surface #graph-hop-range{color:var(--ui-muted);font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
+body main #tab-search #graph-workspace-surface :is(#graph-expand,[data-fg="next"],[data-fg="load"]):enabled{
+ border-color:var(--ui-accent);background:var(--ui-accent);color:#fff;font-weight:600
+}
+body main #tab-search #graph-workspace-surface #graph-expand-target{
+ max-width:154px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 7px;
+ border-left:1px solid var(--ui-line);color:var(--ui-muted);font-size:12px
+}
 body main #tab-search #graph-workspace-surface .graph-discovery-notice{flex:none;margin:0}
 body main #tab-search #graph-workspace-surface .graph-discovery-notice[hidden]{display:none}
 body main #tab-search #graph-workspace-surface .graph-discovery-notice>summary{padding:5px 8px;white-space:nowrap;color:#7a5313;cursor:pointer}
@@ -69,7 +87,14 @@ body main #tab-search #graph-workspace-surface .graph-type-menu .full-graph-type
 body main #tab-search #graph-workspace-surface .graph-type-menu .full-graph-type-pagination[hidden]{display:none}
 body main #tab-search #graph-workspace-surface #graph-timeline,body main #tab-search #graph-workspace-surface .full-graph-footer{grid-row:5;display:flex;align-items:center;align-content:center;flex-wrap:nowrap;gap:5px;min-width:0;height:34px;min-height:0;margin:0;padding:3px 0;border:0;overflow-x:auto;overflow-y:hidden}
 body main #tab-search #graph-workspace-surface .full-graph-batches{flex-wrap:nowrap}
-body main #tab-search #graph-workspace-surface #graph-summary,body main #tab-search #graph-workspace-surface .full-graph-progress{grid-row:6;min-width:0;height:24px;min-height:0;margin:0;padding:3px 0;font-size:12px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
+body main #tab-search #graph-workspace-surface #graph-summary,body main #tab-search #graph-workspace-surface .full-graph-progress{
+ grid-row:6;min-width:0;height:24px;min-height:0;margin:0;padding:3px 8px;
+ border-inline-start:2px solid var(--ui-line-2);border-radius:3px;background:var(--ui-surface-2);
+ color:var(--ui-ink);font-size:12px;font-variant-numeric:tabular-nums;line-height:18px;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box
+}
+body main #tab-search #graph-workspace-surface .full-graph-section[data-load-state="loading"] .full-graph-progress{border-inline-start-color:var(--ui-accent)}
+body main #tab-search #graph-workspace-surface .full-graph-progress.error{border-inline-start-color:#be123c;color:#9f1239}
 body main #tab-search #graph-workspace-surface #graph-pan-hint,body main #tab-search #graph-workspace-surface .fg-scope-note{grid-row:7;min-width:0;height:20px;margin:0;padding:2px 0;font-size:11px;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}
 body main #tab-search #graph-workspace-surface .graph-explorer{top:88px;max-height:calc(100% - 112px)}
 

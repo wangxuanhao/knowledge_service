@@ -206,7 +206,7 @@ def test_graph_settings_dock_has_close_escape_backdrop_and_numeric_hops(redesign
     page.click('#graph-settings');drawer.locator('.workspace-drawer-close').click()
     assert not drawer.evaluate('(e)=>e.open')
     assert page.locator('#graph-hops').get_attribute('type')=='number'
-    assert page.locator('#graph-hops').get_attribute('max')=='10'
+    assert page.locator('#graph-hops').get_attribute('max')=='20'
     assert errors==[]
 
 

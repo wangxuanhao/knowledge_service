@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
-from knowledge_service.api.graph_sessions import GraphNeighborhood
+from knowledge_service.api.graph_sessions import GraphNeighborhood, GraphProgressiveSearch
 from knowledge_service.repository.scoped_reads import FIELDS, ScopedReads
 from knowledge_service.services.explorer import Explorer
 
@@ -102,25 +102,25 @@ class GraphNeighborhoodHopsTests(unittest.TestCase):
         self.assertFalse(result['truncated'])
         self.assertEqual(chain.queries, [])
 
-    def test_ten_hops_reaches_tenth_endpoint_without_reading_eleventh(self):
-        chain = ScopedChain()
-        result = chain.neighborhood(hops=10)
-        self.assertEqual(len(result['records']), 21)
-        self.assertIn('n10', {row['id'] for row in result['records']})
-        self.assertNotIn('n11', {row['id'] for row in result['records']})
-        path = next(path for path in result['reasoning_paths'] if path['end'] == 'n10')
-        self.assertEqual(len(path['steps']), 10)
-        self.assertEqual(len(chain.queries), 10)
+    def test_twenty_hops_reaches_twentieth_endpoint_without_reading_the_next(self):
+        chain = ScopedChain(length=22)
+        result = chain.neighborhood(hops=20)
+        self.assertEqual(len(result['records']), 41)
+        self.assertIn('n20', {row['id'] for row in result['records']})
+        self.assertNotIn('n21', {row['id'] for row in result['records']})
+        path = next(path for path in result['reasoning_paths'] if path['end'] == 'n20')
+        self.assertEqual(len(path['steps']), 20)
+        self.assertEqual(len(chain.queries), 20)
 
     def test_node_budget_still_truncates_extended_traversal(self):
         chain = ScopedChain()
-        result = chain.neighborhood(hops=10, max_nodes=4, max_edges=20)
+        result = chain.neighborhood(hops=20, max_nodes=4, max_edges=20)
         self.assertEqual({row['id'] for row in result['records'] if row['kind'] == 'entity'},
                          {'n0', 'n1', 'n2', 'n3'})
         self.assertEqual(len([row for row in result['records'] if row['kind'] == 'relation']), 3)
         self.assertTrue(result['truncated'])
         self.assertEqual(result['continuation'], {
-            'seeds': ['n0'], 'hops': 10, 'direction': 'forward',
+            'seeds': ['n0'], 'hops': 20, 'direction': 'forward',
             'max_nodes': 4, 'max_edges': 20, 'reason': 'budget_exhausted',
         })
 
@@ -144,22 +144,24 @@ class GraphNeighborhoodHopsTests(unittest.TestCase):
                 self.assertTrue(all(step['direction'] == 'backward' for step in path['steps']))
 
     def test_repository_rejects_invalid_hops_before_any_read(self):
-        for hops in (-1, 11, 1.5, 3.0, '4', True, None):
+        for hops in (-1, 21, 1.5, 3.0, '4', True, None):
             with self.subTest(hops=hops):
                 chain = ScopedChain()
-                with self.assertRaisesRegex(ValueError, '邻域跳数必须是 0 到 10 之间的整数'):
+                with self.assertRaisesRegex(ValueError, '邻域跳数必须是 0 到 20 之间的整数'):
                     chain.neighborhood(hops=hops)
                 self.assertEqual(chain.entity_reads, [])
                 self.assertEqual(chain.queries, [])
 
-    def test_request_accepts_entire_zero_to_ten_integer_range(self):
-        for hops in range(11):
+    def test_request_accepts_entire_zero_to_twenty_integer_range(self):
+        for hops in range(21):
             with self.subTest(hops=hops):
                 self.assertEqual(GraphNeighborhood(seeds=['n0'], hops=hops).hops, hops)
+        self.assertEqual(GraphProgressiveSearch(
+            seeds=['n0'], hops=20, filter_steps=[{'field': 'entity_name', 'value': '实体20'}]).hops, 20)
 
     def test_request_rejects_invalid_hops_with_precise_field_errors(self):
         cases = [(-1, 'greater_than_equal', 'greater than or equal to 0'),
-                 (11, 'less_than_equal', 'less than or equal to 10'),
+                 (21, 'less_than_equal', 'less than or equal to 20'),
                  (1.5, 'int_type', 'valid integer'), (3.0, 'int_type', 'valid integer'),
                  ('4', 'int_type', 'valid integer'), (True, 'int_type', 'valid integer'),
                  (None, 'int_type', 'valid integer')]
