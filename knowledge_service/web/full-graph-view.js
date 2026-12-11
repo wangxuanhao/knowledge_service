@@ -6,7 +6,21 @@
     const modes=document.createElement('div');modes.className='full-graph-mode';modes.innerHTML='<div class="full-graph-controls" role="group" aria-label="图谱工作方式"><button type="button" data-fg-mode="local" aria-pressed="true">局部探索</button><button type="button" data-fg-mode="full" aria-pressed="false">全量大图</button></div>';
     (stage.querySelector('.graph-stage-heading')||stage).append(modes);
     const section=document.createElement('section');section.hidden=true;section.className='full-graph-section';
-    section.innerHTML='<div class="full-graph-controls full-graph-toolbar"><div class="full-graph-view-tools" role="group" aria-label="图谱视图"><button type="button" data-fg="zoom-out" aria-label="缩小图谱" title="缩小图谱">−</button><button type="button" data-fg="zoom-in" aria-label="放大图谱" title="放大图谱">＋</button><button type="button" data-fg="reset">适应画布</button></div><div class="full-graph-locate"><input type="search" data-fg="query" aria-label="在已加载图中定位实体或关系" placeholder="名称或实体 / 关系 ID"><button type="button" data-fg="locate">定位</button></div><details class="full-graph-options"><summary class="graph-tool-button">图谱设置</summary><div class="full-graph-settings-panel"><strong>画面显示</strong><label class="full-graph-tone">画布主题<select data-fg="tone"><option value="light">浅色</option><option value="dark">深色</option></select></label><label class="check"><input type="checkbox" data-fg="edges" checked>显示关系线</label><label class="check"><input type="checkbox" data-fg="labels" checked>显示实体名称</label></div></details></div><p class="full-graph-progress" aria-live="polite">尚未加载。先显示一批关系和实体，再按需继续；自动继续可补齐全部关系与孤立实体。</p><div class="full-graph-host"></div><div class="full-graph-types" aria-label="全量图实体类型"><div class="full-graph-type-heading"><strong>实体类型</strong><span class="full-graph-type-summary" aria-live="polite"></span></div><p class="full-graph-type-empty"></p><div class="full-graph-type-row"><button type="button" data-fg="all-types" data-fg-types-all aria-pressed="true" disabled>全部类型 · 0</button><div class="full-graph-type-controls" role="group" aria-label="筛选已加载实体类型"></div></div><div class="full-graph-type-pagination"><button type="button" data-fg="type-prev" aria-label="上一页实体类型" disabled>上一页</button><span class="full-graph-type-page"></span><button type="button" data-fg="type-next" aria-label="下一页实体类型" disabled>下一页</button></div></div><div class="full-graph-footer"><div class="full-graph-controls full-graph-batches" role="group" aria-label="渐进加载"><button type="button" data-fg="load">加载首批关系</button><button type="button" data-fg="next" disabled>下一批</button><button type="button" data-fg="auto" disabled>自动继续</button><button type="button" data-fg="pause" disabled>暂停</button><button type="button" data-fg="cancel" disabled>取消加载</button><button type="button" data-fg="restart" disabled>重新开始</button></div></div><p class="fg-scope-note">按类型着色 · 名称随缩放显示 · 每批最多 500 条 · 暂停后仍可平移、缩放和查看详情 · 双击空白适应画布</p>';
+    section.innerHTML=`<div class="full-graph-controls full-graph-toolbar">
+      <div class="full-graph-view-tools" role="group" aria-label="图谱视图"><button type="button" data-fg="zoom-out" aria-label="缩小图谱" title="缩小图谱">−</button><button type="button" data-fg="zoom-in" aria-label="放大图谱" title="放大图谱">＋</button><button type="button" data-fg="reset">适应画布</button></div>
+      <div class="full-graph-locate"><input type="search" data-fg="query" aria-label="在已加载图中定位实体、关系或类型分区" placeholder="实体、关系或类型"><button type="button" data-fg="locate">定位</button></div>
+      <details class="full-graph-options">
+        <summary class="graph-tool-button">图谱设置</summary>
+        <div class="full-graph-settings-panel">
+          <strong>画面显示</strong>
+          <label class="full-graph-tone">画布主题<select data-fg="tone"><option value="light">浅色</option><option value="dark">深色</option></select></label>
+          <label class="full-graph-tone">画布布局<select data-fg="layout"><option value="regions">按类型分区</option><option value="original">原始布局</option></select></label>
+          <label class="check"><input type="checkbox" data-fg="edges" checked>显示关系线</label>
+          <label class="check"><input type="checkbox" data-fg="labels" checked>显示实体名称</label>
+          <div class="full-graph-controls"><button type="button" data-fg="reflow" disabled>重新分区</button></div>
+        </div>
+      </details>
+    </div>`+'<p class="full-graph-progress" aria-live="polite">尚未加载。先显示一批关系和实体，再按需继续；自动继续可补齐全部关系与孤立实体。</p><div class="full-graph-host"></div><div class="full-graph-types" aria-label="全量图实体类型"><div class="full-graph-type-heading"><strong>实体类型</strong><span class="full-graph-type-summary" aria-live="polite"></span></div><p class="full-graph-type-empty"></p><div class="full-graph-type-row"><button type="button" data-fg="all-types" data-fg-types-all aria-pressed="true" disabled>全部类型 · 0</button><div class="full-graph-type-controls" role="group" aria-label="筛选已加载实体类型"></div></div><div class="full-graph-type-pagination"><button type="button" data-fg="type-prev" aria-label="上一页实体类型" disabled>上一页</button><span class="full-graph-type-page"></span><button type="button" data-fg="type-next" aria-label="下一页实体类型" disabled>下一页</button></div></div><div class="full-graph-footer"><div class="full-graph-controls full-graph-batches" role="group" aria-label="渐进加载"><button type="button" data-fg="load">加载首批关系</button><button type="button" data-fg="next" disabled>下一批</button><button type="button" data-fg="auto" disabled>自动继续</button><button type="button" data-fg="pause" disabled>暂停</button><button type="button" data-fg="cancel" disabled>取消加载</button><button type="button" data-fg="restart" disabled>重新开始</button></div></div><p class="fg-scope-note">按类型着色 · 名称随缩放显示 · 每批最多 500 条 · 暂停后仍可平移、缩放和查看详情 · 双击空白适应画布</p>';
     stage.append(section);
     const scopeBanner=document.getElementById('graph-version-scope');if(scopeBanner)modes.before(scopeBanner);
     const host=section.querySelector('.full-graph-host'),status=section.querySelector('.full-graph-progress');
@@ -27,13 +41,18 @@
     const showScope=()=>{scopeNote.textContent='图谱实际范围 · '+scopeDescription(fixed)+' · 每批200条；继续加载由用户选择。';scopeNote.title=scopeNote.textContent;};
     const emptyNotice=document.createElement('section');emptyNotice.className='full-graph-empty';emptyNotice.hidden=true;emptyNotice.setAttribute('aria-label','空图谱操作指引');emptyNotice.setAttribute('aria-live','polite');host.append(emptyNotice);
     const control=action=>section.querySelector('[data-fg="'+action+'"]');
-    const toneSelect=control('tone');
+    const toneSelect=control('tone'),layoutSelect=control('layout'),reflowButton=control('reflow');
     host.dataset.canvasTone=toneSelect.value;
     control('pause').textContent='本批后暂停';
     let renderer=null,loader=null,mode='local',fixed=null,loadedProject=null,run=0,lastProgress=null;
     toneSelect.addEventListener('change',()=>{
       if(renderer)renderer.setCanvasTone(toneSelect.value);
       else host.dataset.canvasTone=toneSelect.value;
+    });
+    const updateReflowControl=()=>{reflowButton.disabled=layoutSelect.value!=='regions'||!renderer?.dataset.nodeCount;};
+    layoutSelect.addEventListener('change',()=>{
+      renderer?.setLayoutMode(layoutSelect.value);
+      updateReflowControl();
     });
     const typeList=section.querySelector('.full-graph-type-controls'),typeButtons=new Map(),typePageSize=40;
     let typePage=0;
@@ -109,6 +128,7 @@
       control('next').disabled=!active||busy;control('auto').disabled=!active||busy;
       control('pause').disabled=!busy||!!loader?.pauseRequested;control('cancel').disabled=!active;
       control('restart').disabled=!loader?.manifest;
+      updateReflowControl();
     }
     const stop=()=>{run++;loader?.cancel();controls();};
     const interrupt=()=>{if(loader?.state==='loading'||loader?.automatic)stop();};
@@ -156,7 +176,11 @@
       else{emptyNotice.hidden=true;targetNotice.hidden=true;stop();lastProgress=null;typePage=0;renderTypes(null,null);}
       const epoch=run,selected=options.projectId||project();if(!selected){message('请先选择项目。',true);return;}
       try{
-        if(!renderer)renderer=new window.FullGraph.Renderer(host,{canvasTone:toneSelect.value,onSelect:select,onError:text=>message(text,true),onHover:row=>window.EntityAttributePanel?.hoverHtml(row,{projectId:loadedProject||project(),scope:fixed||scope()})});
+        if(!renderer)renderer=new window.FullGraph.Renderer(host,{
+          canvasTone:toneSelect.value,layoutMode:layoutSelect.value,regionTypeLabel:typeLabel,
+          onSelect:select,onError:text=>message(text,true),
+          onHover:row=>window.EntityAttributePanel?.hoverHtml(row,{projectId:loadedProject||project(),scope:fixed||scope()})
+        });
         // Explicit global navigation stages its first validated batch while the
         // current local/full scene remains usable. Default entry keeps streaming.
         loader=new window.FullGraph.SessionLoader(staged?{setDataset(){},sync(){}}:renderer,{batchSize:options.batchSize||200});
@@ -232,13 +256,32 @@
     }
     function pause(){window.GraphOverview?.pause();loader?.pause();controls();}
     function cancel(){if(window.GraphOverview?.cancel)window.GraphOverview.cancel();else stop();message('加载已取消，当前图不完整；重新开始可核对新的完整清单。');}
+    function findRegionType(query){
+      const types=renderer.dataset.types,filter=renderer.typeFilter,fixedType=fixed?.entity_type;
+      const visible=type=>(filter==null||type===filter)&&(!fixedType||type===fixedType);
+      if(types.has(query))return visible(query)?query:null;
+      let match=null;
+      for(const type of types.keys()){
+        if(!visible(type)||typeLabel(type)!==query)continue;
+        if(match!==null)return null;
+        match=type;
+      }
+      return match;
+    }
     function locate(){
       if(!renderer){message('请先加载首批图谱。',true);return;}
       const query=control('query').value.trim();if(!query)return;const data=renderer.displayDataset;
-      const match=(data.nodeIndex.has(query)?query:null)||data.records.find(row=>row.text===query)?.id||data.records.find(row=>String(row.text).includes(query))?.id;
-      if(match&&renderer.focusRecord(data.records[data.nodeIndex.get(match)])){select(data.records[data.nodeIndex.get(match)]);message('已定位实体；可在详情中查看编辑、来源和历史。');return;}
-      const edge=data.edges.find(row=>row.id===query);
-      if(edge&&renderer.focusRecord(edge)){select(edge);message('已定位关系及两端实体，可在知识详情中维护。');return;}
+      let record=data.records[data.nodeIndex.get(query)]||data.records.find(row=>row.text===query)||data.edges.find(row=>row.id===query);
+      if(!record){
+        const type=layoutSelect.value==='regions'?findRegionType(query):null;
+        if(type!==null&&renderer.focusTypeRegion(type)){bindExplorer(null);message('已定位类型分区 · '+typeLabel(type));return;}
+        record=data.records.find(row=>String(row.text).includes(query));
+      }
+      if(record&&renderer.focusRecord(record)){
+        select(record);
+        message(record.kind==='relation'?'已定位关系及两端实体，可在知识详情中维护。':'已定位实体；可在详情中查看编辑、来源和历史。');
+        return;
+      }
       message('当前显示图中没有可定位的匹配项；可切换全部类型、继续加载或使用全库检索。',true);
     }
     section.addEventListener('click',event=>{
@@ -250,6 +293,7 @@
       if(action==='next')advance();if(action==='auto')advance(true);
       if(action==='pause')pause();if(action==='cancel')cancel();if(action==='reset')renderer?.reset();if(action==='locate')locate();
       if(action==='zoom-in')renderer?.zoom(1.25);if(action==='zoom-out')renderer?.zoom(1/1.25);
+      if(action==='reflow'&&!reflowButton.disabled&&renderer?.reflowRegions())message('已重新分区。');
       if(action==='all-types'){renderer?.setTypeFilter(fixed?.entity_type||null);refreshProjection();}
       if(action==='type-prev'&&typePage>0){typePage--;renderTypes();}if(action==='type-next'&&!control('type-next').disabled){typePage++;renderTypes();}
     });

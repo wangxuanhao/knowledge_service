@@ -243,7 +243,7 @@
     zoomAt(factor,x,y,w,h){const before=this.screenToWorld(x,y,w,h);this.scale=Math.max(.15,Math.min(1000,this.scale*factor));const after=this.screenToWorld(x,y,w,h);this.x+=before[0]-after[0];this.y+=before[1]-after[1];}
   }
   class Renderer{
-    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null,canvasTone='light'}={}){
+    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null,canvasTone='light',layoutMode='original',regionTypeLabel}={}){
       this.host=host;this.dataset=new GraphDataset();this.typeFilter=null;this.typeProjection=null;this.explorationFocus=null;this.camera=new Camera();this.onSelect=onSelect;this.onError=onError;this.onHover=onHover;this.selected=-1;this.selectedEdge=-1;this.hovered=-1;this.showEdges=true;this.showLabels=true;this.destroyed=false;this.pendingFrame=0;this.durations=[];
       host.innerHTML='<canvas class="fg-gl" aria-label="全量实体图谱，可拖动平移和滚轮缩放；拖动实体调整位置" tabindex="0"></canvas><canvas class="fg-labels" aria-hidden="true"></canvas>';
       this.canvas=host.querySelector('.fg-gl');this.labels=host.querySelector('.fg-labels');this.labelContext=this.labels.getContext('2d');
@@ -253,6 +253,8 @@
       this.gl=this.canvas.getContext('webgl',{alpha:false,antialias:false,preserveDrawingBuffer:false,powerPreference:'high-performance'});
       if(!this.gl)throw new Error('当前浏览器无法创建 WebGL，全量模式不可用。可切回局部探索。');
       this.canvasTone=canvasTone;this.syncCanvasTone();
+      this.layoutMode=layoutMode==='regions'?'regions':'original';
+      this.regionTypeLabel=regionTypeLabel;
       this.setupGL();this.abort=new AbortController();const signal=this.abort.signal;
       let drag=null;
       this.cancelPointerDrag=()=>{drag=null;this.pendingNodeMove=null;};
@@ -360,7 +362,7 @@
       this.clearHover();
       this.invalidateViewCache();this.width=width;this.height=height;this.dpr=dpr;
       for(const canvas of [this.canvas,this.labels]){canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);canvas.style.width=width+'px';canvas.style.height=height+'px';}
-      if(this.smallSession&&this.dataset.nodeCount)this.sync();
+      if(this.dataset.nodeCount&&(this.smallSession||this.layoutMode==='regions'&&!this.regionLayout))this.sync();
       // ResizeObserver runs after rAF. Paint the resized backing store now,
       // otherwise the compositor can present its cleared contents for one frame.
       if(this.pendingFrame)cancelAnimationFrame(this.pendingFrame);this.pendingFrame=0;this.draw();
@@ -392,6 +394,7 @@
     }
     changeProjection(){
       this.cancelPointerDrag?.();this.clearHover();this.setExplorationFocus(null);
+      this.regionSelection=null;
       const type=this.typeFilter??null,predicate=this.predicateFilter??null;
       const previous=this.typeProjection;
       if(previous&&!this.recentProjections?.has(JSON.stringify([previous.type,previous.predicate])))this.dropDenseGeometry(previous.dataset);
@@ -424,13 +427,52 @@
       this.clearHover();this.setExplorationFocus(null);
       for(const old of this.denseGeometries?.keys()||[])this.dropDenseGeometry(old);
       this.recentProjections?.clear();this.syncedDataset=null;
+      if(preserveView)this.regionLayout?.setSource(dataset);
+      else this.regionLayout=null;
+      this.regionSelection=null;
       this.dataset=dataset;this.typeFilter=null;this.predicateFilter=null;this.typeProjection=null;
       this.selected=-1;this.selectedEdge=-1;this.sessionManifest=null;this.smallSession=false;this.renderPositions=null;this.layoutKey=null;this.sync();
     }
     setSessionManifest(manifest){
       const small=Number.isInteger(manifest?.entity_count)&&manifest.entity_count<=200&&manifest.entity_count>=0&&Number.isInteger(manifest?.relation_count)&&manifest.relation_count<=400&&manifest.relation_count>=0;
-      if(this.smallSession!==small||this.sessionManifest?.id!==manifest?.id){this.layoutKey=undefined;if(small)this.camera=new Camera();}
+      if(this.smallSession!==small||this.sessionManifest?.id!==manifest?.id){this.layoutKey=undefined;if(small&&this.layoutMode!=='regions')this.camera=new Camera();}
       this.sessionManifest=manifest;this.smallSession=small;
+    }
+    get activeRegions(){return this.layoutMode==='regions'?this.regionLayout:null;}
+    setLayoutMode(mode){
+      if(!['regions','original'].includes(mode)||mode===this.layoutMode)return false;
+      this.layoutMode=mode;
+      this.rebuildLayout();
+      return true;
+    }
+    reflowRegions(){
+      if(this.layoutMode!=='regions'||!this.dataset.nodeCount)return false;
+      this.regionLayout=null;
+      this.rebuildLayout();
+      return true;
+    }
+    rebuildLayout(){
+      this.cancelPointerDrag?.();this.clearHover();
+      this.manualPositions=null;this.retainedPositions=null;this.regionSelection=null;
+      for(const dataset of this.denseGeometries?.keys()||[])this.dropDenseGeometry(dataset);
+      this.syncedDataset=null;this.layoutKey=undefined;
+      this.sync();this.reset();
+    }
+    fitRegion(area,maxScale=1000){
+      if(!this.width||!this.height)return;
+      const unit=Math.min(this.width,this.height)/2;
+      this.camera.x=area.x;this.camera.y=area.y;
+      this.camera.scale=Math.max(.15,Math.min(maxScale,
+        Math.max(1,this.width-28)/(2*area.rx*unit),Math.max(1,this.height-28)/(2*area.ry*unit)));
+    }
+    focusTypeRegion(type){
+      const area=this.activeRegions?.areaForType(type);
+      if(!area||this.typeFilter!=null&&this.typeFilter!==type)return false;
+      this.clearHover();this.setExplorationFocus(null);
+      this.selected=-1;this.selectedEdge=-1;this.regionSelection=null;
+      this.fitRegion(area);
+      this.requestDraw();
+      return true;
     }
     dropDenseGeometry(dataset){
       const geometry=this.denseGeometries?.get(dataset);if(!geometry)return;
@@ -506,13 +548,20 @@
       if(this.destroyed||this.lost)return;this.typeProjection?.sync();const d=this.displayDataset,replace=this.syncedDataset!==d;
       const paintChanged=this.syncCanvasTone();
       if(this.smallSession&&(d.nodeCount>200||d.edgeCount>400))this.smallSession=false;
-      const key=this.smallSession?[d.nodeCount,d.edgeCount,this.width,this.height].join(':'):null,layoutChanged=replace||key!==this.layoutKey;
-      if(layoutChanged)this.renderPositions=key?relationshipPositions(d,this.width,this.height,true):d.positions;
-      const positionsChanged=this.positionSource!==d.positions;
-      if(!key&&(layoutChanged||positionsChanged||!this.renderPositions))this.renderPositions=d.positions;
-      this.positionSource=d.positions;this.layoutKey=key;
+      const Layout=root.GraphRegions?.Layout;
+      if(this.layoutMode==='regions'&&!this.regionLayout&&Layout&&this.width&&this.height&&this.dataset.nodeCount){
+        this.regionLayout=new Layout(this.dataset,{width:this.width,height:this.height});
+        this.fitRegion(this.regionLayout.fitBounds);
+      }
+      const regions=this.activeRegions;
+      const key=regions||(this.smallSession?[d.nodeCount,d.edgeCount,this.width,this.height].join(':'):null);
+      const layoutChanged=replace||key!==this.layoutKey;
+      const source=regions?regions.positionsFor(d):d.positions,positionsChanged=this.positionSource!==source;
+      if(layoutChanged||positionsChanged||!this.renderPositions)
+        this.renderPositions=key&&!regions?relationshipPositions(d,this.width,this.height,true):source;
+      this.positionSource=source;this.layoutKey=key;
       if((layoutChanged||positionsChanged)&&(this.retainedPositions?.size||this.manualPositions?.size)){
-        if(this.renderPositions===d.positions)this.renderPositions=d.positions.slice();
+        if(this.renderPositions===source)this.renderPositions=source.slice();
         for(const points of [this.retainedPositions,this.manualPositions]){
           if(!points)continue;
           for(const [id,point] of points){const index=d.nodeIndex.get(id);if(index!==undefined)this.renderPositions.set(point,index*2);}
@@ -523,6 +572,7 @@
       if(nodesChanged||edgesChanged)this.invalidateViewCache();
       let endpoints;
       if(!this.smallSession&&d.nodeCount>denseNodeThreshold){
+        if(layoutChanged&&!replace)this.dropDenseGeometry(d);
         this.syncDenseGeometry(d,positions);
       }else{
         this.bindSceneGeometry(null);
@@ -607,7 +657,7 @@
       const gl=this.gl,d=drag.dataset,at=drag.index*2;
       for(let i=drag.edgeCount;i<d.edgeCount;i++){const edge=d.edges[i];if(edge.subject_id===drag.id||edge.object_id===drag.id)drag.edges.push(i);}
       drag.edgeCount=d.edgeCount;
-      if(this.renderPositions===d.positions)this.renderPositions=d.positions.slice();
+      if(this.renderPositions===this.positionSource||this.renderPositions===d.positions)this.renderPositions=this.renderPositions.slice();
       const p=this.renderPositions;
       p[at]=x;p[at+1]=y;
       (this.manualPositions||=new Map()).set(drag.id,[p[at],p[at+1]]);
@@ -749,8 +799,9 @@
       // crosses a power-of-two bucket; otherwise append the new line segments.
       const bucket=Math.max(0,Math.floor(Math.log2(Math.max(1,count/400))));
       const opacity=Math.max(paint.minimumEdgeOpacity,paint.edgeOpacity/Math.sqrt(2**bucket));
-      const bounds=this.nodeBounds,edited=this.manualPositions?.size&&bounds;
-      const extent=edited?[Math.max(1.05,Math.abs(bounds.minX)*1.05,Math.abs(bounds.maxX)*1.05),Math.max(1.05,Math.abs(bounds.minY)*1.05,Math.abs(bounds.maxY)*1.05)]:[1.05,1.05];
+      const bounds=this.nodeBounds,edited=this.manualPositions?.size&&bounds,frame=this.activeRegions?.fitBounds;
+      const extent=[Math.max(1,frame?Math.abs(frame.x)+frame.rx:0,edited?Math.max(Math.abs(bounds.minX),Math.abs(bounds.maxX)):0)*1.05,
+        Math.max(1,frame?Math.abs(frame.y)+frame.ry:0,edited?Math.max(Math.abs(bounds.minY),Math.abs(bounds.maxY)):0)*1.05];
       const rebuild=this.cachedDataset!==this.displayDataset||this.cacheOpacity!==opacity||this.cachedRelations>count||extent.some((value,i)=>value!==this.cacheExtent?.[i]);
       this.cacheExtent=extent;
       const first=rebuild?0:this.cachedRelations;
@@ -767,7 +818,7 @@
       gl.bindTexture(gl.TEXTURE_2D,this.cacheTexture);gl.generateMipmap(gl.TEXTURE_2D);
       this.cachedDataset=this.displayDataset;this.cachedRelations=count;this.cacheOpacity=opacity;
     }
-    reset(){this.camera=new Camera();this.requestDraw();}
+    reset(){this.camera=new Camera();if(this.activeRegions)this.fitRegion(this.activeRegions.fitBounds);this.requestDraw();}
     zoom(factor){if(!Number.isFinite(factor)||factor<=0)return;this.camera.zoomAt(factor,this.width/2,this.height/2,this.width,this.height);this.requestDraw();}
     requestDraw(){if(!this.pendingFrame&&!this.destroyed)this.pendingFrame=requestAnimationFrame(()=>{this.flushNodeMove();this.pendingFrame=0;this.draw();});}
     draw(){
@@ -834,15 +885,101 @@
       }
       if(highlighted.length){ctx.beginPath();highlighted.forEach(arrow);ctx.fillStyle=paint.selected;ctx.fill();}
     }
+    drawRegionAreas(ctx,regions){
+      const camera=this.camera,unit=camera.unit(this.width,this.height),occupied=[];
+      const areas=this.typeFilter!=null?[regions.areaForType(this.typeFilter)].filter(Boolean):[...regions.areas()];
+      if(this.typeFilter==null&&camera.scale>=6&&areas.some(area=>area.type===null)){
+        const [left,top]=camera.screenToWorld(0,0,this.width,this.height);
+        const [right,bottom]=camera.screenToWorld(this.width,this.height,this.width,this.height);
+        areas.push(...regions.visibleSubregions({left,right,bottom,top},24));
+      }
+      const dark=this.activeCanvasTone==='dark',paint=this.canvasPaint;
+      ctx.save();
+      for(const area of areas){
+        const [x,y]=camera.worldToScreen(area.x,area.y,this.width,this.height),rx=area.rx*unit,ry=area.ry*unit;
+        if(!area.count||rx<6||ry<6||x+rx<0||x-rx>this.width||y+ry<0||y-ry>this.height)continue;
+        const color=area.type===null?(dark?'#aecad3':'#577880'):'rgb('+Array.from(nodeRGB({type:area.type})).join(',')+')';
+        ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,2*Math.PI);
+        ctx.fillStyle=color;ctx.globalAlpha=dark?.10:.065;ctx.fill();
+        ctx.strokeStyle=color;ctx.globalAlpha=dark?.42:.31;ctx.lineWidth=1;ctx.stroke();
+        if(rx<25||ry<15)continue;
+        const left=Math.max(5,x-rx*.70),top=Math.max(4,y-ry*.75);
+        if(left>=this.width-35||top>=this.height-20)continue;
+        const room=Math.min(rx*1.42,this.width-left-7);
+        const name=area.type===null?'更多类型':this.regionTypeLabel?.(area.type)||String(area.type||'未知类型').split(/[\/#]/).pop();
+        const text=area.type===null?name+' · '+area.typeCount.toLocaleString()+' 类':name+' · '+area.count.toLocaleString();
+        ctx.font='600 12px "Microsoft YaHei",sans-serif';
+        let label=text;
+        if(ctx.measureText(text).width>room-14){
+          label=text.slice(0,32);
+          while(label.length>1&&ctx.measureText(label+'…').width>room-14)label=label.slice(0,-1);
+          label+='…';
+        }
+        const width=ctx.measureText(label).width+14,right=left+width,bottom=top+19;
+        if(right>this.width-2||occupied.some(box=>left<box.right+3&&right+3>box.left&&top<box.bottom+2&&bottom+2>box.top))continue;
+        ctx.globalAlpha=.94;ctx.fillStyle=paint.background;ctx.beginPath();ctx.roundRect(left,top,width,19,5);ctx.fill();
+        ctx.globalAlpha=1;ctx.fillStyle=paint.selectedText;ctx.textBaseline='middle';ctx.fillText(label,left+7,top+9.5);
+        occupied.push({left,right,top,bottom});
+      }
+      ctx.restore();
+      return occupied;
+    }
+    selectedRegionEdges(data){
+      const row=data.records[this.selected];
+      if(!this.showEdges||!row||!data.edgeCount||!root.GraphExploration)return [];
+      let selection=this.regionSelection;
+      if(selection?.dataset!==data||selection.id!==row.id)
+        selection=this.regionSelection={dataset:data,id:row.id,edgeCount:-1,records:[],pending:false};
+      if(!selection.pending&&selection.edgeCount!==data.edgeCount){
+        selection.pending=true;
+        data.getNeighborIndexAsync().then(index=>{
+          if(this.destroyed||this.regionSelection!==selection)return;
+          selection.records=index.focus(row.id,{hops:1,maxNodes:65,maxEdges:64,maxScannedEdges:384}).edgeRecords;
+          selection.edgeCount=data.edgeCount;this.requestDraw();
+        }).catch(()=>{
+          selection.edgeCount=data.edgeCount;
+        }).finally(()=>{selection.pending=false;});
+      }
+      return selection.records;
+    }
+    drawRegionSelection(ctx,data,positions){
+      const edges=this.selectedRegionEdges(data),related=new Set();
+      if(!edges.length)return related;
+      const project=i=>this.camera.worldToScreen(positions[i*2],positions[i*2+1],this.width,this.height);
+      const curved=data.edgeCount<=curveEdgeLimit;
+      ctx.save();ctx.lineCap='round';ctx.strokeStyle=this.canvasPaint.selected;
+      for(const edge of edges){
+        const a=data.nodeIndex.get(edge.subject_id),b=data.nodeIndex.get(edge.object_id);
+        if(a===undefined||b===undefined||a===b)continue;
+        const [ax,ay]=project(a),[bx,by]=project(b);
+        const cross=String(data.records[a].type||'')!==String(data.records[b].type||'');
+        ctx.globalAlpha=cross?.95:.72;ctx.lineWidth=cross?2.3:1.6;ctx.setLineDash(cross?[6,4]:[]);
+        ctx.beginPath();ctx.moveTo(ax,ay);
+        if(curved)ctx.quadraticCurveTo(...curveControlPoint(ax,ay,bx,by),bx,by);
+        else ctx.lineTo(bx,by);
+        ctx.stroke();
+        related.add(a===this.selected?b:a);
+      }
+      ctx.setLineDash([]);ctx.globalAlpha=1;
+      for(const index of related){
+        const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,Math.max(3,this.nodeScreenSize(index)/2),0,Math.PI*2);
+        ctx.fillStyle='rgb('+Array.from(nodeRGB(data.records[index])).join(',')+')';ctx.fill();
+        ctx.strokeStyle=this.canvasPaint.background;ctx.lineWidth=1;ctx.stroke();
+      }
+      ctx.restore();
+      return related;
+    }
     drawLabels(){
       const ctx=this.labelContext,d=this.displayDataset,positions=this.renderPositions||d.positions;ctx.setTransform(this.dpr,0,0,this.dpr,0,0);ctx.clearRect(0,0,this.width,this.height);
+      const regions=this.activeRegions,occupied=regions?this.drawRegionAreas(ctx,regions):[],areaLabels=occupied.length;
       if(this.explorationFocus){this.drawExplorationFocus(ctx,positions);return;}
       if(this.showEdges&&d.edgeCount&&(d.edgeCount<=curveEdgeLimit||this.selectedEdge>=0))this.drawRelationDirections(ctx,d,positions);
+      const regionNeighbors=regions?this.drawRegionSelection(ctx,d,positions):null;
       if(this.showLabels===false||this.width<16||this.height<24)return;
       const paint=this.canvasPaint;
       ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.text;
-      if(this.smallSession){this.drawSmallLabels(ctx,positions);return;}
-      const occupied=[],small=d.nodeCount<=800,budget=small?50:70;
+      if(this.smallSession&&!regions){this.drawSmallLabels(ctx,positions);return;}
+      const small=d.nodeCount<=800,budget=(small?50:70)+areaLabels;
       const label=(i,selected=false)=>{
         const [x,y]=this.camera.worldToScreen(positions[i*2],positions[i*2+1],this.width,this.height);
         if(!selected&&(x<0||x>this.width||y<0||y>this.height))return;
@@ -857,7 +994,11 @@
       // Reserve the selected name first. Sampling and accepted labels stay
       // bounded even when close zoom leaves most candidates off screen.
       if(this.selected>=0&&this.selected<d.nodeCount)label(this.selected,true);
-      if(small||this.camera.scale>8){const stride=small?1:Math.max(1,Math.ceil(d.nodeCount/12000));for(let i=0;i<d.nodeCount&&occupied.length<budget;i+=stride)if(i!==this.selected)label(i);}
+      if(regionNeighbors){
+        let count=0;
+        for(const index of regionNeighbors){if(count++>=12)break;label(index);}
+      }
+      if(small||this.camera.scale>8){const stride=small?1:Math.max(1,Math.ceil(d.nodeCount/12000));for(let i=0;i<d.nodeCount&&occupied.length<budget;i+=stride)if(i!==this.selected&&!regionNeighbors?.has(i))label(i);}
     }
     drawExplorationFocus(ctx,positions){
       const focus=this.explorationFocus,d=this.displayDataset;if(focus.dataset!==d)return;
@@ -980,7 +1121,7 @@
       this.camera.scale=Math.min(20,Math.max(.15,Math.min(Math.max(1,this.width-100)/(spanX*unit),Math.max(1,this.height-100)/(spanY*unit))));
       this.requestDraw();return true;
     }
-    stats(){return {loaded_entities:this.dataset.nodeCount,loaded_relations:this.dataset.edgeCount,drawn_entities:this.drawnNodes||0,drawn_relations:this.drawnEdges||0,relation_layer:'complete-world-cache',cached_relations:this.cachedRelations||0,node_layer:this.usedViewCache?'complete-view-cache':'live-color-groups',cached_entities:this.viewSnapshot?.nodes||0,view_cache_error:this.viewCacheError||0,layout:this.smallSession?'small-relations-v1':'stable-id-v1',canonical_layout:'stable-id-v1',last_pick_ms:this.lastPickMs||0,gpu:this.gl.getParameter(this.gl.RENDERER),context_lost:!!this.lost};}
+    stats(){return {loaded_entities:this.dataset.nodeCount,loaded_relations:this.dataset.edgeCount,drawn_entities:this.drawnNodes||0,drawn_relations:this.drawnEdges||0,relation_layer:'complete-world-cache',cached_relations:this.cachedRelations||0,node_layer:this.usedViewCache?'complete-view-cache':'live-color-groups',cached_entities:this.viewSnapshot?.nodes||0,view_cache_error:this.viewCacheError||0,layout:this.activeRegions?'type-regions-v1':this.smallSession?'small-relations-v1':'stable-id-v1',canonical_layout:'stable-id-v1',last_pick_ms:this.lastPickMs||0,gpu:this.gl.getParameter(this.gl.RENDERER),context_lost:!!this.lost};}
     destroy(){
       if(this.destroyed)return;this.destroyed=true;this.hoverPreview?.clear();this.setExplorationFocus(null);this.abort.abort();this.observer.disconnect();cancelAnimationFrame(this.pendingFrame);
       for(const dataset of this.denseGeometries?.keys()||[])this.dropDenseGeometry(dataset);
@@ -991,6 +1132,7 @@
         gl.deleteTexture(this.cacheTexture);if(this.viewTexture)gl.deleteTexture(this.viewTexture);gl.deleteFramebuffer(this.cacheFramebuffer);
       }
       this.host.innerHTML='';this.dataset=new GraphDataset();this.typeProjection=null;this.typeFilter=null;this.recentProjections?.clear();
+      this.regionLayout=null;this.regionSelection=null;
       this.activeGeometry=null;this.nodeGroups=null;this.nodeRanges=[];this.invalidateViewCache();
     }
   }

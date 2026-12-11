@@ -31,8 +31,9 @@ function harness({labels={}}={}){
   const modes=new Element(),buttons=['local','full'].map(mode=>Object.assign(new Element(),{dataset:{fgMode:mode}}));
   modes.groups=new Map([['[data-fg-mode]',buttons]]);
   const section=new Element(),parts=new Map();
-  for(const selector of ['.full-graph-host','.full-graph-progress','.full-graph-batches','.fg-scope-note','.full-graph-type-controls','.full-graph-type-summary','.full-graph-type-empty','.full-graph-type-heading','.full-graph-type-row','.full-graph-type-page','.full-graph-type-pagination',...['load','next','auto','pause','restart','cancel','reset','zoom-in','zoom-out','query','locate','edges','tone','all-types','type-prev','type-next'].map(action=>'[data-fg="'+action+'"]')])parts.set(selector,new Element());
+  for(const selector of ['.full-graph-host','.full-graph-progress','.full-graph-batches','.fg-scope-note','.full-graph-type-controls','.full-graph-type-summary','.full-graph-type-empty','.full-graph-type-heading','.full-graph-type-row','.full-graph-type-page','.full-graph-type-pagination',...['load','next','auto','pause','restart','cancel','reset','zoom-in','zoom-out','query','locate','edges','tone','layout','reflow','all-types','type-prev','type-next'].map(action=>'[data-fg="'+action+'"]')])parts.set(selector,new Element());
   parts.get('[data-fg="tone"]').value='light';
+  parts.get('[data-fg="layout"]').value='regions';
   section.children=parts;
   let created=0,cancelled=0,resizeCount=0,resetCount=0,projectChanges=0,drawerCloses=0,loaded=[],actions=[],manifestRequest=null;
   class GraphDataset {
@@ -41,10 +42,13 @@ function harness({labels={}}={}){
     add(records){for(const record of records){if(this.nodeIndex.has(record.id))continue;const index=this.records.length;this.nodeIndex.set(record.id,index);this.records.push(record);this.positions.push(index*.2,index*.1);const type=String(record.type||'');if(!this.types.has(type))this.types.set(type,{nodes:[],edges:[]});this.types.get(type).nodes.push(index);}}
   }
   const initialData=()=>{const data=new GraphDataset();data.add([{id:'e1',text:'申请',type:'https://a.test/Type'},{id:'e2',text:'审批',type:'https://b.test/Type'}]);data.edges.push({id:'r1',kind:'relation',subject_id:'e1',object_id:'e2'});return data;};
-  const located=[],selected=[],filters=[],colors=[];
+  const located=[],selected=[],filters=[],colors=[],focusedRegions=[];
   class Renderer {
-    constructor(host,options){this.setDataset(initialData());this.options=options;this.camera={scale:1};this.width=800;this.height=500;}
+    constructor(host,options){this.setDataset(initialData());this.options=options;this.layoutMode=options.layoutMode;this.reflowCount=0;this.camera={scale:1};this.width=800;this.height=500;}
     setCanvasTone(tone){this.canvasTone=tone;}
+    setLayoutMode(mode){this.layoutMode=mode;return true;}
+    reflowRegions(){this.reflowCount++;return true;}
+    focusTypeRegion(type){if(this.layoutMode!=='regions')return false;focusedRegions.push(type);return true;}
     resize(){resizeCount++;}reset(){resetCount++;}zoom(factor){this.camera.scale*=factor;}
     locate(id){if(!this.displayDataset.nodeIndex.has(id))return false;located.push(id);return true;}
     focusRecord(record){const accepted=focusRecord.call(this,record);if(accepted)located.push(record.id);return accepted;}
@@ -73,7 +77,7 @@ function harness({labels={}}={}){
   const click=action=>section.listeners.click({target:{closest:selector=>selector==='[data-fg]'?{dataset:{fg:action}}:null}});
   const typeButtons=()=>parts.get('.full-graph-type-controls').querySelectorAll('[data-fg-type]');
   const filter=type=>parts.get('.full-graph-type-controls').listeners.click({target:typeButtons().find(button=>button.dataset.fgType===type)});
-  return {view:window.FullGraphView,project,stage,heading,section,locals,pathTools,rail,buttons,parts,loaded,actions,located,selected,filters,colors,events,click,typeButtons,filter,setManifestRequest:request=>manifestRequest=request,get cancelled(){return cancelled;},get resizeCount(){return resizeCount;},get resetCount(){return resetCount;},get projectChanges(){return projectChanges;},get drawerCloses(){return drawerCloses;}};
+  return {view:window.FullGraphView,project,stage,heading,section,locals,pathTools,rail,buttons,parts,loaded,actions,located,selected,filters,colors,focusedRegions,events,click,typeButtons,filter,setManifestRequest:request=>manifestRequest=request,get cancelled(){return cancelled;},get resizeCount(){return resizeCount;},get resetCount(){return resetCount;},get projectChanges(){return projectChanges;},get drawerCloses(){return drawerCloses;}};
 }
 
 test('full graph mode hides every local filter, budget and history control without clearing local settings',()=>{
@@ -123,6 +127,30 @@ test('full graph keeps its canvas theme before loading and supports an explicit 
   const tone=subject.parts.get('[data-fg="tone"]');
   tone.value='dark';tone.listeners.change();
   assert.equal(subject.view.renderer.canvasTone,'dark');
+  assert.equal(subject.loaded.length,1);
+});
+
+test('full graph settings default to type regions and reflow only by explicit request',async()=>{
+  const subject=harness({labels:{'https://a.test/Type':'办理类型'}});
+  const layout=subject.parts.get('[data-fg="layout"]'),reflow=subject.parts.get('[data-fg="reflow"]');
+  assert.match(subject.section.innerHTML,/data-fg="layout"><option value="regions">按类型分区<\/option><option value="original">原始布局/);
+  assert.match(subject.section.innerHTML,/data-fg="reflow"[^>]*>重新分区/);
+  assert.equal(reflow.disabled,true);
+  await subject.view.load();
+  const renderer=subject.view.renderer,dataset=renderer.dataset;
+  assert.equal(renderer.options.layoutMode,'regions');
+  assert.equal(renderer.options.regionTypeLabel('https://a.test/Type'),'办理类型');
+  assert.equal(reflow.disabled,false);
+  layout.value='original';layout.listeners.change();
+  assert.equal(renderer.layoutMode,'original');
+  assert.equal(reflow.disabled,true);
+  layout.value='regions';layout.listeners.change();
+  assert.equal(renderer.layoutMode,'regions');
+  assert.equal(renderer.reflowCount,0);
+  assert.equal(reflow.disabled,false);
+  subject.click('reflow');
+  assert.equal(renderer.reflowCount,1);
+  assert.equal(renderer.dataset,dataset);
   assert.equal(subject.loaded.length,1);
 });
 
@@ -251,6 +279,48 @@ test('full graph locate searches the filtered view and never reports a rejected 
   query.value='申请';subject.click('locate');assert.deepEqual(subject.located,['e1']);assert.match(status.textContent,/已定位实体/);
   const selectedCount=subject.selected.length;subject.view.renderer.focusRecord=()=>false;subject.click('locate');assert.doesNotMatch(status.textContent,/已定位/);
   subject.click('all-types');query.value='r1';subject.click('locate');assert.equal(subject.selected.length,selectedCount,'a failed relation focus must not inspect or claim it was located');
+});
+
+test('full graph locate finds visible types by exact ID or label and gives exact records priority',async()=>{
+  const a='https://a.test/Type',b='https://b.test/Type';
+  const subject=harness({labels:{[a]:'办理类别',[b]:'r1'}});
+  await subject.view.load();
+  const renderer=subject.view.renderer;
+  renderer.dataset.add([{id:'contains-label',text:'办理类别明细',type:b},{id:'named-exactly',text:'原名称',type:'申请'}]);
+  subject.view.loader.notify();
+  const query=subject.parts.get('[data-fg="query"]'),status=subject.parts.get('.full-graph-progress');
+  const locate=value=>{query.value=value;subject.click('locate');};
+  locate('办理类别');locate(a);
+  assert.deepEqual(subject.focusedRegions,[a,a]);
+  assert.match(status.textContent,/已定位类型分区/);
+  assert.deepEqual(subject.selected,[]);
+  assert.equal(subject.loaded.length,1);
+  locate('r1');locate('申请');
+  assert.deepEqual(subject.located,['r1','e1']);
+  assert.deepEqual(subject.focusedRegions,[a,a]);
+  subject.filter(b);
+  locate(a);
+  assert.deepEqual(subject.focusedRegions,[a,a]);
+  assert.doesNotMatch(status.textContent,/已定位/);
+});
+
+test('full graph locate honors the fixed scope and reports unavailable type regions as unmatched',async()=>{
+  const a='https://a.test/Type',b='https://b.test/Type';
+  const subject=harness({labels:{[a]:'办理类别',[b]:'审批类别'}});
+  const layout=subject.parts.get('[data-fg="layout"]');
+  layout.value='original';layout.listeners.change();
+  await subject.view.load({scope:{entity_type:a}});
+  assert.equal(subject.view.renderer.options.layoutMode,'original');
+  const query=subject.parts.get('[data-fg="query"]'),status=subject.parts.get('.full-graph-progress');
+  const locate=value=>{query.value=value;subject.click('locate');};
+  locate(a);assert.doesNotMatch(status.textContent,/已定位/);
+  layout.value='regions';layout.listeners.change();
+  locate(b);assert.doesNotMatch(status.textContent,/已定位/);
+  locate('办理类别');assert.match(status.textContent,/已定位类型分区/);
+  assert.deepEqual(subject.focusedRegions,[a]);
+  assert.equal(subject.view.mode,'full');
+  assert.equal(subject.view.renderer.typeFilter,a);
+  assert.equal(subject.loaded.length,1);
 });
 
 test('full graph pause and cancel retain type selection while restart and scope changes reset it',async()=>{

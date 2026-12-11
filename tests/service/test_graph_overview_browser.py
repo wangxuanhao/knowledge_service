@@ -350,6 +350,47 @@ def test_full_graph_theme_stays_light_across_batches_and_dark_after_manual_switc
     assert errors == []
 
 
+@pytest.mark.parametrize('overview_page', [{'node_types': ['TypeA', 'TypeB', 'TypeA', 'TypeB']}], indirect=True)
+def test_full_graph_layout_controls_and_type_location_use_the_loaded_canvas(overview_page):
+    page, errors, calls, _ = overview_page
+    _loaded(page)
+    page.evaluate("""() => {
+        window.loadedGraphForLayoutTest = FullGraphView.renderer.dataset;
+    }""")
+    before = len(calls)
+
+    page.locator('.full-graph-options > summary').click()
+    drawer = page.locator('#full-graph-settings-drawer')
+    layout = drawer.get_by_label('画布布局')
+    reflow = drawer.get_by_role('button', name='重新分区')
+    assert layout.input_value() == 'regions'
+    assert reflow.is_enabled()
+    layout.select_option('original')
+    assert page.evaluate("() => FullGraphView.renderer.layoutMode === 'original'")
+    assert reflow.is_disabled()
+    layout.select_option('regions')
+    reflow.click()
+    drawer.get_by_role('button', name='关闭').click()
+
+    page.evaluate("""() => {
+        const r = FullGraphView.renderer;
+        r.selected = r.dataset.nodeIndex.get('n0');
+        r.setExplorationFocus({nodeIds:new Set(['n0'])});
+    }""")
+    page.get_by_role('searchbox', name='在已加载图中定位实体、关系或类型分区').fill('TypeB')
+    page.get_by_role('button', name='定位', exact=True).click()
+    assert '已定位类型分区' in page.locator('.full-graph-progress').inner_text()
+    assert page.evaluate("""() => {
+        const renderer = FullGraphView.renderer;
+        const area = renderer.activeRegions.areaForType('TypeB');
+        return FullGraphView.mode === 'full' && renderer.dataset === loadedGraphForLayoutTest
+            && area.x === renderer.camera.x && area.y === renderer.camera.y
+            && renderer.selected === -1 && !renderer.explorationFocus && renderer.canvas.style.opacity !== '0.18';
+    }""")
+    assert not any('/graph-sessions' in path or path.endswith('/records/page') for path, _ in calls[before:])
+    assert errors == []
+
+
 def test_full_graph_all_types_button_fits_large_counts(overview_page):
     page, errors, _, _ = overview_page
     _loaded(page)
@@ -380,6 +421,47 @@ def test_full_graph_all_types_button_fits_large_counts(overview_page):
         assert layout['gap'] >= 4 and layout['filterRoom'] >= -1, (width, count, layout)
         assert layout['filterSpace'] >= 16, (width, count, layout)
         assert layout['pageFits'], (width, layout)
+    assert errors == []
+
+
+def test_full_graph_regions_stay_in_place_while_dense_batches_continue(overview_page):
+    page, errors, _, state = overview_page
+    _loaded(page)
+    state.update(
+        nodes=[dict(id=f'n{i}', kind='entity', type=('A' if i % 2 else 'B') if i <= 200 else 'Late',
+                    text=f'实体{i}', version=1) for i in range(5100)],
+        edges=[dict(id=f'edge-{i}', kind='relation', type='knows', subject_id=f'n{i}',
+                    object_id=f'n{i + 1}', version=1) for i in range(600)],
+        entity_count=5100, relation_count=600,
+    )
+    _restart(page)
+    page.wait_for_function("() => FullGraphView.loader?.state === 'paused'")
+    first = page.evaluate("""() => {
+        const r = FullGraphView.renderer;
+        return {areas:r.activeRegions.areas().map(a => a.type), position:[...r.renderPositions.slice(0, 8)],
+                layout:r.stats().layout, canvas:r.canvas === document.querySelector('.fg-gl')};
+    }""")
+    assert first['areas'] == ['B', 'A']
+    assert first['layout'] == 'type-regions-v1' and first['canvas']
+    page.locator('[data-fg="auto"]').click()
+    _loaded(page)
+    page.wait_for_function("() => FullGraphView.renderer.drawnNodes === 5100")
+    grown = page.evaluate("""() => {
+        const r = FullGraphView.renderer;
+        return {areas:r.activeRegions.areas().map(a => a.type), position:[...r.renderPositions.slice(0, 8)],
+                pocket:r.activeRegions.areas().at(-1).typeCount, edges:r.stats().drawn_relations};
+    }""")
+    assert grown == dict(areas=['B', 'A', None], position=first['position'], pocket=1, edges=600)
+    assert page.evaluate("""() => {
+        const r = FullGraphView.renderer, record = r.dataset.records[200];
+        r.focusRecord(record);
+        return r.selected >= 0;
+    }""")
+    page.wait_for_function("() => FullGraphView.renderer.regionSelection?.records.length === 2")
+    assert page.evaluate("""() => {
+        const r = FullGraphView.renderer, dataset = r.dataset;
+        return r.reflowRegions() && r.dataset === dataset && r.activeRegions.areas()[0].type === 'Late';
+    }""")
     assert errors == []
 
 
