@@ -14,11 +14,33 @@ from knowledge_service.repository.connection import resolve_dsn
 from knowledge_service.services.discovery_auto_confirmation import confirm_batch_discovery
 
 
-def confirm_local_batch(project, batch, *, apply=True, include_attributes=True):
+def confirm_local_batch(project, batch, *, apply=True, include_attributes=True, relations_only=False,
+                        relation_review=None):
     load_environment()
     repo = Repository(resolve_dsn(), bootstrap=False)
     try:
-        return confirm_batch_discovery(repo, project, batch, apply=apply, include_attributes=include_attributes)
+        options = {}
+        if relation_review is not None:
+            review = json.loads(relation_review.read_text(encoding='utf-8-sig'))
+            if (not isinstance(review, dict) or review.get('project') != project
+                    or review.get('batch') != batch or not isinstance(review.get('ontology_id'), str)):
+                raise ValueError('关系复核文件与当前项目或批次不一致')
+            decisions = review.get('relations')
+            required = {'document_version_id', 'subject_id', 'object_id', 'relation_iri'}
+            optional = {'subject_record_id', 'object_record_id', 'reverse'}
+            if (not isinstance(decisions, dict) or not decisions
+                    or any(not cid or not isinstance(decision, dict) or not required <= decision.keys()
+                           or decision.keys() - (required | optional)
+                           or ('reverse' in decision and type(decision['reverse']) is not bool)
+                           or any(not isinstance(decision[key], str) or not decision[key]
+                                  for key in decision.keys() - {'reverse'})
+                           for cid, decision in decisions.items())):
+                raise ValueError('关系复核文件缺少原文版本、关系 IRI 或端点')
+            options = {'reviewed_relations': decisions, 'reviewed_ontology_id': review['ontology_id']}
+        return confirm_batch_discovery(
+            repo, project, batch, apply=apply, include_attributes=include_attributes and not relations_only,
+            relations_only=relations_only, group_sources=relations_only,
+            allow_additive_upgrade=relations_only, **options)
     finally:
         repo.close()
 
@@ -191,6 +213,8 @@ def main():
     parser.add_argument('--poll-seconds', type=int, default=20)
     parser.add_argument('--replay-relations', action='store_true',
                         help='优先核对关系及其端点，并沿用原文和断点补核授权范围内的历史关系')
+    parser.add_argument('--relations-only', action='store_true', help='指定单个批次为其历史候选补充已核对关系')
+    parser.add_argument('--relation-review', type=Path, help='只处理已核对的关系清单，沿用其中的发布本体和源版本')
     parser.add_argument('--extraction-plan', type=Path, action='append', default=[],
                         help='持续核对时，显式指定由跑批脚本提交的计划文件')
     parser.add_argument('--historical-batch', action='append', default=[],
@@ -198,6 +222,8 @@ def main():
     args = parser.parse_args()
     if args.replay_relations and not args.follow_state:
         parser.error('--replay-relations 需要 --follow-state')
+    if args.follow_state and (args.relations_only or args.relation_review):
+        parser.error('--relations-only 和 --relation-review 用于明确指定的单个批次')
     if args.follow_state:
         if not args.apply or args.poll_seconds < 1 or not (args.extraction_plan or args.historical_batch):
             parser.error('--follow-state 需要 --apply、正数轮询间隔及明确的计划或历史批次范围')
@@ -206,7 +232,9 @@ def main():
                        historical_batches=args.historical_batch, replay_relations=args.replay_relations)
         return
     result = confirm_local_batch(args.project, args.batch, apply=args.apply,
-                                 include_attributes=not args.exclude_attributes)
+                                 include_attributes=not args.exclude_attributes,
+                                 relations_only=args.relations_only or bool(args.relation_review),
+                                 relation_review=args.relation_review)
     print(json.dumps({'dry_run': not args.apply, **result}, ensure_ascii=False))
 
 

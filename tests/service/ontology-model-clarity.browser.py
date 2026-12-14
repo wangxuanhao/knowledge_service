@@ -112,7 +112,7 @@ def check_relations(page, width):
 
 
 def check_canvas_link(page, width):
-    button = page.get_by_role('button', name='新增关联关系', exact=True)
+    button = page.get_by_role('button', name='新增约束关系', exact=True)
     parent_button = page.get_by_role('button', name='新增继承关系', exact=True)
     button.scroll_into_view_if_needed()
     stage = page.locator('.om-canvas-stage')
@@ -121,7 +121,7 @@ def check_canvas_link(page, width):
       OntologyModel.setInspector(false);
       const cy=OntologyCanvas.__cy(), rect=cy.container().getBoundingClientRect();
       const hit=[...document.querySelectorAll('.om-canvas-bar button')]
-        .find(button=>button.textContent==='新增关联关系').getBoundingClientRect();
+        .find(button=>button.textContent==='新增约束关系').getBoundingClientRect();
       cy.stop(true,false);cy.zoom(1);cy.pan({x:0,y:0});
       for(const [id, x, y] of [['urn:person',.31,.25],['urn:org',.71,.42],
         ['urn:thing',.18,-.4],['urn:staff',.35,-.4]])
@@ -140,7 +140,7 @@ def check_canvas_link(page, width):
     }"""
     rest = parent_button.evaluate(style)
     toolbar = stage.locator('.om-canvas-bar')
-    for label in ['新增关联关系', '适应画布', '重新布局']:
+    for label in ['新增约束关系', '适应画布', '重新布局']:
         measured = toolbar.get_by_role('button', name=label, exact=True).evaluate(style)
         assert measured == rest, (label, rest, measured)
     assert rest['height'] >= 34
@@ -153,7 +153,7 @@ def check_canvas_link(page, width):
     assert page.evaluate(camera) == before, 'launching relation creation must preserve the canvas view'
 
     confirm = stage.locator('.om-canvas-confirm')
-    assert confirm.is_visible() and '点选起点' in confirm.inner_text()
+    assert confirm.is_visible() and '点选主体类' in confirm.inner_text()
     box = confirm.bounding_box()
     assert box['y'] + box['height'] <= toolbar.bounding_box()['y']
     assert int(confirm.locator('h3').evaluate('e=>parseFloat(getComputedStyle(e).fontSize)')) >= 16
@@ -164,14 +164,14 @@ def check_canvas_link(page, width):
         page.mouse.click(box['x'] + pos['x'], box['y'] + pos['y'])
 
     tap('urn:person')
-    assert '人员' in confirm.inner_text() and '点选终点' in confirm.inner_text()
+    assert '人员' in confirm.inner_text() and '点选客体类' in confirm.inner_text()
     assert page.evaluate("OntologyCanvas.__cy().nodes('.is-focus').map(n=>n.id())") == ['urn:person']
     tap('urn:org')
     assert '组织' in confirm.inner_text()
     assert set(page.evaluate("OntologyCanvas.__cy().nodes('.is-focus').map(n=>n.id())")) == {'urn:person','urn:org'}
     assert page.evaluate(camera) == before
     assert page.evaluate('OntologyModel.S.selected') is None
-    field = confirm.get_by_role('textbox', name='关系名')
+    field = confirm.get_by_role('textbox', name='约束关系名')
     assert field.bounding_box()['height'] >= 40
     assert field.evaluate('e=>parseFloat(getComputedStyle(e).fontSize)') >= 14
     assert confirm.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
@@ -180,7 +180,7 @@ def check_canvas_link(page, width):
     page.evaluate('() => {writes.length=0; OntologyModel.createTerm=async spec=>writes.push(spec);}')
     OUTPUT.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(OUTPUT / f'new-relation-{width}.png'))
-    confirm.get_by_role('button', name='确认建关系', exact=True).click()
+    confirm.get_by_role('button', name='确认新增约束关系', exact=True).click()
     writes = page.evaluate('writes')
     assert writes == [{
         'kind':'relation', 'label':'隶属于', 'label_zh':'隶属于',

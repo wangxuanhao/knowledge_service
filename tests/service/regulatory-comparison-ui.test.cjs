@@ -36,7 +36,7 @@ test('the library opens project sync and confirmed links can be revoked with a r
   await entry.click();
   const click=text=>host.querySelectorAll('button').find(node=>node.textContent===text).click();
   await click('一键发现映射候选');
-  assert.match(host.textContent,/等待检索索引/);
+  assert.match(host.textContent,/等待本次资料的检索索引/);
   status='synced';await poll();
   assert.match(host.textContent,/确认关联/);
   await click('一键发现映射候选');
@@ -47,6 +47,32 @@ test('the library opens project sync and confirmed links can be revoked with a r
   await click('确认撤销');
   assert.equal(revoke.reason,'选错了规则片段');
   assert.match(host.textContent,/此状态下暂无对照记录/);
+});
+
+test('new material waits for the discovery button to be clicked again',async()=>{
+  const {context,document}=setup();await settle();
+  const host=document.createElement('div');document.body.append(host);
+  let status='synced',poll,submissions=0;
+  context.setTimeout=callback=>{poll=callback;return 1;};
+  context.clearTimeout=()=>{};
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync')){
+      if(body){submissions+=1;status='queued';}
+      return {status,created_candidates:1};
+    }
+    if(url.includes('/reviews?'))return {items:[],next_offset:null};
+    throw Error(url);
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  status='awaiting_request';
+  await poll();
+  assert.match(host.textContent,/新增或换版资料.*再次点击/);
+  assert.equal(submissions,0);
+  const button=host.querySelectorAll('button').find(node=>node.textContent==='一键发现映射候选');
+  assert.equal(button.disabled,false);
+  await button.click();
+  assert.equal(submissions,1);
 });
 
 test('pending pairs advance locally after review and can be narrowed to the same regulation',async()=>{

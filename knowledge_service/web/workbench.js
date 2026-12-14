@@ -34,26 +34,16 @@ async function scopedRead(path,extra={}, {inheritScope=true}={}){
   if(p!==current||epoch!==wb.epoch||(ticket&&!window.WorkspaceContext.accepts(ticket,current,page)))throw Error('项目已切换，旧响应已忽略');
   return result;
 }
-function discoveryHintHost(canvasId){const canvas=$(canvasId);if(!canvas||!canvas.parentNode)return null;let host=$(canvasId+'-discovery-hint');if(!host){host=document.createElement('div');host.id=canvasId+'-discovery-hint';host.className='discovery-hint';host.hidden=true;canvas.parentNode.insertBefore(host,canvas.parentNode.firstChild);}return host;}
 async function renderDiscoveryHint(){
-  const visible=id=>{const page=document.getElementById(id);return !!page&&!page.classList.contains('hidden');};
-  const canvases=[];
-  if(visible('tab-search')||visible('tab-graph'))canvases.push('graph-canvas');
-  if(visible('tab-mindmap'))canvases.push('mindmap-canvas');
+  const host=$('mindmap-canvas-discovery-hint'),page=$('tab-mindmap');
+  if(!host)return;
   const mode=$('project').selectedOptions?.[0]?.dataset?.ontologyMode;
-  if(!current||mode!=='discovery'||!canvases.length){
-    for(const id of ['graph-canvas','mindmap-canvas']){const host=$(id+'-discovery-hint');if(host)host.hidden=true;}
-    return;
-  }
-  // Opening a graph should not trigger a project-wide candidate summary.
-  for(const id of canvases){
-    const host=discoveryHintHost(id);if(!host)continue;
-    host.hidden=false;
-    host.innerHTML='<button type="button" data-goto-discovery>前往本体建模层</button>';
-    host.querySelector('[data-goto-discovery]').onclick=()=>showTab('ontology-model');
-  }
+  host.hidden=!current||mode!=='discovery'||!page||page.classList.contains('hidden');
+  if(host.hidden)return;
+  host.innerHTML='<button type="button" data-goto-discovery>前往本体建模层</button>';
+  host.querySelector('[data-goto-discovery]').onclick=()=>showTab('ontology-model');
 }
-for(const tab of ['graph','search','mindmap'])document.querySelector(`[data-tab="${tab}"]`)?.addEventListener('click',()=>renderDiscoveryHint().catch(()=>{}));
+document.querySelector('[data-tab="mindmap"]')?.addEventListener('click',()=>renderDiscoveryHint().catch(()=>{}));
 let snapshotGeneration=0,snapshotRequest=0,snapshotRenderedRequest=0;
 let snapshotRows=[];
 function snapshotViewVisible(){

@@ -51,7 +51,7 @@ class RecordingDatabase:
         self.commits = 0
         self.rollbacks = 0
 
-    def execute(self, statement):
+    def execute(self, statement, params=()):
         self.statements.append(statement)
         if statement.startswith('BEGIN'):
             self.in_transaction = True
@@ -112,7 +112,7 @@ def test_formal_write_transaction_maps_retryable_database_conflicts(
     repository._transaction_state = local()
 
     with pytest.raises(FormalWriteConflict) as caught:
-        with repository._formal_write_transaction():
+        with repository._formal_write_transaction('project-1'):
             raise database_error
 
     assert caught.value.code == 'stale_snapshot'
@@ -120,21 +120,21 @@ def test_formal_write_transaction_maps_retryable_database_conflicts(
     assert repository._db.rollbacks == 1
 
 
-def test_shared_project_write_lock_has_one_deterministic_order():
+def test_formal_write_waits_for_project_before_opening_repeatable_snapshot():
     repository = object.__new__(Repository)
+    repository._lock = RLock()
     repository._db = RecordingDatabase()
+    repository._transaction_state = local()
 
-    repository._lock_project_write_tables()
+    with repository._formal_write_transaction('project-1'):
+        pass
 
-    statement = repository._db.statements[0]
-    assert 'SHARE ROW EXCLUSIVE' in statement
-    expected_order = [
-        'projects', 'ontologies', 'record_versions', 'assertions',
-        'assertion_events', 'record_version_assertions', 'fact_keys',
-        'resolution_reviews', 'merge_operations',
+    assert repository._db.statements == [
+        'SELECT pg_advisory_lock(hashtextextended(?,0))',
+        'BEGIN ISOLATION LEVEL REPEATABLE READ',
+        'SELECT pg_advisory_unlock(hashtextextended(?,0))',
     ]
-    assert [statement.index(table) for table in expected_order] == sorted(
-        statement.index(table) for table in expected_order)
+    assert repository._db.commits == 1
 
 
 def _record(record_id, subject_id):
@@ -179,7 +179,8 @@ class ExecutionGuard:
         self.writes = 0
 
     @contextmanager
-    def _formal_write_transaction(self):
+    def _formal_write_transaction(self, project_id):
+        assert project_id == self.snapshot['project_id']
         yield
 
     def _formal_write_snapshot_data(self, project_id):

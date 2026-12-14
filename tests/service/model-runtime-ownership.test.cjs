@@ -176,28 +176,24 @@ function hintFixture(){
   const nodes=new Map(),get=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id);};
   for(const id of ['tab-search','tab-graph','tab-mindmap'])get(id).className='hidden';
   get('project').selectedOptions=[{dataset:{ontologyMode:'discovery'}}];
-  for(const id of ['graph-canvas','mindmap-canvas'])get(id).parentNode={insertBefore(node){nodes.set(node.id,node);}};
-  const calls=[],gates=[],context={current:'p',$:id=>id.endsWith('-discovery-hint')?nodes.get(id)||null:get(id),window:{},wb:{epoch:0},endpoint:suffix=>'/'+context.current+suffix,
-    document:{getElementById:get,createElement(){const node=element();node.querySelector=()=>element();return node;}},
-    api:url=>{calls.push(url);const gate=deferred();gates.push(gate);return gate.promise;}};
+  const host=get('mindmap-canvas-discovery-hint');host.hidden=true;host.querySelector=()=>element();
+  const calls=[],context={current:'p',$:id=>nodes.get(id)||null,api:async url=>{calls.push(url);}};
   vm.createContext(context);const code=source('workbench.js');
-  vm.runInContext(code.slice(code.indexOf('function discoveryHintHost('),code.indexOf("for(const tab of ['graph'")),context);
-  return {context,get,calls,gates};
+  vm.runInContext(code.slice(code.indexOf('async function renderDiscoveryHint('),code.indexOf("document.querySelector('[data-tab=\"mindmap\"]')")),context);
+  return {context,get,calls};
 }
-test('the graph opens the candidate review entry without fetching a project summary',async()=>{
-  const f=hintFixture(),hidden=f.context.renderDiscoveryHint(),hiddenReads=f.calls.length;
-  f.gates.forEach(gate=>gate.resolve({}));await hidden;assert.equal(hiddenReads,0);
-  f.get('tab-search').className='';const loading=f.context.renderDiscoveryHint();
-  f.gates.forEach(gate=>gate.resolve({unpublished_candidate_count:2}));await loading;
+test('the graph has no candidate review shortcut and does not fetch a project summary',async()=>{
+  const f=hintFixture();f.get('tab-search').className='';
+  await f.context.renderDiscoveryHint();
+  assert.equal(f.get('mindmap-canvas-discovery-hint').hidden,true);
   assert.deepEqual(f.calls,[]);
-  assert.equal(f.get('graph-canvas-discovery-hint').hidden,false);
-  assert.match(f.get('graph-canvas-discovery-hint').innerHTML,/data-goto-discovery/);
+  assert.equal(f.context.$('graph-canvas-discovery-hint'),null);
 });
 test('the mindmap keeps the candidate review entry scoped to discovery projects',async()=>{
   const f=hintFixture();f.get('tab-mindmap').className='';
-  const loading=f.context.renderDiscoveryHint();
-  f.gates.forEach(gate=>gate.resolve({unpublished_candidate_count:2}));await loading;
+  await f.context.renderDiscoveryHint();
   assert.equal(f.get('mindmap-canvas-discovery-hint').hidden,false);
+  assert.match(f.get('mindmap-canvas-discovery-hint').innerHTML,/data-goto-discovery/);
   f.get('project').selectedOptions=[{dataset:{ontologyMode:'ontology'}}];
   await f.context.renderDiscoveryHint();
   assert.equal(f.get('mindmap-canvas-discovery-hint').hidden,true);

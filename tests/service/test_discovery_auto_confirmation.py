@@ -1,6 +1,9 @@
 from collections import Counter
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 
 from knowledge_service.services.discovery_auto_confirmation import select_confirmable
 
@@ -17,6 +20,189 @@ class PublishedTerms:
         if candidate['proposed_type'] == '待定义':
             return None
         return {'target_iri': 'urn:test:' + candidate['proposed_type']}
+
+
+def test_archived_platform_rule_can_cite_named_agreements_and_audiences():
+    from knowledge_service.services.discovery_auto_confirmation import _source_bound_relation
+
+    title = '【已失效】《商家货款结算日期细则》（20260117版本于20260323失效）'
+    subject = {'text': '商家货款结算日期细则'}
+    source = {'metadata': {'title': title, 'material_category': 'platform_rule'}}
+    rule = {'proposed_type': '适用对象', 'document_title': title}
+    assert _source_bound_relation(rule, subject, {'text': '全球购商家'},
+                                  '本细则适用于小店商家、即时零售商家及全球购商家。', source) == '适用对象'
+    assert _source_bound_relation(rule, {'text': '其他结算细则'}, {'text': '全球购商家'},
+                                  '本细则适用于小店商家、即时零售商家及全球购商家。', source) is None
+    citation = {'proposed_type': '依据', 'document_title': title}
+    assert _source_bound_relation(citation, subject, {'text': '电子商务开放平台店铺服务协议'},
+                                  '根据《电子商务开放平台店铺服务协议》之规定 ，特制定《商家货款结算日期细则》。',
+                                  source) == '依据'
+    assert _source_bound_relation(citation, subject, {'text': '电子商务开放平台店铺服务协议'},
+                                  '本细则不依据《电子商务开放平台店铺服务协议》制定。', source) is None
+
+
+def test_category_path_supports_each_direct_edge_in_order():
+    from knowledge_service.services.discovery_auto_confirmation import _source_bound_relation
+
+    candidate = {'proposed_type': '包含子类目'}
+    quote = '海鲜水产 >> 海鲜水产卡券/礼盒 >> 大闸蟹卡券'
+    source = {'metadata': {'material_category': 'platform_rule'}}
+    parent, child = {'text': '海鲜水产卡券/礼盒'}, {'text': '大闸蟹卡券'}
+    assert _source_bound_relation(candidate, parent, child, quote, source) == '包含'
+    assert _source_bound_relation(candidate, child, parent, quote, source) is None
+    assert _source_bound_relation(candidate, {'text': '海鲜水产'}, child, quote, source) is None
+    assert _source_bound_relation(candidate, parent, child, '示例：' + quote, source) is None
+
+
+def test_standard_citations_use_the_section_and_exact_standard_version():
+    from knowledge_service.services.discovery_auto_confirmation import _source_bound_relation
+
+    title = '移动终端设备产品品质抽检检验要求'
+    quote = 'GB 4943.1-2011 信息技术设备安全要求'
+    text = (
+        '# 移动终端设备产品品质抽检检验要求\n\n'
+        '第一条【适用范围】\n本标准适用于移动终端设备。\n\n'
+        '第二条【检验依据】\n凡是标注日期的文件使用列明版本。\n' + quote
+        + '\n\n第三条【检验项目】\n' + quote
+    )
+    doc = {'text': text, 'metadata': {'title': title, 'material_category': 'platform_rule'}}
+    row = {'proposed_type': '检验依据', 'document_title': title, 'assertion_start_char': text.index(quote)}
+    subject, standard = {'text': '移动终端设备'}, {'text': 'GB 4943.1-2011'}
+    assert _source_bound_relation(row, subject, standard, quote, doc) == '依据'
+    assert _source_bound_relation(row, subject, {'text': 'GB 4943.1'}, quote, doc) is None
+    assert _source_bound_relation(row, subject, {'text': 'GB 4943.1-2012'}, quote, doc) is None
+    assert _source_bound_relation(row, {'text': '其他设备'}, standard, quote, doc) is None
+    assert _source_bound_relation({**row, 'assertion_start_char': text.rindex(quote)},
+                                  subject, standard, quote, doc) is None
+    proposal = {**doc, 'metadata': {**doc['metadata'], 'title': '关于修订《' + title + '》的意见征集通知'}}
+    assert _source_bound_relation(row, subject, standard, quote, proposal) is None
+
+
+def test_applicability_uses_a_phrase_or_list_in_the_scope_section():
+    from knowledge_service.services.discovery_auto_confirmation import _source_bound_relation
+
+    title = '商家结算细则'
+    subject, party = {'text': title}, {'text': '全球购商家', 'proposed_type': '经营者'}
+    row = {'proposed_type': '适用于', 'document_title': title}
+    doc = {'metadata': {'title': title, 'material_category': 'platform_rule'}}
+    assert _source_bound_relation(row, subject, party, '本细则适用于小店商家及全球购商家。', doc) == '适用对象'
+    quote = '| 全球购商家 |'
+    text = f'# {title}\n\n### 第一章：适用对象\n\n| 店铺经营者 |\n| --- |\n{quote}\n\n## 其他\n{quote}'
+    doc['text'] = text
+    row = {**row, 'assertion_start_char': text.index(quote)}
+    assert _source_bound_relation(row, subject, party, quote, doc) == '适用对象'
+    assert _source_bound_relation({**row, 'assertion_start_char': text.rindex(quote)},
+                                  subject, party, quote, doc) is None
+    assert _source_bound_relation(row, subject, party, '本细则不适用于全球购商家。', doc) is None
+    assert _source_bound_relation(row, subject, {'text': '全球购'}, quote, doc) is None
+    categories = '本文件适用于一级类目【生鲜】、【速食/干货】及其他符合该分类的商品。'
+    assert _source_bound_relation(row, subject, {'text': '速食/干货'}, categories, doc) == '适用类目'
+    assert _source_bound_relation(row, subject, {'text': '干货'}, categories, doc) is None
+    doc['metadata']['title'] = '关于废止《商家结算细则》的公示通知'
+    assert _source_bound_relation(row, subject, party, quote, doc) is None
+
+
+def test_context_review_can_confirm_a_paraphrased_relationship_in_its_frozen_source():
+    from knowledge_service.services.discovery_term_groups import PublishedTermIndex
+
+    terms = PublishedTermIndex('''
+        @prefix : <urn:test:> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :rule a owl:Class ; rdfs:label "规则文档" .
+        :party a owl:Class ; rdfs:label "经营者" .
+        :applies a owl:ObjectProperty ; rdfs:label "适用对象" .
+    ''')
+    rows = [
+        item('rule', 'entity', '结算细则', proposed_type='规则文档'),
+        item('party', 'entity', '全球购商家', proposed_type='经营者'),
+        item('edge', 'relation', '涉及商家', quote='全球购商家须遵守本细则。',
+             subject_id='rule', object_id='party', assertion_document_version_id='frozen'),
+    ]
+    verified = {r['id']: r['evidence'] for r in rows}
+    decision = {'document_version_id': 'frozen', 'subject_id': 'rule',
+                'object_id': 'party', 'relation_iri': 'urn:test:applies'}
+    assert 'edge' not in select_confirmable(rows, verified, terms)[0]
+    assert select_confirmable(rows, verified, terms, reviewed_relations={'edge': decision})[0]['edge'] == 'urn:test:applies'
+    for changed in ({'document_version_id': 'other'}, {'object_id': 'rule'}, {'relation_iri': 'urn:test:party'}):
+        selected, held = select_confirmable(rows, verified, terms, reviewed_relations={'edge': {**decision, **changed}})
+        assert 'edge' not in selected and held['edge'] == 'stale_relation_review'
+    selected, held = select_confirmable(rows, {k: v for k, v in verified.items() if k != 'edge'}, terms,
+                                        reviewed_relations={'edge': decision})
+    assert 'edge' not in selected and held['edge'] == 'unverified_source'
+
+
+def test_reviewed_direction_maps_an_inverse_label_without_editing_the_source_candidate():
+    from knowledge_service.services.discovery_auto_confirmation import _reviewed_direction
+
+    original = {'id': 'edge', 'kind': 'relation', 'subject_id': 'party', 'object_id': 'rule',
+                'subject': '全球购商家', 'object': '售后预留金实施细则', 'evidence': '本规则适用于全球购平台商家。'}
+    projected = _reviewed_direction(original, {'reverse': True})
+    assert (projected['subject_id'], projected['object_id']) == ('rule', 'party')
+    assert (projected['subject'], projected['object']) == ('售后预留金实施细则', '全球购商家')
+    assert projected['evidence'] == original['evidence']
+    assert original['subject_id'] == 'party'
+
+
+def test_reviewed_historical_edges_reuse_existing_nodes_without_rebinding_the_mention():
+    from knowledge_service.services.discovery_auto_confirmation import _merge_records
+    from knowledge_service.services.ontology import Ontology
+
+    ontology = Ontology('''
+        @prefix : <urn:test:> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        :rule a owl:Class .
+        :party a owl:Class .
+        :applies a owl:ObjectProperty .
+    ''')
+    archive = {'id': 'archived', 'kind': 'entity', 'text': '结算细则', 'type': 'urn:test:rule',
+               'valid_until': '2026-03-23T00:00:00Z',
+               'metadata': {'discovery_candidate_ids': ['rule-candidate']}}
+    current = {**archive, 'id': 'current', 'valid_until': None, 'metadata': {}}
+    entity = {'id': 'party', 'kind': 'entity', 'text': '全球购商家', 'type': 'urn:test:party',
+              'metadata': {'discovery_candidate_ids': ['accepted-mention']}}
+    mention = {**entity, 'id': 'proposed', 'valid_until': archive['valid_until'],
+               'metadata': {'discovery_candidate_ids': ['pending-mention']}}
+    edge = {'id': 'edge', 'kind': 'relation', 'type': 'urn:test:applies',
+            'subject_id': 'archived', 'object_id': 'proposed'}
+    decisions = {'pending-mention': 'party'}
+    records = [archive, mention, edge]
+    assert not _merge_records(records, [current, entity], ontology)
+    obtained = {r['id']: r for r in _merge_records(
+        records, [current, entity], ontology, reviewed_endpoints=decisions, archived_entities={'rule-candidate'})}
+    assert obtained['edge']['subject_id'] == 'archived'
+    assert obtained['edge']['object_id'] == 'party'
+    assert obtained['party']['metadata']['discovery_candidate_ids'] == ['accepted-mention']
+    incompatible = {**entity, 'valid_from': '2026-04-01T00:00:00Z'}
+    assert 'edge' not in {r['id'] for r in _merge_records(
+        records, [current, incompatible], ontology, reviewed_endpoints=decisions, archived_entities={'rule-candidate'})}
+
+
+def test_relation_replay_reuses_a_unique_endpoint_covering_the_source_period():
+    from knowledge_service.services.discovery_auto_confirmation import _merge_records
+    from knowledge_service.services.ontology import Ontology
+
+    ontology = Ontology('''
+        @prefix : <urn:test:> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        :rule a owl:Class . :standard a owl:Class . :basis a owl:ObjectProperty .
+    ''')
+    rule = {'id': 'rule', 'kind': 'entity', 'text': '抽检规范', 'type': 'urn:test:rule',
+            'metadata': {'discovery_candidate_ids': ['rule-candidate']}}
+    formal = {'id': 'standard', 'kind': 'entity', 'text': 'GB 1234-2020', 'type': 'urn:test:standard',
+              'metadata': {'discovery_candidate_ids': ['formal-source']}}
+    mention = {**formal, 'id': 'mention', 'valid_from': '2024-01-01T00:00:00Z',
+               'valid_until': '2025-01-01T00:00:00Z', 'metadata': {'discovery_candidate_ids': ['local-source']}}
+    edge = {'id': 'edge', 'kind': 'relation', 'type': 'urn:test:basis',
+            'subject_id': 'rule', 'object_id': 'mention'}
+    records = [rule, mention, edge]
+    merged = {r['id']: r for r in _merge_records(records, [formal], ontology, allow_covering_reference=True)}
+    assert merged['edge']['object_id'] == 'standard'
+    assert merged['standard']['metadata']['discovery_candidate_ids'] == ['formal-source']
+    for records_with_conflict in ([formal, {**formal, 'id': 'second'}],
+                                  [{**formal, 'valid_from': '2024-07-01T00:00:00Z'}]):
+        assert 'edge' not in {r['id'] for r in _merge_records(
+            records, records_with_conflict, ontology, allow_covering_reference=True)}
 
 
 def test_batch_can_review_with_a_published_addition_without_changing_its_snapshot(monkeypatch):
@@ -66,10 +252,14 @@ def test_review_defers_one_conflicting_source_and_confirms_the_next(monkeypatch)
         'status': 'running', 'settings': {'extraction_mode': 'discovery'},
         'counts': {'succeeded': 2}},
         discovery_confirmation_sources=lambda *a: sources)
+
+    def reject_locked_planning(*_):
+        raise AssertionError('candidate planning must use a read snapshot on every retry')
+
     repo = SimpleNamespace(ingest_batches=store,
                            get_ontology=lambda *_: {'id': 'release', 'turtle': ''},
                            current_ontology_id=lambda *_: 'release',
-                           read_snapshot=nullcontext, _formal_write_transaction=nullcontext)
+                           read_snapshot=nullcontext, _formal_write_transaction=reject_locked_planning)
     monkeypatch.setattr(confirmation, 'read_term_bindings', lambda *_: {})
     monkeypatch.setattr(confirmation, 'sleep', lambda *_: None)
     monkeypatch.setattr(confirmation, '_plan_source',
@@ -391,10 +581,13 @@ def test_page_discovery_completion_does_not_queue_confirmation(tmp_path):
     assert repo.list_artifacts('job', project) == []
 
 
-def test_completed_source_confirms_edges_and_reuses_names_without_republishing(tmp_path):
+@pytest.mark.parametrize('group_sources', [False, True])
+def test_completed_source_confirms_edges_and_reuses_names_without_republishing(tmp_path, group_sources):
     from knowledge_service.repository import Repository
+    from knowledge_service.repository.core import FormalWriteConflict
     from knowledge_service.repository.page_reads import PageReads
     from knowledge_service.services.discovery_auto_confirmation import confirm_batch_discovery
+    from knowledge_service.services.formal_writes import FormalFactWriter
     from ontology_seed import seed_ontology
 
     with_repo = Repository(tmp_path / 'auto-confirm.sqlite')
@@ -451,19 +644,50 @@ def test_completed_source_confirms_edges_and_reuses_names_without_republishing(t
 
         def write_with_unrelated_candidate(plan):
             assert set(plan['discovery_assertion_ids']) == {'platform', 'mention', 'rule', 'edge'}
+            assert set(plan['dependencies']['assertion_fingerprints']) == {
+                'assertions', 'events', 'version_mappings'}
             with_repo.create_assertion(project, {'id': 'unrelated', 'kind': 'entity',
                 'document_id': did, 'document_version_id': frozen['version_id'], 'chunk_id': 'chunk',
                 'start_char': 0, 'end_char': 2, 'quote': '京东', 'payload': {}, 'actor': 'extractor'})
-            return execute(plan)
+            with patch.object(with_repo._assertions, 'export',
+                              side_effect=AssertionError('commit must not reload assertion payloads')):
+                for table, column, ident in (('assertions', 'quote', 'id'),
+                                               ('assertion_events', 'reason', 'assertion_id')):
+                    where = f"project_id=? AND {ident}='platform'"
+                    original = with_repo._db.execute(f'SELECT {column} FROM {table} WHERE {where}',
+                                                     (project,)).fetchone()[column]
+                    update = f'UPDATE {table} SET {column}=? WHERE {where}'
+                    with_repo._db.execute(update, ('并发更正', project))
+                    try:
+                        with pytest.raises(FormalWriteConflict, match='正式写入依赖已变更'):
+                            execute(plan)
+                    finally:
+                        with_repo._db.execute(update, (original, project))
+                return execute(plan)
 
         with_repo.execute_formal_write = write_with_unrelated_candidate
-        report = confirm_batch_discovery(with_repo, project, batch_id, group_sources=True)
+        report = confirm_batch_discovery(with_repo, project, batch_id, group_sources=group_sources)
         assert report['confirmed'] == 4
         assert report['review_reasons'] == {'unclear_relation_evidence': 1}
         nodes = with_repo.current_records(project, kinds=['entity'])
         edges = with_repo.current_records(project, kinds=['relation'])
         assert len(nodes) == 2 and len(edges) == 1
         assert with_repo.get_assertion(project, 'wrong-edge')['status'] == 'pending'
+        snapshot = with_repo.discovery_write_snapshot(project, [did, 'chunk'], assertion_ids=['edge'])
+        unchanged = FormalFactWriter(with_repo).prepare(
+            'adopt_discovery', project, [], {}, {}, snapshot=snapshot)
+        assert snapshot['record_version_assertions']
+        with_repo._db.execute("""UPDATE record_version_assertions SET created_at=created_at + interval '1 second'
+                                   WHERE project_id=? AND assertion_id='edge'""", (project,))
+        with pytest.raises(FormalWriteConflict, match='正式写入依赖已变更'):
+            execute(unchanged)
+        with with_repo.read_snapshot():
+            _, history = with_repo._assertions.export(project)
+            _, relevant = with_repo._assertions.export(project, adoption_ids=['wrong-edge'])
+        accepted = [row for row in history if row['to_status'] == 'accepted']
+        assert len(accepted) == 4
+        assert [row for row in relevant if row['to_status'] == 'accepted'] == accepted
+        assert {row['assertion_id'] for row in relevant if row['to_status'] == 'pending'} == {'wrong-edge'}
         eligible = store.discovery_bound_relation_replays(project, [run['id']], [batch_id])
         assert [(row['run_id'], row['batch_id']) for row in eligible] == [(run['id'], batch_id)]
         assert store.discovery_bound_relation_replays(project, [run['id']], ['other-batch']) == []

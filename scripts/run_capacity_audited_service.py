@@ -283,7 +283,7 @@ def install_instrumentation(app, recorder):
         (Repository, '_formal_write_snapshot_locked', 'repo.snapshot_locked'),
         (Repository, '_reserve_record_operation', 'repo.reserve_operation'),
         (Repository, 'execute_formal_write', 'repo.execute_formal_write'),
-        (Repository, '_lock_project_write_tables', 'repo.table_lock'),
+        (Repository, '_lock_project_write', 'repo.project_write_lock'),
         (Repository, 'current_records', 'repo.current_records'),
         (Repository, 'history', 'repo.record_history'),
         (FormalFactWriter, 'prepare', 'formal.prepare'),

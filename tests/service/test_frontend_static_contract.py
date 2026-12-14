@@ -445,7 +445,7 @@ def test_canvas_draws_the_draft_so_edits_are_visible_and_editable_after_publish(
 
 def test_canvas_stats_separate_relation_types_from_drawn_edges():
     """本体中的关系类型总数和画布上的实际连线数可以不同。"""
-    assert '关系类型 ${relTotal} · 关系线 ${rel}' in read('ontology-model-canvas.js')
+    assert '关系类型 ${relTotal} · 约束线 ${rel}' in read('ontology-model-canvas.js')
 
 
 def test_ontology_model_shows_discovery_guide_when_not_yet_published():

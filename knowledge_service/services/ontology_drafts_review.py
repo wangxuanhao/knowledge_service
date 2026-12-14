@@ -541,6 +541,7 @@ class DraftReviewPublishMixin:
             # 不需要逐条写理由。阻断项、高风险项、以及草案带警告时的全部变更都不在内
             # —— 人工判断仍然只能人工做，批量通道只负责把重复劳动去掉。
             'auto_approvable': (not blocked) and not requires_reason,
+            'batch_approvable_without_reason': not (blocked or warning_codes or operation_warnings),
             'impact': operation.get('impact') or {},
             'warnings': operation_warnings,
             'errors': operation_errors,
@@ -725,33 +726,26 @@ class DraftReviewPublishMixin:
     # 批量裁决以当前草案修订和审核条件为准，避免用旧页面上的分组批准后来修改的操作。
     def batch_approve(self, project_id, draft_id, expected_revision,
                       expected_ontology_id, validation_fingerprint,
-                      acknowledged_warning_codes, actor, *, receipt=False):
-        """一键审核：把「可批准且不需要写理由」的变更一次事务全部批准。
-
-        这是给审核人减负的通道，不是绕过审核：
-
-        * 集合由**服务端**自己的 ``review_plan`` 决定（``auto_approvable``），
-          前端只表达"我要一键批准"这个意图，不参与挑选；
-        * 阻断项、高风险项、以及草案带警告时的所有变更**永不进入**这个集合
-          —— 它们必须逐条人工处理，理由也必须由人写；
-        * 整批写入，任何一条失效（修订号/指纹/基线变化）都整批拒绝，
-          不会出现"批了一半"的中间态；
-        * 返回里附上未被批准的条数与原因分布，UI 必须把它们显示出来。
-
-        ``acknowledged_warning_codes`` 仍然照常校验：草案带警告时集合本来就是空的，
-        所以走不到批量写入。
-        """
+                      acknowledged_warning_codes, actor, *, receipt=False,
+                      include_high_risk=False):
+        """按当前审查计划挑选待审变更，并在同一事务中批准。"""
         plan, draft, history_rows = self._review_plan_snapshot(
             project_id, draft_id, with_evidence=True)
         if receipt:
             self._assert_revision(draft, expected_revision)
+        eligibility = 'batch_approvable_without_reason' if include_high_risk else 'auto_approvable'
         target, skipped = [], []
         for item in plan['items']:
-            if item.get('decision') is None:
-                (target if item.get('auto_approvable') else skipped).append(item)
+            decision = item.get('decision')
+            if decision is None or (include_high_risk and decision['action'] == 'request_changes'):
+                (target if item[eligibility] else skipped).append(item)
         reasons = {}
         for item in skipped:
-            code = (item.get('reason_codes') or ['requires_review'])[0]
+            codes = item['reason_codes']
+            code = codes[0]
+            if include_high_risk and item['approvable']:
+                draft_warning = 'draft_warning_requires_acknowledgement'
+                code = draft_warning if draft_warning in codes else 'operation_warning'
             reasons[code] = reasons.get(code, 0) + 1
         summary = {
             'approved': len(target),
@@ -785,7 +779,7 @@ class DraftReviewPublishMixin:
             project_id, draft_id, expected_revision, expected_ontology_id,
             validation_fingerprint, decisions, acknowledged_warning_codes,
             actor, assisted_batch=True, review_history=(draft['revision'], history_rows),
-            receipt=receipt)
+            receipt=receipt, include_high_risk=include_high_risk)
         return {'approval' if receipt else 'draft': result, 'batch': summary}
 
     @staticmethod

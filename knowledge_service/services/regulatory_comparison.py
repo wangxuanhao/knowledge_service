@@ -141,7 +141,8 @@ class RegulatoryComparison:
         return {'candidate_count': len(candidates), 'complete': complete, 'match_id': match_id}
 
     def find_candidates(self, project, anchor, platform, requirement, side, documents, *,
-                        compatible_only=False, query_embedding=None, native_batch=None, retrieval_mode='hybrid'):
+                        compatible_only=False, query_embedding=None, native_batch=None, retrieval_mode='hybrid',
+                        watermark=None):
         reverse = side == 'rule'
         materials = REGULATORY_MATERIALS if reverse else PLATFORM_MATERIALS
         filters = _rankable_material_scope(documents, reverse)
@@ -162,7 +163,11 @@ class RegulatoryComparison:
         candidates = {row['version_id']: row for row in result['hits']
                       if row.get('kind') == 'chunk' and row.get('source_id')
                       and row['source_id'] != anchor['source_id'] and matches_filter(row, materials)}
-        return list(candidates.values()), result.get('complete', True)
+        complete = result.get('complete', True)
+        if not complete and watermark is not None and result.get('incomplete_reason') == 'index_catching_up':
+            applied = (result.get('index_coverage') or {}).get('applied_seq')
+            complete = type(applied) is int and applied >= watermark
+        return list(candidates.values()), complete
 
     def synchronized_anchor(self, project, version, side):
         try:
@@ -193,7 +198,8 @@ class RegulatoryComparison:
             LOG.warning('法规批量查询向量生成失败，将逐条编码 · %s', failure_location(exc))
             return {}
 
-    def synchronized_pairs(self, project, anchor, side, documents, embeddings, native_batch=None, *, cited_rows=None):
+    def synchronized_pairs(self, project, anchor, side, documents, embeddings, native_batch=None, *,
+                           cited_rows=None, watermark=None):
         if anchor is None:
             return []
         forward = side == 'regulation'
@@ -217,7 +223,8 @@ class RegulatoryComparison:
         def search(mode, query='', embedding=None):
             rows, complete = self.find_candidates(project, anchor, '', query, side, documents,
                                                   compatible_only=True, retrieval_mode=mode,
-                                                  query_embedding=embedding, native_batch=native_batch)
+                                                  query_embedding=embedding, native_batch=native_batch,
+                                                  watermark=watermark)
             if not complete:
                 raise RuntimeError('当前片段检索尚未完成，请在索引可用后重试。')
             return rows

@@ -1161,7 +1161,7 @@ class KnowledgeService:
             metadata['llm'] = current_llm().public_identity()
         document = dict(id=doc_id, kind='document', text=request['text'], metadata=metadata,
                         valid_from=request.get('valid_from'), valid_until=request.get('valid_until'))
-        with self.repository._formal_write_transaction() if checkpoint_context else nullcontext():
+        with self.repository._formal_write_transaction(project_id) if checkpoint_context else nullcontext():
             # The batch has a readable processing receipt. Keep it as the
             # evidence anchor when OCR and time resolution leave its content unchanged.
             if checkpoint_context and _same_processing_receipt(prior, document):
@@ -1584,7 +1584,7 @@ class KnowledgeService:
                         expected_versions.update({row['id']:0 for row in derived})
                     shacl_reviews=[]
                     try:
-                        with self.repository._formal_write_transaction():
+                        with self.repository._formal_write_transaction(project_id):
                             # 把新切片、退役切片、派生知识和资料完成回执放进同一写入。这样客户端重新处理后可以按一个已提交版本查看完整结果。
                             committed=self.write(project_id,[*chunk_records,*retired_chunks,*derived],
                                 completion=(document,receipt['version']),expected_versions=expected_versions,
@@ -1684,7 +1684,7 @@ class KnowledgeService:
                 if keep_parsed_chunks:
                     # A new upload already has a complete parsed source. Keep
                     # its independently usable text without publishing facts.
-                    with self.lock, self.repository._formal_write_transaction():
+                    with self.lock, self.repository._formal_write_transaction(project_id):
                         parsed_only = [{**chunk, 'metadata': {
                             **chunk['metadata'], 'retained_after_extraction_failure': True}}
                             for chunk in chunk_records]
@@ -1697,7 +1697,7 @@ class KnowledgeService:
                         request['_source_span_mapper']([saved[row['id']] for row in chunk_records])
                     self._drain_projections(project_id)
                 else:
-                    with self.repository._formal_write_transaction() if checkpoint_context else nullcontext():
+                    with self.repository._formal_write_transaction(project_id) if checkpoint_context else nullcontext():
                         self.repository._put_record_for_operation(
                             project_id, document, expected_version=receipt['version'],
                             operation=operation_context)

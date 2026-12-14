@@ -38,6 +38,7 @@ class Jobs:
         self.heartbeat_seconds=heartbeat_seconds
         self.executor=ThreadPoolExecutor(max_workers=workers,thread_name_prefix='knowledge-job')
         self.handlers = dict(handlers or {})
+        self.completion_handlers = {}
         self.owner = str(uuid4())
         self.stopped = threading.Event()
         self.workers = []
@@ -294,6 +295,14 @@ class Jobs:
                      'completed_at': utc_now()})
             self._publish(task['id'], 'completed', {'status': 'completed', 'progress': 100})
             LOG.info('后台任务完成 · 耗时=%.1f ms', (time.monotonic() - started) * 1000)
+            follow_up = self.completion_handlers.get(task['kind'])
+            if follow_up is not None and not self.stopped.is_set():
+                try:
+                    follow_up(task.get('project_id'), completed_job_id=task['id'])
+                except Exception as exc:
+                    # The result is already committed. A dispatch failure must
+                    # not turn it into a failed job.
+                    LOG.warning('后续任务排队失败 · %s', failure_location(exc))
         except Exception as exc:
             LOG.warning('后台任务失败 · 耗时=%.1f ms · %s',
                         (time.monotonic() - started) * 1000, failure_location(exc))

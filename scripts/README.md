@@ -40,9 +40,19 @@ python scripts/reprocess_library.py --project <项目ID> --state <状态文件.j
 
 在服务所在机器执行预览清单时，可以显式加 `--confirm-into-graph`，令脚本在每批抽取结束后确认明确的候选并保存回执。续跑时仍使用同一状态文件和该参数。单独核对既有批次可用 `python scripts/confirm_discovery_batch.py --project <项目ID> --batch <批次ID>`，加 `--exclude-attributes` 可只核对实体和关系，核对后加 `--apply` 写入。两种脚本均使用同一服务的数据库配置和当前已发布本体，页面提交的批次沿用人工审核流程。
 
+需要按“抽取结束 → 审核发布 → 下一批”串行执行时，使用 `--execute --review-and-publish`。该模式按原文和当前正式本体核对本批实体及关系，并保存审核进度。已有定义的事实可直接入图。证据、适用范围、有效期或端点存在歧义的候选保留待审。构建或审核阶段中断时，沿用同一状态文件和 `--review-and-publish` 续跑。即使启用了 `--continue-on-errors`，未结算的审核或发布仍会阻止下一批提交。
+
+有经复核的新定义时，将发布清单放到 `--review-directory` 指定的目录，以实际批次 ID 命名 `<批次ID>.json`。默认目录是将状态文件后缀替换为 `.reviews` 得到的同级目录。目录随执行检查点保存。清单包含 `project`、`batch` 和 `request`。`request` 使用本体发现 `add-selection` 的参数，包含本批实体和关系的 `candidate_ids`、`expected_ontology_id`、`create_new_draft: true`、预演返回的 `source_fingerprint`、`preview_fingerprint` 和经复核的 `selected_suggestion_fingerprints`。脚本填入幂等键，调用正常的新建草案、校验、提交审核、可批量批准项审核和发布接口。遇到警告、人工审核项或发布事实缺失时，批次保留在审核发布阶段。发布响应丢失时按已保存的请求号查回执。
+
 需要让抽取与核对分别运行时，抽取脚本使用 `--execute`，核对脚本使用 `--follow-state <核对状态文件.json> --apply --extraction-plan <抽取状态文件.json>`。多个计划可重复指定，也可用 `--historical-batch <批次ID>` 纳入明确授权的历史批次。核对以单份资料完成抽取为起点。写入冲突的资料稍后重试，其余资料继续核对。
 
 已有抽取结果需要补核关系时，在原持续核对命令上加 `--replay-relations` 并继续使用原状态文件。脚本按已授权批次复用固定原文和候选断言，记录历史关系回放进度，并在有关系通过时一并处理必要的实体端点。新资料的核对同时继续。
+
+单独给一个已完成批次补线时，用 `--batch <批次ID> --relations-only` 预览。上下文已复核的关系可加 `--relation-review <复核.json>`，核对结果后加 `--apply`。复跑同一个清单会跳过已接受的来源断言。
+
+历史补线识别固定原文中适用范围和检验依据等章节的明确条目。已有实体能唯一覆盖候选有效期且适用范围一致时，关系可引用该实体。候选的审核结果和图谱边仍通过正式写入流程保存。
+
+复核文件包含 `project`、`batch`、`ontology_id`，以及按候选关系 ID 索引的 `relations`。每项提供 `document_version_id`、原候选的 `subject_id`、`object_id` 和已发布的 `relation_iri`。采用反向表达可设置 `reverse: true`。已确认复用正式实体时，可提供对应原候选端点的 `subject_record_id`、`object_record_id`。脚本核对候选的固定来源、关系方向、端点类型和有效范围，并使用正式事实写入流程保存来源。
 
 自适应正文默认上限为 18,000。已知模型额度时，取窗口上限与可用输入预算 80% 的较小值。支持 Token 计数的 DSV4 新批次按模型 Token 规划长文，其他情况以 UTF-8 字节保守估算。识别出超限或截断时，将失败窗口缩至原来的约 80%，余下正文另行处理并保留续跑进度。
 

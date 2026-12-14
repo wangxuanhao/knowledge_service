@@ -59,21 +59,6 @@ def test_shared_mode_tools_and_panels_remain_usable(redesign_page, width):
         assert page.locator(tools).locator('..').get_attribute('class') == 'retrieval-camera-tools'
         assert page.locator('#graph-fullscreen').is_visible()
         assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth + 1')
-    if width <= 768:
-        page.evaluate('''() => {
-          const notice = document.getElementById('graph-canvas-discovery-hint');
-          notice.hidden = false;
-          notice.innerHTML = '<b>3</b> 项待核对候选 <button type="button">核对候选</button>';
-        }''')
-        summary = page.locator('.graph-discovery-notice > summary')
-        assert summary.is_visible()
-        assert summary.evaluate('''el => {
-          const r=el.getBoundingClientRect();
-          return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
-        }''')
-        summary.click()
-        assert page.locator('.graph-discovery-notice button').is_visible()
-        page.keyboard.press('Escape')
     page.click('#graph-settings')
     dialog = page.locator('#graph-settings-drawer')
     assert dialog.is_visible()

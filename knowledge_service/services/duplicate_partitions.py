@@ -197,7 +197,7 @@ class DuplicatePartitions:
 
     def confirm(self, project, key, assignments, expected_versions, fingerprint, actor):
         request_hash = digest([project, key, assignments, expected_versions])
-        with self.reads.review_transaction():
+        with self.reads.review_transaction(project):
             prior = self.reads.confirmed_receipt(project, fingerprint)
             if prior:
                 if request_hash != prior['request_hash']:

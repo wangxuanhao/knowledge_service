@@ -10,8 +10,10 @@ from threading import RLock
 from time import monotonic, sleep
 
 import numpy as np
+from grpc import RpcError
 from pymilvus import (CollectionSchema, DataType, FieldSchema,
                       Function, FunctionType, MilvusClient)
+from pymilvus.exceptions import MilvusException
 from pymilvus.milvus_client.index import IndexParams
 
 from ..core.logging import project_operation
@@ -620,6 +622,29 @@ class MilvusStore:
             fields_by_id[vector_id] = {'record_id': row['record_id'], 'version_id': row['version_id'],
                                        'fingerprint': projection_fingerprint(row)}
         return fields_by_id
+
+    def read_projection_embeddings(self, vector_ids, *, project_id, index_version, catalog):
+        """Read the exact prior chunk rows within the current generation."""
+        expression, params = self._scope(project_id, index_version)
+        expression += " and kind == 'chunk' and vector_id in {vectors}"
+        params['vectors'] = list(vector_ids)
+        fields = ['vector_id', 'record_id', 'version_id', 'text', 'embedding']
+        try:
+            self.check_collection(catalog=catalog)
+            candidates = list(self._query_pages(expression, params, fields))
+        except (MilvusException, MilvusIndexesPending, RpcError):
+            LOG.info('读取上一版本向量失败，本批按正文重新编码')
+            return []
+        result = []
+        for row in candidates:
+            try:
+                vector = np.asarray(row['embedding'], dtype=np.float32)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if vector.shape != (self.dim,) or not np.isfinite(vector).all() or not np.linalg.norm(vector):
+                continue
+            result.append({**row, 'embedding': vector.tolist()})
+        return result
 
     def validate_projection_records(self, record_ids, expected, *, project_id, index_version, catalog):
         """Compare every row for the affected records, including rows expected to be absent."""

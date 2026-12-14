@@ -7,6 +7,7 @@ import time
 from itertools import islice
 from uuid import uuid4
 
+from ..domain.search_projection import version_vector_id
 from ..repository.core import drain_projection_cleanups
 from ..repository.projection_store import ProjectionEncodingRetry, ProjectionLeaseLost, ProjectionRebuildRequired
 from ..integrations.milvus_store import MilvusIndexesPending, MilvusSchemaMismatch, UPSERT_BATCH_ROWS
@@ -170,21 +171,34 @@ class MilvusProjectionAdapter:
             self._check(project_id, seq, fence)
 
         scope = dict(project_id=project_id, index_version=index_version, catalog=catalog)
+        shared = None
+        if len(rows) > self.BATCH_SIZE and all(row['text'] == rows[0]['text'] for row in rows):
+            # One entity may project into hundreds of source contexts with the
+            # same text. Encode once before holding the shared write lock.
+            current()
+            self._store().check_writable(catalog=catalog)
+            current()
+            shared = self._encode(rows[:1])[0]
+
         with self._lock:
             current()
             if event['operation'] == 'tombstone':
                 self._store().delete_records([record_id], **scope)
             else:
-                # Missing/incompatible storage must fail before loading or
-                # invoking a potentially expensive semantic model.
-                self._store().check_writable(catalog=catalog)
-                current()
-                first = self._encode(rows[:self.BATCH_SIZE])
-                current()
+                if shared is None:
+                    # Validate storage before invoking the semantic model.
+                    self._store().check_writable(catalog=catalog)
+                    current()
+                    first = self._encode(rows[:self.BATCH_SIZE])
+                    current()
                 if record_id is not None:
                     self._store().delete_records([record_id], **scope)
                 for start in range(0, len(rows), self.BATCH_SIZE):
-                    prepared = first if start == 0 else self._encode(rows[start:start + self.BATCH_SIZE])
+                    page = rows[start:start + self.BATCH_SIZE]
+                    if shared is not None:
+                        prepared = [dict(row, embedding=shared['embedding']) for row in page]
+                    else:
+                        prepared = first if start == 0 else self._encode(page)
                     current()
                     self._store().upsert_rows(prepared, **scope)
             current()
@@ -219,6 +233,41 @@ class MilvusProjectionAdapter:
                 current()
         return rejected
 
+    def _reusable_chunk_embeddings(self, changes, scope, check_lease):
+        # A contiguous claim can contain both the retirement and replacement.
+        # Read the exact previous rows before any retirement reaches Milvus.
+        retired, replacements = {}, {}
+        for event, (record_id, rows) in changes:
+            if event['operation'] == 'tombstone':
+                retired[record_id] = event.get('version_id')
+                continue
+            previous = retired.pop(record_id, None)
+            if previous is None or len(rows) != 1 or len(replacements) >= 128:
+                continue
+            row = rows[0]
+            if (row['kind'] != 'chunk' or row.get('support_context_id') is not None
+                    or row.get('window_index', 0) != 0 or row['record_id'] != record_id):
+                continue
+            identity = version_vector_id(scope['project_id'], scope['index_version'], previous)
+            replacements[identity] = (previous, row)
+        if not replacements:
+            return {}
+        read = getattr(self._store(), 'read_projection_embeddings', None)
+        if read is None:
+            return {}
+        check_lease()
+        matched = {}
+        for source in read(replacements, **scope):
+            pair = replacements.get(source['vector_id'])
+            if pair is None:
+                continue
+            previous, target = pair
+            if (source['version_id'], source['record_id'], source['text']) == (
+                    previous, target['record_id'], target['text']):
+                matched[target['vector_id']] = source['embedding']
+        check_lease()
+        return matched
+
     def apply_batch(self, project_id, events, *, fence, index_version, catalog, lease_is_current,
                     claimed_range=None):
         """Group independent changes from one contiguous, fenced claim."""
@@ -233,13 +282,21 @@ class MilvusProjectionAdapter:
         completed_through = None
         encoding_seconds = milvus_seconds = large_event_seconds = 0.0
 
-        def current():
+        def check_claim(first, last):
             if not lease_is_current():
                 raise ProjectionLeaseLost('Milvus projection heartbeat was lost')
             if claimed_range is None:
-                self._check(project_id, sequences[0], fence)
-                if sequences[0] != sequences[-1]:
-                    self._check(project_id, sequences[-1], fence)
+                self._check(project_id, first, fence)
+                if first != last:
+                    self._check(project_id, last, fence)
+
+        def current():
+            check_claim(sequences[0], sequences[-1])
+
+        changes = [(event, change) for event in events
+                   if (change := self._event_change(project_id, event, index_version, catalog)) is not None]
+        reused = self._reusable_chunk_embeddings(
+            changes, scope, lambda: check_claim(int(changes[0][0]['seq']), int(changes[-1][0]['seq'])))
 
         def flush():
             nonlocal has_upsert, encoding_seconds, milvus_seconds, completed_through
@@ -254,7 +311,13 @@ class MilvusProjectionAdapter:
             # 编码可能等待远程接口。只在提交这一组 Milvus 变更时持有共享锁。
             started = time.perf_counter()
             try:
-                prepared = self._encode(rows)
+                if reused:
+                    misses = self._encode([row for row in rows if row['vector_id'] not in reused])
+                    by_id = {row['vector_id']: row['embedding'] for row in misses}
+                    by_id.update(reused)
+                    prepared = [dict(row, embedding=by_id[row['vector_id']]) for row in rows]
+                else:
+                    prepared = self._encode(rows)
             except ProjectionEncodingRetry as exc:
                 exc.completed_through = completed_through
                 exc.failed_through = sequences[-1]
@@ -277,11 +340,9 @@ class MilvusProjectionAdapter:
             records.clear()
             has_upsert = False
 
-        for event in events:
-            change = self._event_change(project_id, event, index_version, catalog)
-            if change is None:
-                continue
-            record_id, event_rows = change
+        last_tombstone = None
+        for event, (record_id, event_rows) in changes:
+            seq = int(event['seq'])
             if len(event_rows) > self.BATCH_SIZE:
                 flush()
                 started = time.perf_counter()
@@ -296,21 +357,26 @@ class MilvusProjectionAdapter:
                     raise ProjectionLeaseLost('Milvus projection lease was lost')
                 completed_through = int(event['seq'])
                 large_event_seconds += time.perf_counter() - started
+                last_tombstone = None
                 continue
             touched = {row['record_id'] for row in event_rows}
             if record_id is not None:
                 touched.add(record_id)
-            # Keep the order of operations on the same record, including
-            # legacy single-row envelopes and empty replacement envelopes.
-            if (records & touched or len(rows) + len(event_rows) > self.BATCH_SIZE
+            # A matched metadata replacement already has the embedding. Fold its
+            # adjacent retirement into the same delete/upsert, like distinct rows.
+            paired_replacement = (sequences and seq == sequences[-1] + 1
+                and record_id is not None and record_id == last_tombstone
+                and len(event_rows) == 1 and event_rows[0]['vector_id'] in reused)
+            if ((records & touched and not paired_replacement) or len(rows) + len(event_rows) > self.BATCH_SIZE
                     or len(sequences) == self.BATCH_SIZE):
                 flush()
             records.update(touched)
-            sequences.append(int(event['seq']))
-            if record_id is not None:
+            sequences.append(seq)
+            if record_id is not None and record_id not in delete_ids:
                 delete_ids.append(record_id)
             rows.extend(event_rows)
             has_upsert = has_upsert or event['operation'] == 'upsert'
+            last_tombstone = record_id if event['operation'] == 'tombstone' else None
         flush()
         LOG.info('索引变更投递完成 · 事件=%d · 编码=%.1f ms · Milvus提交（含锁和校验）=%.1f ms · 大事件单独处理=%.1f ms',
                  len(events), encoding_seconds * 1000, milvus_seconds * 1000, large_event_seconds * 1000)
@@ -533,8 +599,13 @@ class ProjectionWorker:
             if state.get('phase')!='ready' or not state.get('catalog') or not state.get('index_version'):return
             position=self._milvus_audit_positions.get(project_id,{})
             if position.get('signature')!=(generation,sequence):position={}
+            started = time.perf_counter()
             result=audit_milvus_authority(self.repository,project_id,state,FilterCatalog.from_dict(state['catalog']),adapter,current,
                 after=position.get('after'),previous_count=position.get('count',0),max_records=128)
+            LOG.info('Milvus 定时巡检 · 项目=%s · 代际=%s · 水位=%s · 状态=%s · 耗时=%.1f ms',
+                     project_id, generation, sequence,
+                     '已变化' if result is None else '完成' if result['complete'] else '待续',
+                     (time.perf_counter()-started)*1000)
             if result is not None and not result['complete']:
                 self._milvus_audit_positions[project_id]={'signature':(generation,sequence),
                     'after':result['after'],'count':result['authority_vectors']}
@@ -599,6 +670,12 @@ class ProjectionWorker:
                 maintain_generations()
             except Exception:
                 LOG.exception('清理退役 Milvus 代际失败，后台稍后重试')
+        maintain_snapshots = getattr(self.sync, 'maintain_milvus_snapshots', None)
+        if maintain_snapshots is not None:
+            try:
+                maintain_snapshots()
+            except Exception:
+                LOG.exception('清理已发布的 Milvus 构建快照失败，后台稍后重试')
         for target in self.targets:
             try:
                 if target != 'milvus':

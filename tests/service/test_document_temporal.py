@@ -48,6 +48,33 @@ def test_headers_use_shanghai_and_exact_codepoint_evidence():
         assert candidate['timezone'] == 'Asia/Shanghai'
 
 
+@pytest.mark.parametrize(('text', 'title', 'raw'), [
+    ('## 主播头像与昵称使用规范\n\n## 2024年9月6日首次发布\n\n正文。', '', '2024年9月6日'),
+    ('2024 年9 月6 日首次发布\n\n正文。', '', '2024 年9 月6 日'),
+    ('主播头像与昵称使用规范\n2024-09-06 公布。', '主播头像与昵称使用规范', '2024-09-06'),
+])
+def test_preview_extracts_standalone_publication_byline(text, title, raw):
+    from knowledge_service.services.document_temporal import document_time_preview
+
+    preview = document_time_preview(text, {'document_time_mode': 'auto', 'title': title})
+    assert preview['published_at'] == '2024-09-05T16:00:00.000000Z'
+    assert preview['valid_from'] is None
+    published = preview['document_temporal']['fields']['published_at']
+    assert published['status'] == 'extracted'
+    candidate, = published['candidates']
+    assert candidate['raw'] == text[candidate['start_char']:candidate['end_char']] == raw
+
+
+@pytest.mark.parametrize('text', [
+    '## 规则\n\n正文引用其他规则。\n\n## 2024年9月6日首次发布',
+    '## 规则\n\n> 2024年9月6日首次发布',
+    '## 规则\n\n## 2024年9月6日首次发布活动公告',
+    '## 规则\n\n## 拟于2024年9月6日首次发布',
+])
+def test_publication_byline_requires_an_explicit_document_date_near_the_title(text):
+    assert field(resolve(text), 'published_at')['candidates'] == []
+
+
 @pytest.mark.parametrize('line', [
     '发布时间：2016-11-07（2025-10-28修正，2026-01-01施行）',
     '**公布日期**: 2016年11月7日 (2025/10/28修订, 自2026年1月1日起施行)',
@@ -250,9 +277,12 @@ def test_normal_ingest_inherits_dates_filters_and_retry_metadata(client):
     assert replay['document']['metadata']['document_temporal'] == document['metadata']['document_temporal']
 
 
-def test_raw_and_upload_previews_share_read_only_document_time(client):
+@pytest.mark.parametrize(('text', 'published_at'), [
+    ('# 规则\n发布日期：2025-01-01\n\n业务正文。', '2024-12-31T16:00:00.000000Z'),
+    ('## 规则\n\n## 2024年9月6日首次发布\n\n业务正文。', '2024-09-05T16:00:00.000000Z'),
+])
+def test_raw_and_upload_previews_share_read_only_document_time(client, text, published_at):
     project = client.post('/api/projects', json={'name': 'preview time'}).json()['id']
-    text = '# 规则\n发布日期：2025-01-01\n\n业务正文。'
     settings = {'document_time_mode': 'auto', 'extraction_mode': 'documents'}
     raw = client.post(f'/api/projects/{project}/documents/preview', json={**settings, 'title': '规则', 'text': text})
     upload = client.post(f'/api/projects/{project}/documents/upload/preview',
@@ -260,7 +290,7 @@ def test_raw_and_upload_previews_share_read_only_document_time(client):
     assert raw.status_code == upload.status_code == 200
     assert raw.json()['document_time'] == upload.json()['document_time']
     assert raw.json()['document_time']['valid_from'] is None
-    assert raw.json()['document_time']['published_at'] == '2024-12-31T16:00:00.000000Z'
+    assert raw.json()['document_time']['published_at'] == published_at
     assert client.post(f'/api/projects/{project}/records/page', json={}).json()['records'] == []
 
 

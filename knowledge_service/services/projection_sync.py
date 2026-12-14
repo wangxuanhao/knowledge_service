@@ -268,6 +268,25 @@ class ProjectionSync:
                 kwargs['lease_is_current'] = current
             return operation(*args, **kwargs)
 
+    @contextmanager
+    def _milvus_delivery_lease_guard(self, claimed):
+        from .projection_runtime import LeaseHeartbeat
+
+        lease_store = self.milvus_lease_store
+
+        def renew():
+            return lease_store.milvus_delivery_claim(claimed, renew=True)
+
+        interval = min(self.REBUILD_HEARTBEAT_SECONDS, lease_store.delivery_lease_seconds / 3)
+        with LeaseHeartbeat(renew, interval_seconds=interval) as heartbeat:
+            def current():
+                if not heartbeat.check():
+                    raise ProjectionLeaseLost('Milvus delivery heartbeat was lost')
+                return lease_store.milvus_delivery_claim(claimed) or renew()
+
+            yield current
+            current()
+
     def _wait_for_milvus_readiness(self, claimed, operation, *args, progress, percent, **kwargs):
         with self._rebuild_lease_guard(claimed) as current:
             while True:
@@ -521,8 +540,13 @@ class ProjectionSync:
             if len(claimed.events) > 1 and callable(apply_batch) and modern_rows:
                 # Search already fences the full claim through acknowledgement.
                 # Batch distinct records and preserve write order for repeated IDs.
-                applied = self._rebuild_external(
-                    claimed, apply_batch, project_id, claimed.events, _with_lease_check=True, **kwargs)
+                if self.milvus_lease_store is not None:
+                    with self._milvus_delivery_lease_guard(claimed) as current:
+                        applied = apply_batch(project_id, claimed.events, lease_is_current=current,
+                                              claimed_range=(claimed.from_seq, claimed.to_seq), **kwargs)
+                else:
+                    applied = self._rebuild_external(
+                        claimed, apply_batch, project_id, claimed.events, _with_lease_check=True, **kwargs)
                 if applied is False:
                     raise ProjectionLeaseLost('project index lease was lost during delivery')
                 return
@@ -782,6 +806,11 @@ class ProjectionSync:
         if adapter is None:
             return {'claimed': 0, 'cleaned': 0, 'failed': 0}
         return self.store.generation_cleanups.drain(self.owner, adapter.retire_versions)
+
+    def maintain_milvus_snapshots(self):
+        if 'milvus' not in self.adapters:
+            return 0
+        return self.store.cleanup_ready_milvus_snapshots()
 
     def maintain_rollbacks(self, target=None):
         retired = 0

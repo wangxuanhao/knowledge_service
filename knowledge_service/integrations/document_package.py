@@ -19,9 +19,9 @@ import zipfile
 
 from .document_media import (IMAGE_MIMES, MAX_DOCUMENT_IMAGE_BYTES, MAX_DOCUMENT_IMAGES,
                              MAX_IMAGE_BYTES, inspect_image)
-from .document_parser import DocumentParser, MAX_TEXT_CHARS, MAX_UPLOAD_BYTES
+from .document_parser import DocumentParser, HTML_EXTENSIONS, MAX_TEXT_CHARS, MAX_UPLOAD_BYTES
 from .markdown_package import safe_path
-from .markdown_parser import parse_markdown
+from .markdown_parser import parse_html, parse_markdown
 
 
 PRIMARY_EXTENSIONS = {'.md', '.txt', '.pdf', '.docx', '.html', '.htm',
@@ -221,10 +221,11 @@ class SingleDocumentPackageReader:
         extension = PurePosixPath(path).suffix.lower()
         data = read_member(path)
         extracted, provenance = [], {}
-        if extension in {'.md', '.txt', '.html', '.htm'}:
+        is_html = extension in HTML_EXTENSIONS
+        if is_html or extension in {'.md', '.txt'}:
             text = self._decode(data)
-            structural = dict(document_parser='builtin-html' if extension in {'.html', '.htm'} else 'builtin-text',
-                              parser_version='1', ocr_mode='not_applicable', warnings=[])
+            structural = dict(document_parser='builtin-html' if is_html else 'builtin-text',
+                              parser_version='2' if is_html else '1', ocr_mode='not_applicable', warnings=[])
         else:
             # Only this generated basename is written. No archive path reaches disk.
             with tempfile.TemporaryDirectory(prefix='single-document-package-') as temporary:
@@ -243,7 +244,11 @@ class SingleDocumentPackageReader:
         display_text = text
         if not display_text.strip() and extracted:
             display_text = self._media_references(extracted)
-        parsed = parse_markdown(display_text)
+        parsed = parse_html(display_text) if is_html else parse_markdown(display_text)
+        if is_html:
+            text = '\n\n'.join(block['normalized_text'].strip() for block in parsed['blocks'])
+            if not text and not parsed['images']:
+                raise ValueError('HTML 主文档没有可抽取的正文或可识别的媒体，请上传包含静态正文的 HTML')
         assets, warnings = self._assets(parsed, path, read_member, files, extracted)
         provenance.update(primary_filename=PurePosixPath(path).name, primary_path=path)
         return dict(path=path, text=text, assets=assets, warnings=warnings, parsed=parsed,

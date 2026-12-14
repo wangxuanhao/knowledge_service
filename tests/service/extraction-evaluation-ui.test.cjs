@@ -22,7 +22,7 @@ function evaluation(body,{respond=async()=>({})}={}){
     renderEvalResult:()=>'<p>评测结果</p>', esc:value=>value,
     api:async (url,payload)=>{requests.push({url,payload:JSON.parse(JSON.stringify(payload))});return respond();},
   };
-  const read=source.slice(source.indexOf('function controlsProject('),source.indexOf('function discoveryHintHost('));
+  const read=source.slice(source.indexOf('function controlsProject('),source.indexOf('async function renderDiscoveryHint('));
   const run=source.slice(source.indexOf('const evaluationInput='),source.indexOf("bind('export-project'"));
   vm.runInNewContext(read+'\n'+run,context);
   return {requests,elements,run:elements['run-evaluation'].onclick};

@@ -49,12 +49,6 @@ body main #tab-search #graph-workspace-surface #graph-expand-target{
  max-width:154px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 7px;
  border-left:1px solid var(--ui-line);color:var(--ui-muted);font-size:12px
 }
-body main #tab-search #graph-workspace-surface .graph-discovery-notice{flex:none;margin:0}
-body main #tab-search #graph-workspace-surface .graph-discovery-notice[hidden]{display:none}
-body main #tab-search #graph-workspace-surface .graph-discovery-notice>summary{padding:5px 8px;white-space:nowrap;color:#7a5313;cursor:pointer}
-body main #tab-search #graph-workspace-surface .graph-discovery-notice:not([open])>.discovery-hint{display:none}
-body main #tab-search #graph-workspace-surface .graph-discovery-notice>.discovery-hint{position:fixed;inset:auto 16px 16px auto;z-index:115;display:block;width:min(360px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;box-sizing:border-box;margin:0;white-space:normal;box-shadow:var(--ui-shadow-lift)}
-body main #tab-search #graph-workspace-surface .graph-discovery-notice>.discovery-hint button{display:block;margin:8px 0 0}
 body main #tab-search #graph-workspace-surface :is(.graph-toolbar,.full-graph-toolbar)>*,body main #tab-search #graph-workspace-surface .graph-toolbar button{flex-shrink:0}
 body main #tab-search #graph-workspace-surface .full-graph-locate{order:initial;flex:1 0 180px;margin-left:auto}
 body main #tab-search #graph-workspace-surface #graph-stage .full-graph-section{display:contents}

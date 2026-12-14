@@ -1,7 +1,7 @@
 """Bounded parse workers with PostgreSQL leases and independent heartbeats."""
 # 后台解析受并发限制，独立心跳为耗时的 OCR、ASR 和解析操作维持续租。
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import logging
 import os
@@ -22,9 +22,29 @@ LOG=logging.getLogger(__name__)
 
 class CachedDocumentParser(DocumentParser):
     """Converters are isolated to one worker thread and one OCR configuration."""
-    def __init__(self,**kwargs):
+    def __init__(self, *, ocr_semaphore=None, **kwargs):
         super().__init__(**kwargs)
         self.converters={}
+        self.ocr_semaphore = ocr_semaphore
+        self._pdf_ocr_guard = None
+
+    @contextmanager
+    def guard_pdf_ocr(self, guard):
+        self._pdf_ocr_guard = guard
+        try:
+            yield
+        finally:
+            self._pdf_ocr_guard = None
+
+    def _parse_docling(self, path):
+        if path.suffix.lower() != '.pdf' or self.ocr_mode != 'auto' or self.ocr_semaphore is None:
+            return super()._parse_docling(path)
+        with ExitStack() as resources:
+            with log_operation(LOG, '等待 PDF OCR 并发名额'):
+                resources.enter_context(self.ocr_semaphore)
+            if self._pdf_ocr_guard is not None:
+                self._pdf_ocr_guard()
+            return super()._parse_docling(path)
 
     def _new_docling_parser(self,extension=None):
         if extension not in self.converters:
@@ -157,7 +177,10 @@ class PreparationRunner:
             runtime=fingerprint('','',config)
             # 解析器可能包含昂贵的加载状态，按工作线程和配置复用。线程间保持独立，更换配置时再初始化对应对象。
             if getattr(self.local,'runtime',None)!=runtime:
-                self.local.parser=CachedDocumentParser(ocr_mode=mode,max_upload_bytes=self.operations.batches.limits.max_file_bytes)
+                self.local.parser=CachedDocumentParser(
+                    ocr_mode=mode, max_upload_bytes=self.operations.batches.limits.max_file_bytes,
+                    ocr_semaphore=self.ocr_semaphore,
+                )
                 from .source_documents import SourceDocumentService
                 from ..integrations.image_ocr import RapidOCRAdapter
                 from ..integrations.video_asr import FunASRAdapter
@@ -181,13 +204,9 @@ class PreparationRunner:
                 with tempfile.TemporaryDirectory(prefix='preparation-') as directory:
                     path=Path(directory)/('source'+suffix)
                     path.write_bytes(data)
-                    with ExitStack() as resources:
-                        if suffix == '.pdf' and mode == 'auto' and self.ocr_semaphore is not None:
-                            with log_operation(LOG, '等待 PDF OCR 并发名额'):
-                                resources.enter_context(self.ocr_semaphore)
-                        self._guard(task,'parsing')
-                        with log_operation(LOG, '解析文档结构和正文'):
-                            parsed=parser.parse(path,task['original_name'])
+                    self._guard(task,'parsing')
+                    with parser.guard_pdf_ocr(lambda: self._guard(task, 'parsing')), log_operation(LOG, '解析文档结构和正文'):
+                        parsed=parser.parse(path,task['original_name'])
                 prepared=sources.prepare(data,task['original_name'],text=parsed.text,assets=parsed.assets,metadata=parsed.metadata,provenance=parsed.provenance)
             self._guard(task,'preparing_source')
             LOG.debug('文档解析完成，开始保存原文和附件')

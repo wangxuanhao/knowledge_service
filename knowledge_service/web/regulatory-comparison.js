@@ -778,9 +778,10 @@
   function syncPanel(project,accepts,updateCandidates){
     const panel=el('section',undefined,'regulatory-sync');
     const message=el('p','','subtle');message.setAttribute('role','status');
-    const labels={not_started:'启动后自动匹配法规和平台规则，生成待审核候选。',
-      waiting_index:'等待检索索引，准备好后自动继续。',queued:'自动发现已排队。',running:'正在发现映射候选。',
-      retry_wait:'等待重试。',pending:'等待处理下一批资料。',synced:'当前资料的映射候选已生成，新增或换版资料入索引后会继续匹配。',
+    const labels={not_started:'点击后处理本次资料，生成待审核候选。',
+      waiting_index:'等待本次资料的检索索引，准备好后继续。',queued:'发现映射候选已排队。',running:'正在发现映射候选。',
+      retry_wait:'等待重试。',pending:'等待处理下一批资料。',synced:'本轮映射候选已生成。新增或换版资料需再次点击。',
+      awaiting_request:'有新增或换版资料，需再次点击「一键发现映射候选」。',
       failed:'候选生成失败，可从断点继续。',cancelled:'候选生成已取消，可从断点继续。',interrupted:'候选生成已中断，可从断点继续。'};
     const active=new Set(['waiting_index','queued','running','retry_wait','pending']);
     let timer,shownCandidates;
@@ -799,18 +800,19 @@
         if(sync.checked_chunks!==undefined)parts.push(`累计扫描 ${sync.checked_chunks.toLocaleString('zh-CN')} 个片段，生成 ${(sync.created_candidates||0).toLocaleString('zh-CN')} 条候选。`);
         if(sync.error)parts.push(sync.error);
         message.textContent=parts.join(' ');
-        start.textContent=['failed','interrupted','cancelled'].includes(sync.status)?'继续发现映射候选':active.has(sync.status)?'自动发现中':discover;
+        start.textContent=['failed','interrupted','cancelled'].includes(sync.status)?'继续发现映射候选':active.has(sync.status)?'发现映射候选中':discover;
         start.disabled=active.has(sync.status);
         const count=sync.created_candidates||0;
         shownCandidates ??= count;
-        if(sync.status==='synced'&&count!==shownCandidates&&await updateCandidates())shownCandidates=count;
-        if(accepts()&&(start.disabled||sync.status==='synced'))
+        const finished=['synced','awaiting_request'].includes(sync.status);
+        if(finished&&count!==shownCandidates&&await updateCandidates())shownCandidates=count;
+        if(accepts()&&(start.disabled||finished))
           timer=window.setTimeout?.(()=>refresh(),start.disabled?2500:15000);
       }catch(error){
         if(accepts()){message.textContent='读取同步状态失败　'+error.message;start.disabled=false;}
       }
     }
-    panel.append(el('div','自动发现映射'),start,message);
+    panel.append(el('div','映射候选'),start,message);
     return {panel,refresh};
   }
 

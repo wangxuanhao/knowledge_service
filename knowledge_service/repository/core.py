@@ -11,7 +11,7 @@ import json
 import hashlib
 import math
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -355,7 +355,7 @@ class Repository:
                     f"({','.join('?' for _ in names)})",
                     [values[name] for name in names])
 
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             if self._db.execute('SELECT 1 FROM projects WHERE id=?', (project_id,)).fetchone():
                 raise ValueError('目标存储已存在同 ID 项目')
             self._db.execute(
@@ -444,16 +444,19 @@ class Repository:
     # 统一管理仓储写事务：连接的事务作用域和线程内深度帮助服务及子仓储复用同一次写入。
     # 最外层选择隔离级别并负责提交。子仓储可以用保存点把局部失败回退到进入前的状态。
     @contextmanager
-    def _transaction(self, *, repeatable_read_only=False, serializable=False,
+    def _transaction(self, *, repeatable_read_only=False, repeatable_read=False, serializable=False,
                      require_outermost=False):
         with self._lock, self._db.transaction_scope(), self._transaction_owner():
+            outer_isolation = getattr(self._transaction_state, 'isolation', None)
             if self._db.in_transaction:
                 if require_outermost:
                     # A savepoint inherits the caller's isolation and uncommitted writes.
                     raise RuntimeError('This operation requires a top-level transaction')
-                if serializable and not getattr(self._transaction_state, 'serializable', False):
+                if serializable and outer_isolation != 'SERIALIZABLE':
                     raise RuntimeError(
                         'serializable transaction must be the outer transaction')
+                if repeatable_read and outer_isolation not in {'REPEATABLE READ', 'SERIALIZABLE'}:
+                    raise RuntimeError('project snapshot must be taken in the outer transaction')
                 # 保存点在外层隔离级别下运行。调用方若需要全新的事务或更强的串行化行为，必须在外层声明。
                 savepoint='nested_'+uuid4().hex
                 self._db.execute(f'SAVEPOINT {savepoint}')
@@ -467,14 +470,14 @@ class Repository:
                 return
             # 可重复读让相关查询读取同一快照。串行化让提交结果符合某个顺序执行的结果，
             # 并由数据库在无法保证该顺序时拒绝其中一次提交。普通单步事务用数据库默认隔离级别。
-            begin = (
-                'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'
+            isolation = (
+                'REPEATABLE READ READ ONLY'
                 if repeatable_read_only else
-                'BEGIN ISOLATION LEVEL SERIALIZABLE'
-                if serializable else 'BEGIN')
+                'SERIALIZABLE' if serializable else
+                'REPEATABLE READ' if repeatable_read else None)
+            begin = f'BEGIN ISOLATION LEVEL {isolation}' if isolation else 'BEGIN'
             self._db.execute(begin)
-            previous_serializable = getattr(self._transaction_state, 'serializable', False)
-            self._transaction_state.serializable = serializable
+            self._transaction_state.isolation = isolation
             try:
                 yield
                 self._db.commit()
@@ -482,7 +485,7 @@ class Repository:
                 self._db.rollback()
                 raise
             finally:
-                self._transaction_state.serializable = previous_serializable
+                self._transaction_state.isolation = outer_isolation
 
     # 应用服务在这里为完整业务流程划事务边界。例如一组主数据与审计写入可以在同一个工作单元内提交。
     # 这样下属存储方法保持可组合，任一环节失败可以由最外层一起回滚。
@@ -640,7 +643,7 @@ class Repository:
 
     def insert_if_absent(self, project_id, record):
         """Insert a stable record only when it has no existing version."""
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             return self._put(project_id, record, 0)
 
@@ -659,29 +662,37 @@ class Repository:
                 self._db.execute('SET LOCAL jit = on')
 
     @contextmanager
-    def _serialized_project_write(self, conflict):
-        """Serialize project writes with one lock order and stable conflicts."""
-        try:
-            with self._transaction(serializable=True):
-                self._lock_project_write_tables()
-                yield
-        except (DeadlockDetected, LockNotAvailable,
-                SerializationFailure) as exc:
-            raise conflict() from exc
+    def _project_snapshot_write(self, project_id, *, serializable=False):
+        """Read a stable snapshot after any preceding write to this project."""
+        with self._lock, self._db.transaction_scope():
+            transaction = self._transaction(
+                repeatable_read=not serializable, serializable=serializable)
+            if self._db.in_transaction:
+                with transaction:
+                    self._lock_project_write(project_id)
+                    yield
+                return
+            # Take the lock before BEGIN so the snapshot can see the preceding
+            # writer's commit, including its idempotency receipt.
+            key = (project_id,)
+            self._db.execute('SELECT pg_advisory_lock(hashtextextended(?,0))', key)
+            try:
+                with transaction:
+                    yield
+            finally:
+                self._db.execute('SELECT pg_advisory_unlock(hashtextextended(?,0))', key)
 
     @contextmanager
-    def _publication_transaction(self):
+    def _publication_transaction(self, project_id=None):
         """Run publication under SSI and map retryable dependency races.
 
-        Publication must remain concurrent long enough for PostgreSQL to see
-        predicate conflicts and choose a serial order.  Taking the formal-write
-        table locks here would block the competing writer before SSI can detect
-        the cycle (and can deadlock test/worker coordination around rechecks).
-        Formal writes still take the stronger table locks because their broad
-        prepared snapshot cannot be protected by one predicate dependency.
+        Governed publication takes the project lock before rechecking its
+        dependency snapshot. SSI also checks concurrent predicate changes.
         """
+        transaction = (self._transaction(serializable=True) if project_id is None
+                       else self._project_snapshot_write(project_id, serializable=True))
         try:
-            with self._transaction(serializable=True):
+            with transaction:
                 yield
         except (DeadlockDetected, LockNotAvailable,
                 SerializationFailure) as exc:
@@ -691,27 +702,30 @@ class Repository:
                 retryable=True) from exc
 
     @contextmanager
-    def _formal_write_transaction(self):
+    def _formal_write_transaction(self, project_id):
         """Run formal execution with stable retryable conflict semantics."""
-        def conflict():
-            return FormalWriteConflict(
+        try:
+            # Project writers share the advisory lock. A repeatable snapshot
+            # avoids SSI conflicts on indexes also used by unrelated projects.
+            with self._project_snapshot_write(project_id):
+                from ..core.ingest_context import ingest_commit_guard
+                guard = ingest_commit_guard.get()
+                with guard() if guard else nullcontext():
+                    yield
+        except (DeadlockDetected, LockNotAvailable, SerializationFailure) as exc:
+            raise FormalWriteConflict(
                 'stale_snapshot',
-                '版本冲突：正式写入依赖发生并发变更')
-        with self._serialized_project_write(conflict):
-            from ..core.ingest_context import ingest_commit_guard
-            guard=ingest_commit_guard.get()
-            with guard() if guard else nullcontext():
-                yield
+                '版本冲突：正式写入依赖发生并发变更') from exc
 
-    # 正式写入会横跨项目、本体、记录和断言等表，所有相关写入按同一顺序取锁。
-    # 固定顺序减少两个事务各持有一部分锁、再互相等待的概率。
-    def _lock_project_write_tables(self):
-        """Acquire the one repository-wide project-write table lock order."""
-        self._db.execute(
-            '''LOCK TABLE projects,ontologies,record_versions,assertions,
-                          assertion_events,record_version_assertions,fact_keys,
-                          resolution_reviews,merge_operations,attribute_conflict_sets,attribute_conflict_members
-               IN SHARE ROW EXCLUSIVE MODE''')
+    def _lock_project_write(self, project_id):
+        """Protect formal dependencies and the record clock with one project key."""
+        self._db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', (project_id,))
+
+    @contextmanager
+    def _project_write_transaction(self, project_id):
+        with self._transaction():
+            self._lock_project_write(project_id)
+            yield
 
     @contextmanager
     def _allow_ontology_history_delete(self):
@@ -754,15 +768,27 @@ class Repository:
     def rename_project(self, project_id, name):
         if not isinstance(name, str) or not name.strip():
             raise ValueError('缺少项目名称')
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             self._db.execute('UPDATE projects SET name=? WHERE id=?', (name.strip(), project_id))
         return self.get_project(project_id)
 
     # 先记录外部副本和已知向量代际的清理事件，再删除主库数据。这些步骤一起提交。
     # 即使项目已经查不到，清理进程仍可按项目 ID 处理 Milvus 或 Neo4j 中的残留。
+    def delete_project_on_separate_connection(self, project_id):
+        """Run a project purge without occupying the shared writer connection."""
+        if getattr(self._transaction_state, 'depth', 0):
+            return self.delete_project(project_id)
+        with closing(self._db.separate_write_connection()) as database:
+            writer = copy(self)
+            writer._db = database
+            writer._lock = threading.RLock()
+            writer._transaction_state = threading.local()
+            writer._bind_stores()
+            return writer.delete_project(project_id)
+
     def delete_project(self, project_id):
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             # The whole-project cleanup may finish before an in-flight RPC.
             # Preserve every known generation before its cursor/receipts cascade
@@ -907,15 +933,8 @@ class Repository:
     # 统一保留本次正式写入的系统时间，使同一操作中的记录修订能用一致的时间追溯。
     def _reserve_record_operation(self, project_id, recorded_at=None):
         """预留严格晚于项目高水位的逻辑操作时间点。"""
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
-            # PostgreSQL 的裸 BEGIN 是 READ COMMITTED，不像 SQLite 的 BEGIN IMMEDIATE
-            # 会顺手拿到库级写锁：两个连接能同时读到同一高水位，再各自插入同一时间点，
-            # 于是 (project_id, recorded_at) 唯一约束把其中一个打成 UniqueViolation。
-            # 这里取"项目级事务咨询锁"，把「读高水位 + 预留」串成临界区，锁随事务提交释放。
-            self._db.execute(
-                'SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
-                (project_id,))
             now = normalize_time(recorded_at) if recorded_at is not None else utc_now()
             # Typed SQL ordering preserves timezone semantics without transferring
             # every historical version. Loading MIN too retains the timestamp
@@ -1069,6 +1088,55 @@ class Repository:
             (project_id, record['id'], record['kind'], record['text'],
              _json(record.get('metadata', {}))))
 
+    def _write_scope_record_revisions(self, project_id, revisions):
+        """Apply checked document/chunk revisions in the caller's locked transaction."""
+        if not self._db.in_transaction:
+            raise RuntimeError('资料批量修订需要写事务')
+        saved, rows, previous, indexed, removed = [], [], [], [], []
+        for old, incoming, version_id, recorded_at in revisions:
+            record = self._validate_record(incoming)
+            record['metadata'].pop('_manual_actor', None)
+            record.pop('embedding', None)
+            version = old['version'] + 1
+            previous.append((old['id'], old['version_id'], old['version'], recorded_at))
+            rows.append((project_id, record['id'], version, version_id, _json(record), recorded_at,
+                         *_native_record_fields(record)))
+            saved.append({**record, 'project_id': project_id, 'version': version, 'version_id': version_id,
+                          'recorded_at': recorded_at, 'superseded_at': None})
+            if record['kind'] == 'chunk' and not record['metadata'].get('_deleted'):
+                indexed.append((project_id, record['id'], 'chunk', record['text'], _json(record['metadata'])))
+            else:
+                removed.append(record['id'])
+        if len({row['id'] for row in saved}) != len(saved):
+            raise ValueError('资料批次包含重复记录')
+        ids, versions, expected, times = map(list, zip(*previous))
+        retired = self._db.execute('''
+            UPDATE record_versions AS actual SET superseded_at=requested.recorded_at
+            FROM unnest(?::text[], ?::text[], ?::int[], ?::timestamptz[])
+                 AS requested(id, version_id, version, recorded_at)
+            WHERE actual.project_id=? AND actual.id=requested.id
+              AND actual.version_id=requested.version_id AND actual.version=requested.version
+              AND actual.superseded_at IS NULL AND actual.recorded_at < requested.recorded_at
+            ''', (ids, versions, expected, times, project_id))
+        if retired.rowcount != len(previous):
+            raise ValueError('版本冲突：资料或片段已变更')
+        for offset in range(0, len(rows), 256):
+            self._insert_record_version_rows(rows[offset:offset + 256])
+        if removed:
+            self._db.execute('DELETE FROM record_fts WHERE project_id=? AND record_id=ANY(?::text[])',
+                             (project_id, removed))
+        for offset in range(0, len(indexed), 256):
+            batch = indexed[offset:offset + 256]
+            values = ','.join('(?,?,?,?,?)' for _ in batch)
+            self._db.execute(f'''
+                INSERT INTO record_fts(project_id,record_id,kind,text,metadata) VALUES {values}
+                ON CONFLICT (project_id,record_id) DO UPDATE
+                SET kind=EXCLUDED.kind,text=EXCLUDED.text,metadata=EXCLUDED.metadata
+                WHERE (record_fts.kind,record_fts.text,record_fts.metadata)
+                      IS DISTINCT FROM (EXCLUDED.kind,EXCLUDED.text,EXCLUDED.metadata)
+                ''', [value for row in batch for value in row])
+        return saved
+
     def _insert_record_version_rows(self, rows):
         values = ','.join('(?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?)' for _ in rows)
         self._db.execute(f'''INSERT INTO record_versions
@@ -1221,12 +1289,12 @@ class Repository:
         多阶段操作由仓储签发的上下文复用时间点；普通调用无法仅凭
         相同 ``recorded_at`` 合并历史。
         """
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             return self._put(project_id, record, expected_version, recorded_at)
 
     def _put_record_for_operation(self, project_id, record, expected_version, operation):
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             return self._put(project_id, record, expected_version, operation=operation)
 
@@ -1248,7 +1316,7 @@ class Repository:
         if not set(expected_versions).issubset(ids):
             raise ValueError('期望版本引用了批次外的记录')
         operation = self._reserve_record_operation(project_id)
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             return [self._put(project_id, record, expected_versions.get(record['id']),
                               operation=operation) for record in records]
@@ -1328,7 +1396,7 @@ class Repository:
     def execute_formal_write(self, plan):
         """CAS-check and mechanically execute a detached service-owned plan."""
         Repository._validate_formal_write_plan(self, plan)
-        with self._formal_write_transaction():
+        with self._formal_write_transaction(plan['project_id']):
             # 服务可在事务外根据快照准备正式动作。落库时再在锁内核对依赖，
             # 避免草拟期间变动的本体、事实或审核信息被过时计划覆盖。
             if plan.get('document_completion'):
@@ -1359,7 +1427,8 @@ class Repository:
                         raise ValueError('开放发现计划超出选定断言范围')
                 snapshot = self._formal_write_snapshot_data(
                     plan['project_id'], discovery_record_ids=plan['discovery_record_ids'],
-                    discovery_assertion_ids=adoption_ids)
+                    discovery_assertion_ids=adoption_ids,
+                    adoption_validation='check' if 'assertion_fingerprints' in plan['dependencies'] else None)
             else:
                 snapshot = self._formal_write_snapshot_data(plan['project_id'])
             if snapshot is None or self._formal_write_dependencies(snapshot) != plan['dependencies']:
@@ -1419,7 +1488,7 @@ class Repository:
             if self._db.in_transaction:
                 yield None
                 return
-            with self._formal_write_transaction():
+            with self._formal_write_transaction(project_id):
                 session = EntityTextRevision(
                     self, project_id, record_id, expected_version)
                 try:
@@ -1428,12 +1497,12 @@ class Repository:
                     session.close()
 
     def _formal_write_dependencies(self, snapshot):
+        from .formal_adoption_snapshot import assertion_dependencies
         return {
             'snapshot_fingerprint': snapshot['fingerprint'],
             'ontology_id': snapshot.get('ontology_id'),
             'records': {row['id']: row['version_id'] for row in snapshot['records']},
-            'assertions': {
-                row['id']: row['decision_version'] for row in snapshot['assertions']},
+            **assertion_dependencies(snapshot),
             'fact_keys': self._publish_fingerprint(snapshot['fact_keys']),
             'merge_operations': {
                 row['id']: self._publish_fingerprint(row)
@@ -1444,7 +1513,8 @@ class Repository:
         }
 
     def _formal_write_snapshot_data(self, project_id, *, ledger_record_ids=None,
-                                    discovery_record_ids=None, discovery_assertion_ids=None):
+                                    discovery_record_ids=None, discovery_assertion_ids=None,
+                                    adoption_validation=None):
         """Read the complete detached state consulted by formal-write planning."""
         self.get_project(project_id)
         record_ids = ledger_record_ids if ledger_record_ids is not None else discovery_record_ids
@@ -1461,7 +1531,41 @@ class Repository:
                    and (row.get('source_id') or SOURCE_METADATA.intersection(row.get('metadata') or {}))
                    for row in records):
                 return None
-        assertions, events = self._assertions.export(project_id, adoption_ids=discovery_assertion_ids)
+        fingerprints_only = adoption_validation == 'check'
+        if adoption_validation is None:
+            assertions, events = self._assertions.export(project_id, adoption_ids=discovery_assertion_ids)
+        else:
+            assertions, events, assertion_summary, event_fingerprint = self._assertions.adoption_snapshot(
+                project_id, discovery_assertion_ids, fingerprints_only=fingerprints_only)
+        if fingerprints_only:
+            entity_assertions = set(assertion_summary['entity_ids'] or ())
+            assertion_releases = assertion_summary['releases'] or ()
+        else:
+            entity_assertions = {row['id'] for row in assertions if row['kind'] == 'entity'}
+            assertion_releases = ((row.get('payload') or {}).get('ontology_id')
+                                  for row in assertions if row['kind'] == 'entity')
+
+        mappings_query = '''SELECT m.*,r.read_type AS mapped_type,
+                                   r.payload::jsonb->>'ontology_id' AS mapped_ontology_id
+                            FROM record_version_assertions m JOIN record_versions r
+                              ON r.project_id=m.project_id AND r.version_id=m.record_version_id
+                            WHERE m.project_id=?'''
+        mappings_order = 'record_id,record_version_id,assertion_id,assertion_event_id'
+        if adoption_validation is None:
+            mappings = [dict(row) for row in self._db.execute(
+                f'{mappings_query} ORDER BY {mappings_order}', (project_id,)).fetchall()]
+        else:
+            from .formal_adoption_snapshot import read_fingerprinted_rows
+            mapping_columns = (
+                'array_agg(DISTINCT mapped_ontology_id) FILTER (WHERE assertion_id=ANY(?::text[])) AS releases',
+            )
+            mappings, mapping_summary = read_fingerprinted_rows(
+                self._db, mappings_query, (project_id,), mappings_order,
+                summary=mapping_columns if fingerprints_only else None,
+                summary_params=(sorted(entity_assertions),) if fingerprints_only else ())
+        mapped_releases = ((mapping_summary['releases'] or ()) if fingerprints_only else
+                           (row.get('mapped_ontology_id') for row in mappings
+                            if row['assertion_id'] in entity_assertions))
         ontology_id = self._latest_ontology_id(project_id)
         snapshot = {
             'project_id': project_id,
@@ -1472,14 +1576,7 @@ class Repository:
             'records': self.current_records(project_id) if record_ids is None else records,
             'assertions': assertions,
             'assertion_events': events,
-            'record_version_assertions': [dict(row) for row in self._db.execute(
-                '''SELECT m.*,r.read_type AS mapped_type,
-                          r.payload::jsonb->>'ontology_id' AS mapped_ontology_id
-                   FROM record_version_assertions m JOIN record_versions r
-                     ON r.project_id=m.project_id AND r.version_id=m.record_version_id
-                   WHERE m.project_id=? ORDER BY m.record_id,m.record_version_id,
-                                                m.assertion_id,m.assertion_event_id''',
-                (project_id,)).fetchall()],
+            'record_version_assertions': mappings,
             'fact_keys': [dict(row) for row in self._db.execute(
                 '''SELECT * FROM fact_keys WHERE project_id=?
                    ORDER BY fact_key,canonical_record_id''',
@@ -1492,10 +1589,8 @@ class Repository:
         # publication, without loading every historical Turtle into the planner.
         releases={ontology_id} if ontology_id else set()
         releases.update(row.get('ontology_id') for row in snapshot['records'] if row.get('kind')=='entity')
-        entity_assertions={row['id'] for row in assertions if row['kind']=='entity'}
-        releases.update((row.get('payload') or {}).get('ontology_id') for row in assertions if row['kind']=='entity')
-        releases.update(row.get('mapped_ontology_id') for row in snapshot['record_version_assertions']
-                        if row['assertion_id'] in entity_assertions)
+        releases.update(assertion_releases)
+        releases.update(mapped_releases)
         for ledger in snapshot['merge_operations']:
             releases.update(row.get('ontology_id') for row in [*ledger['before_state'],*ledger['after_state']]
                             if row.get('kind')=='entity')
@@ -1518,7 +1613,17 @@ class Repository:
             snapshot['discovery_record_ids'] = discovery_record_ids
         if discovery_assertion_ids is not None:
             snapshot['discovery_assertion_ids'] = discovery_assertion_ids
-        snapshot['fingerprint'] = self._publish_fingerprint(snapshot)
+        if adoption_validation is None:
+            snapshot['fingerprint'] = self._publish_fingerprint(snapshot)
+        else:
+            snapshot['assertion_fingerprints'] = {
+                'assertions': assertion_summary['fingerprint'], 'events': event_fingerprint,
+                'version_mappings': mapping_summary['fingerprint'],
+            }
+            snapshot['fingerprint'] = self._publish_fingerprint({
+                key: value for key, value in snapshot.items()
+                if key not in ('assertions', 'assertion_events', 'record_version_assertions')
+            })
         return snapshot
 
     def _ledger_write_records(self, project_id, record_ids):
@@ -1552,7 +1657,8 @@ class Repository:
         """Retain all formal facts and the selected candidate sources at intake."""
         with self._transaction(repeatable_read_only=True):
             scoped = self._formal_write_snapshot_data(
-                project_id, discovery_record_ids=record_ids, discovery_assertion_ids=assertion_ids)
+                project_id, discovery_record_ids=record_ids, discovery_assertion_ids=assertion_ids,
+                adoption_validation='prepare' if assertion_ids is not None else None)
             return scoped if scoped is not None else self._formal_write_snapshot_data(project_id)
 
     def formal_write_snapshot(self, project_id):
@@ -1793,6 +1899,16 @@ class Repository:
             warn_scan('当前记录读取', len(rows))
             records = [self._record(row) for row in rows]
         return records
+
+    def formal_snapshot_fingerprint(self, project_id):
+        """Fingerprint exactly the current formal rows used by draft validation."""
+        with self._lock:
+            return self._db.execute('''
+                SELECT encode(sha256(convert_to(COALESCE(string_agg(
+                    version_id::text || ':' || xmin::text, ',' ORDER BY id), ''), 'UTF8')), 'hex') AS fingerprint
+                FROM record_versions WHERE project_id=? AND superseded_at IS NULL
+                    AND read_kind IN ('entity', 'relation', 'attribute')
+            ''', (project_id,)).fetchone()['fingerprint']
 
     def ontology_impact_records(self, project_id, target_iris, candidate_names):
         """Read direct, linked and pending impact inputs for one set of terms."""
@@ -2266,7 +2382,7 @@ class Repository:
     def bootstrap_ontology(self, project_id, turtle, summary, metadata=None):
         """Explicit administrative/bootstrap insertion outside draft governance."""
         metadata = {**(metadata or {}), 'write_path': 'bootstrap'}
-        with self._transaction():
+        with self._project_write_transaction(project_id):
             self.get_project(project_id)
             item = self._insert_ontology_version(
                 project_id, turtle, summary, metadata)
@@ -2757,7 +2873,7 @@ class Repository:
             raise ValueError('ontology publish reuse_version must be boolean')
 
         sync_job = None
-        with self._publication_transaction():
+        with self._publication_transaction(prepared['project_id']):
             self.get_project(prepared['project_id'])
             existing = self._ontology_drafts.get_publish_request(
                 prepared['project_id'], prepared['draft_id'],

@@ -18,6 +18,7 @@ IMPACT_GROUPS = ('chunks', 'pinned_chunks', 'pending_assertions', 'entities', 'r
                  'attributes', 'related_documents', 'regulatory_comparisons', 'evidence')
 FACT_GROUPS = {'entity': 'entities', 'relation': 'relations', 'attribute': 'attributes'}
 EXAMPLE_LIMIT = 100
+MAX_SCOPE_BATCH_DOCUMENTS = 8
 
 
 class ScopeCorrectionError(ValueError):
@@ -177,31 +178,69 @@ class DocumentScopeCorrection:
         try:
             with self.repo.ingest_batches.document_reprocessing_guard(project_id, document_id):
                 store = DocumentScopeStore(self.repo)
-                store.lock_write_dependencies()
-                plan = self._plan(self.repo, project_id, document_id, expected_version, changes)
-                preview = plan['preview']
-                if preview['active_task']:
-                    raise ScopeCorrectionError('scope_correction_active_task',
-                        '资料存在未结束的处理任务，请完成或取消任务后重新预览。', 409,
-                        active_task=preview['active_task'])
-                if preview['preview_fingerprint'] != fingerprint:
-                    raise ScopeCorrectionError('scope_correction_preview_changed',
-                        '影响范围已发生变化，请重新预览。', 409)
+                store.lock_write_dependencies(project_id)
+                plan = self._checked_plan(project_id, document_id, expected_version, changes, fingerprint)
                 document = store.write_revision(project_id, plan['document'], plan['revision'], plan['chunk_updates'])
-                store.mark_assertions_for_review(project_id, document, plan['assertions_to_review'], reason, actor)
-                store.flag_comparisons(project_id, document, plan['comparisons'], reason, actor)
-                self.repo.save_artifact('document_scope_correction', {
-                    'id': plan['audit_id'], 'project_id': project_id, 'document_id': document_id,
-                    'previous_version_id': plan['document']['version_id'], 'document_version_id': document['version_id'],
-                    'recorded_at': document['recorded_at'], 'actor': actor, 'reason': reason,
-                    'before': preview['before'], 'after': preview['after'], 'impact': preview['impact'],
-                    'reviews': {key: [item['id'] for item in items if item.get('disposition') == 'needs_review']
-                                for key, items in plan['items'].items()},
-                })
-                return {'document': document, 'impact': preview['impact']}
+                return self._save_revision(store, project_id, document, plan, reason, actor)
         except (DeadlockDetected, LockNotAvailable, SerializationFailure, UniqueViolation) as exc:
             raise ScopeCorrectionError('scope_correction_preview_changed',
                 '资料或关联信息已发生变化，请重新预览。', 409) from exc
+
+    def apply_batch(self, project_id, requests, *, actor):
+        """Commit a bounded group of reviewed, additive applicability revisions."""
+        requests = list(requests)
+        ids = [request['document_id'] for request in requests]
+        if not 1 <= len(ids) <= MAX_SCOPE_BATCH_DOCUMENTS or len(set(ids)) != len(ids):
+            raise ValueError('范围更正小批次必须包含 1 至 8 份不同资料')
+        if any(set(request['changes']) != {'applicability'} for request in requests):
+            raise ValueError('小批次仅接受适用范围补齐')
+        store = DocumentScopeStore(self.repo)
+        with self.repo._transaction(require_outermost=True):
+            store.lock_scope_batch(project_id, ids)
+            plans = [self._checked_plan(project_id, request['document_id'], request['expected_version'],
+                                         request['changes'], request['fingerprint']) for request in requests]
+            selected = set(ids)
+            for plan in plans:
+                before, after = plan['preview']['before'], plan['preview']['after']
+                if (plan['assertions_to_review']
+                        or not _filled_descriptive_dimensions(before, after, ['applicability'])):
+                    raise ScopeCorrectionError('scope_batch_requires_single', '资料需要单份范围更正', 409)
+                if selected.intersection(item['id'] for item in plan['items']['related_documents']):
+                    raise ScopeCorrectionError('scope_batch_requires_single', '同批资料存在关联，请缩小批次', 409)
+            if len(plans) > 1 and sum(len(plan['chunk_updates']) for plan in plans) > 128:
+                raise ScopeCorrectionError('scope_batch_requires_single', '同批片段较多，请缩小批次', 409)
+            documents, revisions = store.write_scope_batch(project_id, plans)
+            receipts = [self._save_revision(store, project_id, documents[request['document_id']], plan,
+                                            request['reason'], actor)
+                        for request, plan in zip(requests, plans)]
+            self.repo.projections.enqueue_scope_revisions(project_id, revisions)
+            return receipts
+
+    def _checked_plan(self, project_id, document_id, expected_version, changes, fingerprint):
+        plan = self._plan(self.repo, project_id, document_id, expected_version, changes)
+        preview = plan['preview']
+        if preview['active_task']:
+            raise ScopeCorrectionError('scope_correction_active_task',
+                '资料存在未结束的处理任务，请完成或取消任务后重新预览。', 409,
+                active_task=preview['active_task'])
+        if preview['preview_fingerprint'] != fingerprint:
+            raise ScopeCorrectionError('scope_correction_preview_changed',
+                '影响范围已发生变化，请重新预览。', 409)
+        return plan
+
+    def _save_revision(self, store, project_id, document, plan, reason, actor):
+        store.mark_assertions_for_review(project_id, document, plan['assertions_to_review'], reason, actor)
+        store.flag_comparisons(project_id, document, plan['comparisons'], reason, actor)
+        preview = plan['preview']
+        self.repo.save_artifact('document_scope_correction', {
+            'id': plan['audit_id'], 'project_id': project_id, 'document_id': document['id'],
+            'previous_version_id': plan['document']['version_id'], 'document_version_id': document['version_id'],
+            'recorded_at': document['recorded_at'], 'actor': actor, 'reason': reason,
+            'before': preview['before'], 'after': preview['after'], 'impact': preview['impact'],
+            'reviews': {key: [item['id'] for item in items if item.get('disposition') == 'needs_review']
+                        for key, items in plan['items'].items()},
+        })
+        return {'document': document, 'impact': preview['impact']}
 
     def _plan(self, reader, project_id, document_id, expected_version, changes):
         document = reader.get_record(project_id, document_id)

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
 
@@ -7,7 +8,152 @@ from fastapi.testclient import TestClient
 
 from knowledge_service.api.regulatory_comparison import install
 from knowledge_service.repository.core import Repository
+from knowledge_service.repository.regulatory_comparison import RegulatoryComparisonStore
+from knowledge_service.repository.regulatory_sync import RegulatorySyncStore
+from knowledge_service.services.jobs import Jobs
 from knowledge_service.services.regulatory_comparison import RegulatoryComparison
+from knowledge_service.services.regulatory_sync import JOB_KIND, RegulatorySync
+
+
+@pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled'])
+def test_durable_regulatory_sync_queues_next_page_after_success(tmp_path, outcome):
+    repo = Repository(tmp_path / 'regulatory-sync-next-page')
+    project = repo.create_project('法规同步')['id']
+    sync = RegulatorySync(SimpleNamespace(repository=repo))
+    repo.put_record(project, {'id': 'initial-doc', 'kind': 'document', 'text': '本轮资料'})
+    watermark = repo.projections.project_watermark(project)
+    repo._db.execute("""INSERT INTO projection_cursors
+        (project_id,target,schema_version,applied_seq,status,active_destination)
+        VALUES (?,'milvus',1,?,'ready','test')""", (project, watermark))
+    first = sync.schedule(project, manual=True)
+
+    repo.put_record(project, {'id': 'new-doc', 'kind': 'document', 'text': '新资料'})
+    later_watermark = repo.projections.project_watermark(project)
+    repo._db.execute("""UPDATE projection_cursors SET applied_seq=?
+        WHERE project_id=? AND target='milvus'""", (later_watermark, project))
+
+    def process_page(payload, project_id, progress, task_id):
+        if task_id == first['id']:
+            if outcome == 'failed':
+                raise RuntimeError('本批检索失败')
+            if outcome == 'cancelled':
+                jobs.control(task_id, 'cancel')
+                return {}
+            sync.store.advance(project_id, task_id, expected='', next_position='page-one',
+                               baseline=True)
+        else:
+            sync.store.advance(project_id, task_id, expected='page-one', next_position='page-one',
+                               baseline=True, end=True)
+        return {'checked_chunks': 0}
+
+    jobs = Jobs(repo, handlers={JOB_KIND: process_page}, workers=1)
+    jobs.completion_handlers = {JOB_KIND: sync.schedule}
+    try:
+        jobs._run_durable(repo.claim_task('job', jobs.owner, task_id=first['id']))
+        assert repo.get_artifact('job', first['id'])['status'] == outcome
+        current = sync.store.state(project)['job']
+        if outcome != 'completed':
+            assert current['id'] == first['id']
+            assert sync.schedule(project) is None
+            return
+
+        assert current['id'] != first['id']
+        assert current['status'] == 'queued'
+        assert current['payload']['watermark'] == watermark
+        assert sync.schedule(project, completed_job_id=first['id']) is None
+
+        jobs._run_durable(repo.claim_task('job', jobs.owner, task_id=current['id']))
+        assert sync.store.state(project)['job']['id'] == current['id']
+        assert sync.status(project)['status'] == 'awaiting_request'
+        sync.schedule_delivered()
+        assert sync.store.state(project)['job']['id'] == current['id']
+        assert sync.schedule(project, manual=True)['payload']['watermark'] == later_watermark
+    finally:
+        jobs.close()
+
+
+def test_manual_request_waits_for_its_original_index_watermark(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'regulatory-sync-manual-watermark')
+    project = repo.create_project('法规同步')['id']
+    monkeypatch.setattr('knowledge_service.services.regulatory_comparison.controls', lambda text: {'control'})
+    searched = []
+
+    def search(project, request, **options):
+        searched.append(request['query'])
+        return {'hits': [], 'complete': False, 'incomplete_reason': 'index_catching_up',
+                'index_coverage': {'applied_seq': requested}}
+
+    sync = RegulatorySync(SimpleNamespace(repository=repo, search=search,
+                                          embedding_for=lambda *a, **k: None))
+    metadata = {'status': 'ready', 'material_category': 'regulatory'}
+    repo.put_record(project, {'id': 'law', 'kind': 'document', 'text': '法规', 'metadata': metadata})
+    repo.put_record(project, {'id': 'first', 'kind': 'chunk', 'source_id': 'law',
+                              'text': '第一条', 'metadata': metadata})
+    requested = repo.projections.project_watermark(project)
+    assert sync.schedule(project, manual=True) is None
+    assert sync.status(project)['status'] == 'waiting_index'
+
+    repo.put_record(project, {'id': 'later', 'kind': 'chunk', 'source_id': 'law',
+                              'text': '第二条', 'metadata': metadata})
+    repo._db.execute("""INSERT INTO projection_cursors
+        (project_id,target,schema_version,applied_seq,status,active_destination)
+        VALUES (?,'milvus',1,?,'ready','test')""", (project, requested))
+    sync.schedule_delivered()
+    job = sync.store.state(project)['job']
+    assert job['payload']['watermark'] == requested
+    result = sync.run(project, job['payload'], lambda *args: None, job['id'])
+    assert result['checked_chunks'] == 1
+    assert set(searched) == {'第一条'}
+
+
+def test_sync_inserts_candidates_without_changing_manual_mapping_history(tmp_path):
+    repo = Repository(tmp_path / 'regulatory-sync-manual-history')
+    project = repo.create_project('法规同步')['id']
+    store = RegulatoryComparisonStore(repo)
+
+    def add(name, category):
+        metadata = {'status': 'ready', 'material_category': category}
+        repo.put_record(project, {'id': name, 'kind': 'document', 'text': name, 'metadata': metadata})
+        return repo.put_record(project, {'id': name + '-chunk', 'kind': 'chunk', 'source_id': name,
+                                         'text': name, 'metadata': metadata})
+
+    law = add('法规', 'regulatory')
+    original = add('原关联', 'platform_rule')
+    replacement = add('已更正关联', 'platform_rule')
+    candidate = add('本轮候选', 'platform_rule')
+    assert store.link(project, law, original, '', '手工确认', 'operator')
+    original_id = store.listing(project, status='confirmed')[0]['id']
+    assert store.replace(project, original_id, law, replacement, '', '已人工更正', 'operator')
+    reviewed = {row['id']: row for row in store.listing(project)}
+
+    watermark = repo.projections.project_watermark(project)
+    later = add('下轮新增', 'platform_rule')
+    pairs = [(law, rule, '') for rule in (original, replacement, candidate, later)]
+    assert store.add_synchronized(project, pairs, watermark=watermark) == 1
+    results = {row['id']: row for row in store.listing(project)}
+    assert {row_id: results[row_id] for row_id in reviewed} == reviewed
+    pending, = store.listing(project, status='pending')
+    assert pending['rule_chunk_version'] == candidate['version_id']
+
+
+def test_sync_change_page_can_read_while_another_project_owns_the_writer(tmp_path):
+    repo = Repository(tmp_path / 'regulatory-sync-reader')
+    project = repo.create_project('法规')['id']
+    other = repo.create_project('其他项目')['id']
+    repo.put_record(project, {'id': 'source', 'kind': 'document', 'text': '法规',
+                              'metadata': {'status': 'ready'}})
+    chunk = repo.put_record(project, {'id': 'chunk', 'kind': 'chunk', 'text': '条款',
+                                      'source_id': 'source',
+                                      'metadata': {'material_category': 'regulatory'}})
+    watermark = repo.projections.project_watermark(project)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with repo.unit_of_work():
+            repo.rename_project(other, '更新中的项目')
+            page = workers.submit(RegulatorySyncStore(repo).changes, project, 0, watermark, 1)
+            rows = page.result(timeout=3)
+
+    assert [(row['version_id'], row['side']) for row in rows] == [(chunk['version_id'], 'regulation')]
 
 
 def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, monkeypatch):
@@ -89,7 +235,8 @@ def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, 
     add('新增法规', 'regulatory')
     indexed()
     sync.schedule_delivered()
-    next_job = sync.store.state(project)['job']
+    assert sync.store.state(project)['job']['id'] == first['id']
+    next_job = sync.schedule(project, manual=True)
     sync.run(project, next_job['payload'], lambda *args: None, next_job['id'])
     finish(next_job)
     assert sorted(calls[1:]) == sorted(['新增平台规则', '新增法规'])
@@ -104,7 +251,7 @@ def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, 
     add('新增平台规则', 'platform_rule', chunks['新增平台规则']['version'],
         text='新版平台规则', valid_from='2026-12-07')
     indexed()
-    failed = sync.schedule(project)
+    failed = sync.schedule(project, manual=True)
     succeed = False
     fail_batch = True
     with pytest.raises(RuntimeError, match='检索尚未完成'):

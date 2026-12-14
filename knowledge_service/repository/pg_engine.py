@@ -235,6 +235,11 @@ class SqliteishConnection:
         with connection.cursor() as cur:
             cur.execute('SET idle_in_transaction_session_timeout = 60000')
 
+    def separate_write_connection(self):
+        """Open a private writer for a long, independently committed operation."""
+        return type(self)(self._dsn, statement_timeout_ms=self._statement_timeout_ms,
+                          lock_timeout_ms=self._lock_timeout_ms)
+
     def _independent_read_pool(self):
         from psycopg_pool import ConnectionPool
 

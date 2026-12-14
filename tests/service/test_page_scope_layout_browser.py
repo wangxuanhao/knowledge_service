@@ -55,6 +55,41 @@ def test_graph_material_filter_stays_in_graph_scope(redesign_page):
     assert not errors
 
 
+@pytest.mark.parametrize(('width', 'side_by_side'), [(1440, True), (320, True), (280, False)])
+def test_graph_scope_selects_have_room_for_labels_and_next_fields(redesign_page, width, side_by_side):
+    page, _ = redesign_page
+    page.set_viewport_size({'width': width, 'height': 850})
+    page.evaluate("KnowledgeTabs.open('search')")
+    page.locator('#scope-toggle').click()
+    purpose = page.locator('#scope-purpose')
+    source = page.locator('#scope-material-category')
+    purpose_box = purpose.bounding_box()
+    source_box = source.bounding_box()
+    assert abs(purpose_box['width'] - source_box['width']) <= 1
+    if side_by_side:
+        assert abs(purpose_box['y'] - source_box['y']) <= 1
+        assert source_box['x'] - purpose_box['x'] - purpose_box['width'] >= 10
+    else:
+        assert abs(purpose_box['x'] - source_box['x']) <= 1
+
+    for select, box in ((purpose, purpose_box), (source, source_box)):
+        label = select.locator('xpath=..')
+        text_box = label.evaluate('''label => {
+            const text = document.createRange();
+            text.selectNodeContents(label.firstChild);
+            const {top, bottom} = text.getBoundingClientRect();
+            return {top, bottom};
+        }''')
+        assert box['y'] - text_box['bottom'] >= 6
+        if not side_by_side and select == source:
+            assert text_box['top'] - purpose_box['y'] - purpose_box['height'] >= 12
+
+    source_bottom = source_box['y'] + source_box['height']
+    assert page.locator('#scope-applicability').bounding_box()['y'] - source_bottom >= 18
+    source.select_option('regulatory')
+    assert page.locator('#scope-material-fields').bounding_box()['y'] - source_bottom >= 18
+
+
 @pytest.mark.parametrize('width', [1440, 320])
 def test_scope_choice_checkboxes_align_with_their_labels_and_apply(redesign_page, width):
     page, errors = redesign_page

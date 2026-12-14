@@ -9,6 +9,7 @@ from uuid import uuid4
 from ..utils.assertions import ALLOWED_TRANSITIONS, ASSERTION_KINDS, ASSERTION_STATUSES
 from ..core.time import utc_now
 from .core import _json
+from .formal_adoption_snapshot import read_fingerprinted_rows
 
 
 ASSERTION_READ_BATCH_SIZE = 1000
@@ -67,7 +68,7 @@ class AssertionStore:
 
     # ------------------------------------------------------------------ 创建
     def create(self, project_id, item):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             return self._create(project_id, item)
 
@@ -191,24 +192,48 @@ class AssertionStore:
         with self._lock:
             return [dict(row) for row in self._db.execute(sql, values).fetchall()]
 
+    @staticmethod
+    def _export_queries(project_id, adoption_ids):
+        assertions = 'SELECT a.* FROM assertions a WHERE a.project_id=?'
+        events = 'SELECT e.* FROM assertion_events e WHERE e.project_id=?'
+        if adoption_ids is None:
+            return (assertions, (project_id,)), (events, (project_id,))
+        scope = """ AND (a.status<>'pending' OR a.decision_version<>1
+                         OR a.canonical_record_id IS NOT NULL OR a.id=ANY(?::text[]))"""
+        events = ('SELECT e.* FROM assertion_events e JOIN assertions a'
+                  ' ON a.project_id=e.project_id AND a.id=e.assertion_id WHERE e.project_id=?')
+        # Only accepted lineage and this batch's own decisions affect adoption.
+        event_scope = " AND (e.to_status='accepted' OR e.assertion_id=ANY(?::text[]))"
+        return ((assertions + scope, (project_id, adoption_ids)),
+                (events + scope + event_scope, (project_id, adoption_ids, adoption_ids)))
+
     def export(self, project_id, *, adoption_ids=None):
         """Keep every decided assertion and the untouched candidates being adopted."""
-        parameters = (project_id,)
-        scope = ''
-        joined = ''
-        if adoption_ids is not None:
-            scope = """AND (a.status<>'pending' OR a.decision_version<>1
-                         OR a.canonical_record_id IS NOT NULL OR a.id=ANY(?::text[]))"""
-            parameters = (project_id, adoption_ids)
-            joined = 'JOIN assertions a ON a.project_id=e.project_id AND a.id=e.assertion_id'
+        (assertion_query, assertion_params), (event_query, event_params) = self._export_queries(
+            project_id, adoption_ids)
         with self._lock:
             assertions = [self._assertion(row) for row in self._db.execute(
-                f'SELECT a.* FROM assertions a WHERE a.project_id=? {scope} ORDER BY a.created_at,a.id',
-                parameters).fetchall()]
+                f'{assertion_query} ORDER BY created_at,id', assertion_params).fetchall()]
             events = [dict(row) for row in self._db.execute(
-                f'SELECT e.* FROM assertion_events e {joined} WHERE e.project_id=? {scope} ORDER BY e.created_at,e.seq',
-                parameters).fetchall()]
+                f'{event_query} ORDER BY e.created_at,e.seq', event_params).fetchall()]
         return assertions, events
+
+    def adoption_snapshot(self, project_id, adoption_ids, *, fingerprints_only):
+        (assertion_query, assertion_params), (event_query, event_params) = self._export_queries(
+            project_id, adoption_ids)
+        entity_summary = (
+            "array_agg(id) FILTER (WHERE kind='entity') AS entity_ids",
+            "array_agg(DISTINCT payload::jsonb->>'ontology_id') FILTER (WHERE kind='entity'"
+            " AND jsonb_typeof(payload::jsonb->'ontology_id')='string') AS releases",
+        )
+        with self._lock:
+            assertions, assertion_summary = read_fingerprinted_rows(
+                self._db, assertion_query, assertion_params, 'created_at,id',
+                summary=entity_summary if fingerprints_only else None)
+            events, event_summary = read_fingerprinted_rows(
+                self._db, event_query, event_params, 'created_at,seq',
+                summary=() if fingerprints_only else None)
+        return [self._assertion(row) for row in assertions], events, assertion_summary, event_summary['fingerprint']
 
     # ------------------------------------------------------------------ 状态机
     def _transition(self, project_id, assertion_id, expected_version, status,
@@ -270,7 +295,7 @@ class AssertionStore:
 
     def transition(self, project_id, assertion_id, expected_version, status,
                    reason, actor, canonical_record_id=None):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             previous = self.get(project_id, assertion_id)
             result = self._transition(
@@ -281,7 +306,7 @@ class AssertionStore:
             return result
 
     def reprocess(self, project_id, assertion_id, expected_version, reason, actor):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             previous = self.get(project_id, assertion_id)
             result = self._transition(

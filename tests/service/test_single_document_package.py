@@ -184,6 +184,52 @@ def test_non_markdown_primary_uses_injected_parser_and_normalizes_generated_medi
     assert document['parser_metadata']['document_parser'] == 'fake-pdf'
 
 
+@pytest.mark.parametrize('extension', ['html', 'htm'])
+def test_full_html_package_keeps_body_markup_and_only_chunks_body_text(extension):
+    from knowledge_service.services.chunking import split_source_blocks
+    from knowledge_service.services.source_documents import SourceDocumentService
+
+    markup = """<!DOCTYPE html>
+<html><head><title>Navigation title</title><style>
+body { color: black }
+
+    .debug { color: red }
+</style></head><body><main>
+  <h1>Return policy</h1>
+
+    <p>Refund requests close after 14 days.</p>
+    <table><tr><th>Region</th><th>Limit</th></tr><tr><td>US</td><td>14 days</td></tr></table>
+    <img src="assets/p.png" alt="Process diagram">
+</main><script>
+setUp()
+
+    runDemo()
+</script></body></html>"""
+    name = 'article.' + extension
+    data = package({name: markup, 'assets/p.png': PNG}, v2(entry=name))
+    entry = reader().read(data, 'policy.zip')['documents'][0]
+    assert 'Refund requests close after 14 days.' in entry['text']
+    assert '<p>' not in entry['text'] and 'runDemo()' not in entry['text']
+    prepared = SourceDocumentService(None, None).prepare_package(data, 'policy.zip', entry)
+    settings = dict(chunk_strategy='paragraph', chunk_size=120, chunk_overlap=0)
+    for parsed in (entry['parsed'], prepared['parsed']):
+        rendered = parsed['rendered_html']
+        assert '<h1>Return policy</h1>' in rendered
+        assert '<p>Refund requests close after 14 days.</p>' in rendered
+        assert '<table>' in rendered and '<td>14 days</td>' in rendered
+        assert 'data-image-index="0"' in rendered
+
+        chunks = split_source_blocks(parsed['blocks'], settings)
+        chunk_text = '\n'.join(chunk['text'] for chunk in chunks)
+        assert 'Refund requests close after 14 days.' in chunk_text
+        assert 'Region | Limit' in chunk_text and 'US | 14 days' in chunk_text
+        for unwanted in ('Navigation title', '.debug', 'runDemo()', '<p>'):
+            assert unwanted not in chunk_text
+        assert all(span['block_id'] in rendered for chunk in chunks for span in chunk['source_spans'])
+    assert prepared['assets'][0]['data'] == PNG
+    assert entry['primary_data'] == markup.encode()
+
+
 def test_html_local_media_are_frozen_and_external_urls_stay_external():
     data = package({'article.html': '<p>正文</p><img src="assets/p.png"><img src="https://example.invalid/a.png">',
                     'assets/p.png': PNG}, v2(entry='article.html'))

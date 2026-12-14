@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from math import prod
 from urllib.parse import quote, unquote
 
 from rdflib import Graph, Literal, Namespace, RDF, RDFS, URIRef
@@ -579,14 +580,7 @@ class Ontology:
                 errors.append({"record_id": r['id'], "message": str(exc)})
         report = ''
         if shacl and not errors:
-            # Checking predicates and objects covers both explicit shape types
-            # and implicit declarations such as sh:targetClass.
-            shacl_namespace = str(SH)
-            has_shacl_terms = any(
-                isinstance(term, URIRef) and term.startswith(shacl_namespace)
-                for _, predicate, value in self.graph for term in (predicate, value)
-            )
-            if has_shacl_terms:
+            if self._has_shacl_terms():
                 from pyshacl import validate
                 conforms, results_graph, report = validate(
                     self.dataset(records), shacl_graph=self.graph,
@@ -598,6 +592,50 @@ class Ontology:
             else:
                 report = 'Validation Report\nConforms: True\n'
         return {"conforms": not errors, "errors": errors, "violations":violations, "report": str(report)}
+
+    def _has_shacl_terms(self):
+        # Includes implicit shape declarations such as sh:targetClass.
+        namespace = str(SH)
+        return any(isinstance(term, URIRef) and term.startswith(namespace)
+                   for _, predicate, value in self.graph for term in (predicate, value))
+
+    def _proves_shape_free_timeline(self, rows, reference_ids, enforce_relationship_constraints):
+        from ..domain.applicability import DIMENSIONS, normalize_applicability
+        from ..domain.validation_scope import MAX_SCOPE_CONTEXTS
+
+        by_id = {row['id']: row for row in rows}
+        if (len(by_id) != len(rows) or self._has_shacl_terms()
+                or any(row['kind'] not in {'entity', 'relation', 'attribute'} for row in rows)):
+            return False
+        choices = {dimension: set() for dimension in DIMENSIONS}
+        for row in rows:
+            if row['kind'] != 'entity':
+                keys = ('subject_id', 'object_id') if row['kind'] == 'relation' else ('subject_id',)
+                for key in keys:
+                    identifier = row.get(key)
+                    endpoint = by_id.get(identifier)
+                    if endpoint is None or endpoint['kind'] != 'entity':
+                        return False
+                    if identifier in reference_ids:
+                        continue
+                    start, end = endpoint['valid_from'], endpoint['valid_until']
+                    fact_start, fact_end = row['valid_from'], row['valid_until']
+                    if ((start and (not fact_start or fact_start < start))
+                            or (end and (not fact_end or end < fact_end))):
+                        return False
+            try:
+                scope = normalize_applicability((row.get('metadata') or {}).get('applicability'))
+            except ValueError:
+                return False
+            for dimension in DIMENSIONS:
+                choices[dimension].update(scope[dimension]['values'])
+        if prod(max(1, len(values)) for values in choices.values()) > MAX_SCOPE_CONTEXTS:
+            return False
+        # Without SHACL, every check is local to a row and its endpoints. Each
+        # context includes the endpoints of its facts, so the passing superset
+        # proves all temporal and applicability subsets without materializing them.
+        return self.validate(rows, shacl=False,
+                             enforce_relationship_constraints=enforce_relationship_constraints)['conforms']
 
     def validate_timeline(self, records, enforce_relationship_constraints=True,*,acknowledge_report=None):
         """SHACL 只看到共存事实，在每个成员变化的区间各校验一次。"""
@@ -621,6 +659,8 @@ class Ontology:
                         reference_ids.add(row['id'])
                 except UnknownOntologyTerm:
                     pass
+        if self._proves_shape_free_timeline(rows, reference_ids, enforce_relationship_constraints):
+            return {'conforms': True, 'errors': [], 'violations': [], 'segments_checked': len(instants)}
         # Other applicability buckets can stay identical at a time boundary.
         # Cache only exact sets of these unchanged local rows that passed validation.
         passing_sets = set()

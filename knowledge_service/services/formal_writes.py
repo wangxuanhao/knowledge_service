@@ -923,12 +923,12 @@ class FormalFactWriter:
     @staticmethod
     # 快照中的版本和依赖作为计划的执行前提。准备期间可以运行校验，提交时再确认其间没有发生会改变判断的写入。
     def _dependencies(snapshot):
+        from ..repository.formal_adoption_snapshot import assertion_dependencies
         return {
             'snapshot_fingerprint': snapshot['fingerprint'],
             'ontology_id': snapshot.get('ontology_id'),
             'records': {row['id']: row['version_id'] for row in snapshot['records']},
-            'assertions': {
-                row['id']: row['decision_version'] for row in snapshot['assertions']},
+            **assertion_dependencies(snapshot),
             'fact_keys': _fingerprint(snapshot['fact_keys']),
             'merge_operations': {
                 row['id']: _fingerprint(row) for row in snapshot['merge_operations']},

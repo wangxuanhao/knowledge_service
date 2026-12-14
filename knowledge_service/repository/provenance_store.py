@@ -96,7 +96,7 @@ class ProvenanceStore:
 
     def insert_mapping(self, project_id, record_id, record_version_id,
                        assertion_id, assertion_event_id, created_at=None):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             result = self._insert_mapping(
                 project_id, record_id, record_version_id, assertion_id,

@@ -13,7 +13,8 @@ from typing import Any, Callable
 MAX_UPLOAD_BYTES = 25_000_000
 MAX_TEXT_CHARS = 1_000_000
 TEXT_EXTENSIONS = {'.txt', '.md'}
-DOCLING_EXTENSIONS = {'.pdf', '.docx', '.html', '.htm'}
+HTML_EXTENSIONS = {'.html', '.htm'}
+DOCLING_EXTENSIONS = {'.pdf', '.docx'} | HTML_EXTENSIONS
 VIDEO_EXTENSIONS = {'.mp4', '.webm'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp'}
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | DOCLING_EXTENSIONS | VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
@@ -124,7 +125,14 @@ class DocumentParser:
                 'warnings': [],
             }
         else:
-            text, structural, assets, provenance = self._parse_docling(source)
+            parsed = None
+            if extension == '.pdf' and self._parser_factory is None:
+                from .pdf_text_layer import normalize_pdf_text_layer, read_pdf_text_layer
+
+                pages = read_pdf_text_layer(source)
+                if pages is not None:
+                    parsed = normalize_pdf_text_layer(pages, self.ocr_mode, _package_version('pypdfium2'))
+            text, structural, assets, provenance = parsed if parsed is not None else self._parse_docling(source)
 
         if (not text or not text.strip()) and extension not in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS:
             raise DocumentParseError('empty_document', '文档解析后没有可处理的正文')

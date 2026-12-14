@@ -123,7 +123,7 @@
   if(governance){
     const content=node('div','record-governance');
     const switcher=node('div','ledger-tool-actions');switcher.setAttribute('aria-label','实体治理方式');
-    const manualButton=tool('ledger-manual-merge','查找并合并',()=>showResolution(false));
+    const manualButton=tool('ledger-manual-merge','查找并合并',()=>{showResolution(false);syncSelection();});
     const resolutionButton=tool('ledger-open-resolution','批量查重与复核',()=>showResolution(true));
     function showResolution(show){
       manualButton.setAttribute('aria-pressed',String(!show));resolutionButton.setAttribute('aria-pressed',String(show));
@@ -135,69 +135,134 @@
     switcher.append(resolutionButton,manualButton);content.append(switcher,governance,reviews_section);
     governanceDrawer=makeDrawer('ledger-governance-drawer','查重与合并','按资料或全项目找重复实体，核对差异和影响后确认合并。',content,{dismissOnBackdrop:false,onClose:()=>showResolution(false)});
     showResolution(false);
-    const controls=governance.querySelector('.entity-governance-bar'),control=id=>$(id).closest('label')||$(id);
-    const step=(number,title,description,ids,risk=false)=>{const section=document.createElement('section');section.className='governance-step'+(risk?' governance-step-risk':'');section.innerHTML=`<header><b>${number}</b><div><h3>${title}</h3><small>${description}</small></div></header>`;ids.map(control).forEach(item=>section.append(item));return section;};
-    const searchStep=step('01','按名称查找','输入名称或别名，系统会列出可能重复的实体',['resolve-text','resolve-threshold','resolve-entity']);
-    const duplicateButton=tool('ledger-find-duplicates','查找同名疑似重复',()=>loadGovernanceInfo('duplicates'));
-    searchStep.append(duplicateButton,duplicateFeedback);
-    const keepStep=step('02','选择保留的实体','合并完成后，这个实体继续存在并作为规范实体',['keep-id','alias-name','add-alias']);
-    const mergeStep=step('03','选择另一个重复实体','第二个实体会停用，其来源和关系转到保留实体',['drop-id','merge-confirm','merge-entities','load-operations'],true);
-    controls.replaceChildren(searchStep,keepStep,mergeStep);
-    // 查重结果显示在「01 按名称查找」步骤下方，与三步流程同区，不再脱离标题
-    const resultPanel=governance.querySelector('#resolve-result');
-    if(resultPanel)searchStep.append(resultPanel);
-    const keepInput=$('keep-id'),dropInput=$('drop-id'),mergeButton=$('merge-entities'),confirm=$('merge-confirm'),aliasInput=$('alias-name'),aliasButton=$('add-alias');
+    const controls=governance.querySelector('.entity-governance-bar');
+    const nameInput=$('resolve-text'),threshold=$('resolve-threshold'),resolveButton=$('resolve-entity');
+    const resultPanel=$('resolve-result'),keepInput=$('keep-id'),dropInput=$('drop-id');
+    const mergeButton=$('merge-entities'),confirm=$('merge-confirm'),aliasInput=$('alias-name'),aliasButton=$('add-alias');
+    const operationsLink=$('load-operations');
+    const lookup=node('section','governance-lookup'),review=node('section','governance-review');
+    const searchFields=node('div','governance-search-fields');
+    const duplicateButton=tool('ledger-find-duplicates','查找同名实体',()=>loadGovernanceInfo('duplicates'));
+    const resultHint=node('p','governance-result-hint','输入名称或别名查重，再为两条记录分别选择角色。');
+    threshold.closest('label').firstChild.textContent='匹配阈值';
+    nameInput.placeholder='输入实体名称或别名';
+    resolveButton.classList.remove('secondary');
+    searchFields.append(nameInput.closest('label'),threshold.closest('label'),resolveButton);
+    lookup.append(node('h3',null,'查找实体'),searchFields,duplicateButton,duplicateFeedback,resultPanel,resultHint);
+
     keepInput.closest('label').classList.add('governance-technical-id');dropInput.closest('label').classList.add('governance-technical-id');
-    const selectedCard=(role,id)=>{const card=document.createElement('div');card.className='governance-selection is-empty';card.innerHTML=`<div><small>${role}</small><strong id="${id}-name">尚未选择</strong><span id="${id}-description">请先从查重结果中选择</span></div><button type="button" id="clear-${id}" class="secondary" disabled>清除</button>`;return card;};
-    const keepCard=selectedCard('合并后保留','governance-keep'),dropCard=selectedCard('将被合并并停用','governance-drop');
-    keepStep.querySelector('header').after(keepCard);mergeStep.querySelector('header').after(dropCard);
-    const preview=document.createElement('div');preview.className='governance-merge-preview';mergeStep.insertBefore(preview,confirm.closest('label'));
+    const selectedCard=(role,label)=>{
+      const id='governance-'+role,card=node('div','governance-selection is-empty');
+      card.dataset.role=role;
+      card.innerHTML=`<small>${label}</small><strong id="${id}-name">尚未选择</strong><span id="${id}-description"></span><button type="button" id="clear-${id}" class="secondary" aria-label="清除${label}的实体" hidden>清除</button>`;
+      return card;
+    };
+    const keepCard=selectedCard('keep','合并后保留'),dropCard=selectedCard('drop','合并后停用');
+    const pair=node('div','governance-pair');pair.append(keepCard,dropCard);
+    const preview=node('div','governance-merge-preview');preview.setAttribute('role','status');
+    const aliasDetails=node('details','governance-alias');
+    const aliasFields=node('div','governance-alias-fields');
+    aliasFields.append(aliasInput.closest('label'),aliasButton);
+    aliasDetails.append(node('summary',null,'给保留实体添加别名'),aliasFields);
+    const actions=node('div','governance-merge-actions');actions.append(operationsLink,mergeButton);
+    operationsLink.textContent='可撤销的操作';
+    review.append(node('h3',null,'合并预览'),keepInput.closest('label'),dropInput.closest('label'),pair,preview,aliasDetails,confirm.closest('label'),actions);
+    controls.replaceChildren(lookup,review);
+    let selectedKeep='',selectedDrop='',mergePending=false;
     const selectedRow=id=>wb.records.get(id)||rows.find(row=>row.id===id);
     const sourceContext=row=>{const source=selectedRow(row?.source_id),metadata=row?.metadata||{},sourceMetadata=source?.metadata||{};const value=metadata.source_file||metadata.title||sourceMetadata.source_file||sourceMetadata.title||source?.text;return value?` · 来源 ${String(value).replace(/\s+/g,' ').slice(0,34)}`:'';};
-    const recordContext=row=>`${labelOf(row.type)||'未分类'} · 版本 ${row.version}${sourceContext(row)}`;
-    const paint=(input,prefix)=>{const row=selectedRow(input.value),card=prefix==='governance-keep'?keepCard:dropCard;card.classList.toggle('is-empty',!input.value);$(prefix+'-name').textContent=row?.text||(input.value?'已填写技术编号':'尚未选择');$(prefix+'-description').textContent=row?recordContext(row):(input.value?'将在提交前检查该编号':'请先从查重结果中选择');$('clear-'+prefix).disabled=!input.value;};
+    const recordContext=row=>`${labelOf(row.type)||'未分类'} · 版本 ${row.version??1}${sourceContext(row)}`;
+    function paintSelection(input,card){
+      const id='governance-'+card.dataset.role,row=selectedRow(input.value);
+      card.classList.toggle('is-empty',!input.value);
+      $(id+'-name').textContent=row?.text||input.value||'尚未选择';
+      $(id+'-description').textContent=row?`${recordContext(row)} · ${shortId(row.id)}`:'';
+      $('clear-'+id).hidden=!input.value;
+    }
     /* 当前页只能作为选择辅助；正式融合影响面由 EntityGovernance 的服务端预检给出。 */
-    function impactOf(keepId,dropId){
+    function impactOf(dropId){
       const relations=rows.filter(row=>row.kind==='relation'&&(row.subject_id===dropId||row.object_id===dropId));
-      const aliases=(selectedRow(dropId)?.metadata?.aliases||[]).length;
       const support=assertions?supportCount(selectedRow(dropId)):null;
-      return {relations:relations.length,aliases:aliases,support,
+      return {relations:relations.length,support,
         selfRelations:relations.filter(row=>row.subject_id===dropId&&row.object_id===dropId).length};
     }
     function syncSelection(){
-      paint(keepInput,'governance-keep');paint(dropInput,'governance-drop');
+      if(selectedKeep!==keepInput.value||selectedDrop!==dropInput.value)confirm.checked=false;
+      selectedKeep=keepInput.value;selectedDrop=dropInput.value;
+      paintSelection(keepInput,keepCard);paintSelection(dropInput,dropCard);
       const keep=selectedRow(keepInput.value),drop=selectedRow(dropInput.value),same=keepInput.value&&keepInput.value===dropInput.value;
+      const ready=!!(keepInput.value&&dropInput.value&&!same);
       preview.classList.toggle('is-error',!!same);
       if(same){preview.innerHTML='<b>不能选择同一个实体</b><span>保留实体和待合并实体必须是两条不同记录。</span>';}
       else if(keep&&drop){
-        const impact=impactOf(keepInput.value,dropInput.value);
+        const impact=impactOf(dropInput.value);
         const supportText=impact.support===null?'':' · 转移 '+impact.support+' 条关联断言';
         const selfText=impact.selfRelations?' （其中 '+impact.selfRelations+' 条自关联的两端都会重定向）':'';
-        preview.innerHTML=`<b>${esc(drop.text)}</b><span>将合并到</span><b>${esc(keep.text)}</b>`
-          +`<small>影响面：转移 ${impact.relations} 条关系${selfText}${supportText} · 保留方沿用 ${impact.aliases?impact.aliases+' 个别名':'原名'}`
-          +`（仅当前页 ${rows.length} 条的参考，完整影响与冲突在确认前由服务端预检）</small>`;
-      }else{preview.innerHTML='<b>尚未选满两个实体</b><span>先在查重结果中分别点击“合并后保留”和“作为重复项合并”。</span>';}
-      mergeButton.disabled=!keepInput.value||!dropInput.value||!!same||!confirm.checked;
+        preview.innerHTML=`<b>合并影响面</b><small>转移 ${impact.relations} 条关系${selfText}${supportText}（仅当前页参考）。下一步核对完整影响与冲突。</small>`;
+      }else if(ready){preview.innerHTML='<b>待核对合并影响</b><span>下一步由服务端读取这两条记录并检查合并影响。</span>';}
+      else{
+        const missing=keepInput.value?'选择要停用的重复项':dropInput.value?'选择要保留的实体':'从结果中选择两条实体';
+        preview.innerHTML=`<b>${missing}</b><span>两条实体可以来自不同次搜索。</span>`;
+      }
+      confirm.disabled=!ready||mergePending;
+      mergeButton.disabled=confirm.disabled||!confirm.checked;
       aliasButton.disabled=!keepInput.value||!aliasInput.value.trim();
-      governance.querySelectorAll('[data-keep]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.keep===keepInput.value)));
-      governance.querySelectorAll('[data-drop]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.drop===dropInput.value)));
+      resultPanel.querySelectorAll('.candidate').forEach(card=>{
+        const keepAction=card.querySelector('[data-keep]'),dropAction=card.querySelector('[data-drop]');
+        const isKept=keepAction.dataset.keep===keepInput.value,isDropped=dropAction.dataset.drop===dropInput.value;
+        keepAction.setAttribute('aria-pressed',String(isKept));dropAction.setAttribute('aria-pressed',String(isDropped));
+        card.dataset.role=isKept?'keep':isDropped?'drop':'';
+      });
     }
-    function decorateResults(){
-      const result=$('resolve-result'),candidates=[...result.querySelectorAll('.candidate')];if(!candidates.length)return;
-      const statusLine=result.querySelector(':scope>p');if(statusLine)statusLine.textContent='已完成查重，请从结果中选择实体。';
-      if(!result.querySelector('.governance-result-help'))result.insertAdjacentHTML('afterbegin','<div class="governance-result-help"><b>找到以下实体</b><span>每张卡片选择一种角色：保留其中一个，再把另一个作为重复项合并。如果这里只有一条，可先选择角色，再搜索另一个名称。</span></div>');
-      candidates.forEach(card=>{const id=card.querySelector('[data-keep]')?.dataset.keep,row=selectedRow(id),detail=card.querySelector('small');if(!row||!detail)return;detail.textContent=recordContext(row);detail.title='技术 ID：'+row.id;card.title='技术 ID：'+row.id;});
-      result.querySelectorAll('[data-keep]').forEach(button=>{button.textContent='合并后保留';button.title='这条记录会继续存在';button.onclick=()=>{keepInput.value=button.dataset.keep;syncSelection();};});
-      result.querySelectorAll('[data-drop]').forEach(button=>{button.textContent='作为重复项合并';button.title='这条记录会停用，关系转到保留实体';button.onclick=()=>{dropInput.value=button.dataset.drop;syncSelection();};});
+    function selectCandidate(id,target,other){
+      target.value=id;
+      if(other.value===id)other.value='';
       syncSelection();
     }
-    const resolveAction=$('resolve-entity').onclick;
-    $('resolve-entity').onclick=async()=>{await resolveAction();decorateResults();};
+    function decorateResults(){
+      const candidates=[...resultPanel.querySelectorAll('.candidate')];
+      const statusLine=resultPanel.querySelector(':scope>p');
+      if(statusLine){
+        statusLine.className='governance-result-status';
+        statusLine.setAttribute('role','status');
+        statusLine.textContent=candidates.length?`查重结果（${candidates.length}）`:'未找到匹配实体。试试其他名称或降低阈值。';
+      }
+      for(const card of candidates){
+        if(card.querySelector('.governance-candidate-actions'))continue;
+        const keepAction=card.querySelector('[data-keep]'),dropAction=card.querySelector('[data-drop]');
+        const id=keepAction.dataset.keep,row=selectedRow(id),name=card.querySelector('strong'),detail=card.querySelector('small');
+        const info=node('div','governance-candidate-info'),title=node('div','governance-candidate-title');
+        title.append(name);
+        if(Number.isFinite(row?.score))title.append(node('span','governance-match-score',row.score.toFixed(3)));
+        if(row)detail.textContent=`${recordContext(row)} · ${shortId(id)}`;
+        detail.title='技术 ID：'+id;
+        info.append(title,detail);
+        const roleActions=node('div','governance-candidate-actions');
+        keepAction.classList.add('secondary');
+        keepAction.textContent='保留';keepAction.setAttribute('aria-label',`保留 ${name.textContent}（${shortId(id)}）`);
+        dropAction.textContent='设为重复项';dropAction.setAttribute('aria-label',`将 ${name.textContent}（${shortId(id)}）设为重复项`);
+        keepAction.onclick=()=>selectCandidate(id,keepInput,dropInput);
+        dropAction.onclick=()=>selectCandidate(id,dropInput,keepInput);
+        roleActions.append(keepAction,dropAction);card.replaceChildren(info,roleActions);
+      }
+      syncSelection();
+    }
+    const resolveAction=resolveButton.onclick;
+    resolveButton.onclick=async()=>{duplicateFeedback.textContent='';await resolveAction();decorateResults();};
+    searchFields.addEventListener('keydown',event=>{
+      if(event.key==='Enter'&&!event.isComposing&&event.target.tagName==='INPUT'){
+        event.preventDefault();resolveButton.click();
+      }
+    });
+    const mergeAction=mergeButton.onclick;
+    if(mergeAction)mergeButton.onclick=async()=>{
+      mergePending=true;syncSelection();
+      try{await mergeAction();}finally{mergePending=false;syncSelection();}
+    };
     $('clear-governance-keep').onclick=()=>{keepInput.value='';syncSelection();};$('clear-governance-drop').onclick=()=>{dropInput.value='';syncSelection();};
     keepInput.oninput=syncSelection;dropInput.oninput=syncSelection;aliasInput.oninput=syncSelection;confirm.onchange=syncSelection;
-    governanceButton.addEventListener('click',syncSelection);
-    confirm.closest('label').lastChild.textContent='我确认：重复实体将停用，现有关系统一转到保留实体';
-    mergeButton.textContent='确认合并这两个实体';syncSelection();
+    confirm.closest('label').lastChild.textContent='我确认将停用重复实体，并把关系转到保留实体';
+    mergeButton.textContent='核对合并影响';syncSelection();
     /* 把服务端同名分组渲染成查重结果同款卡片，
        点一下就能选定"保留/合并"两个角色，不用再自己输入名称查一遍。 */
     renderDuplicateGroups=groups=>{

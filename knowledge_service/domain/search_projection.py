@@ -102,6 +102,12 @@ def projection_fingerprint(row):
     return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
 
+def version_vector_id(project_id, index_version, version_id):
+    identity = json.dumps([project_id, index_version, version_id],
+                          ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()
+
+
 def _body_projection(value, catalog, *, index_version):
     """Return the current visible body row, without externally generated vectors."""
     if not isinstance(value, ProjectionInput) or not isinstance(value.record, dict):
@@ -117,9 +123,7 @@ def _body_projection(value, catalog, *, index_version):
             raise ValueError('投影记录缺少身份字段: ' + key)
     if type(value.ontology_known) is not bool:
         raise ValueError('ontology_known 必须为布尔值')
-    identity = json.dumps([record['project_id'], index_version, record['version_id']],
-                          ensure_ascii=False, separators=(',', ':'))
-    row = dict(vector_id=hashlib.sha256(identity.encode('utf-8')).hexdigest(),
+    row = dict(vector_id=version_vector_id(record['project_id'], index_version, record['version_id']),
                index_version=index_version, project_id=record['project_id'],
                version_id=record['version_id'], ontology_id=(record.get('ontology_id')
                    if value.ontology_known else None), text='' if record.get('text') is None else record['text'],

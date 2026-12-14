@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from threading import Barrier
 
 import pytest
 
 from knowledge_service.repository import Repository
+from knowledge_service.repository.projection_inputs import ProjectionInputs
 from knowledge_service.services.projection_runtime import MilvusProjectionAdapter
 from knowledge_service.services.projection_sync import ProjectionSync
 from test_projection_sync import Encoder, MemoryMilvus
@@ -73,6 +75,97 @@ def test_outbox_sequence_survives_public_row_filter_and_acknowledges_revisions(t
     assert repo.projection_ready(project, 'milvus', 3)
     receipts = repo.projections.receipts.for_record_ids(project, built['index_version'], ['c'])
     assert receipts['c']['version_id'] == repo.get_record(project, 'c')['version_id']
+
+
+def test_batch_outbox_reads_projection_inputs_together(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'batch-projection')
+    project = repo.create_project('batch projection')['id']
+    external = MemoryMilvus()
+    sync = ProjectionSync(repo.projections, {'milvus': MilvusProjectionAdapter(
+        external, encoder=Encoder())}, schema_version=3)
+    sync.rebuild(project, 'milvus')
+    rows = [repo.put_record(project, {'id': key, 'kind': 'chunk', 'text': key}) for key in ('first', 'second')]
+    events = [('upsert', row['version_id'], row) for row in rows]
+    reference = [repo.projections._milvus_envelope(project, *event) for event in events]
+    calls = []
+    collect = ProjectionInputs.collect
+
+    def capture(self, project_id, *, version_ids):
+        calls.append(tuple(version_ids))
+        return collect(self, project_id, version_ids=version_ids)
+
+    monkeypatch.setattr(ProjectionInputs, 'collect', capture)
+    with repo.unit_of_work():
+        seqs = repo.projections._enqueue_batch(project, events)
+    assert calls == [tuple(row['version_id'] for row in rows)]
+    stored = repo._db.execute('SELECT payload FROM projection_outbox WHERE project_id=? '
+                              'AND seq BETWEEN ? AND ? ORDER BY seq', (project, *seqs)).fetchall()
+    assert [json.loads(event['payload'])['_milvus_projection'] for event in stored] == reference
+
+
+def test_published_milvus_batch_verifies_claim_without_renewing_each_check(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'delivery-lease')
+    lease_repo = Repository(tmp_path / 'delivery-lease', bootstrap=False)
+    project = repo.create_project('published delivery lease')['id']
+    native = MemoryMilvus()
+    adapter = MilvusProjectionAdapter(native, encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3,
+                          milvus_lease_store=lease_repo.projections)
+    sync.rebuild(project, 'milvus')
+    for identity in ('first', 'second'):
+        repo.put_record(project, {'id': identity, 'kind': 'chunk', 'text': identity})
+
+    def unexpected_renewal(*args, **kwargs):
+        pytest.fail('Published batches must not renew through the shared repository')
+
+    monkeypatch.setattr(repo.projections, 'renew_claim', unexpected_renewal)
+    assert int(sync.drain_once(project, 'milvus')) == 2
+    assert repo.projection_ready(project, 'milvus', 3)
+    assert {row['record_id'] for row in native.writes} == {'first', 'second'}
+
+    claim = lease_repo.projections.milvus_delivery_claim
+    checks = []
+
+    def observed(claimed, *, renew=False):
+        checks.append(renew)
+        return claim(claimed, renew=renew)
+
+    monkeypatch.setattr(lease_repo.projections, 'milvus_delivery_claim', observed)
+    for identity in ('third', 'fourth'):
+        repo.put_record(project, {'id': identity, 'kind': 'chunk', 'text': identity})
+    assert int(sync.drain_once(project, 'milvus')) == 2
+    assert checks.count(True) == 1
+    assert checks.count(False) >= 2
+
+
+def test_published_milvus_claim_loss_after_delete_prevents_next_write(tmp_path, monkeypatch):
+    repo = Repository(tmp_path / 'delivery-lease-loss')
+    lease_repo = Repository(tmp_path / 'delivery-lease-loss', bootstrap=False)
+    project = repo.create_project('published delivery interrupted')['id']
+    native = MemoryMilvus()
+    adapter = MilvusProjectionAdapter(native, encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3,
+                          milvus_lease_store=lease_repo.projections)
+    old = repo.put_record(project, {'id': 'old', 'kind': 'chunk', 'text': 'original'})
+    before = sync.rebuild(project, 'milvus')['applied_seq']
+    with repo.unit_of_work():
+        repo.projections.enqueue(project, 'tombstone', old['version_id'],
+                                 {'record_id': 'old', 'version_id': old['version_id']})
+    repo.put_record(project, {'id': 'new', 'kind': 'chunk', 'text': 'replacement'})
+
+    delete = native.delete_records
+
+    def expire_after_delete(record_ids, **scope):
+        delete(record_ids, **scope)
+        lease_repo._db.execute("UPDATE projection_cursors SET claim_until=clock_timestamp() "
+                               "WHERE project_id=? AND target='milvus'", (project,))
+
+    monkeypatch.setattr(native, 'delete_records', expire_after_delete)
+    assert int(sync.drain_once(project, 'milvus')) == 0
+    cursor = repo.projections.cursor(project, 'milvus')
+    assert any('old' in (ids or ()) for ids, _, _ in native.deletes)
+    assert cursor['applied_seq'] == before
+    assert 'new' not in {row['record_id'] for row in native.writes}
 
 
 def test_durable_validation_resumes_from_acknowledged_delta(tmp_path, monkeypatch):
@@ -262,6 +355,110 @@ class RejectingEncoder(Encoder):
         if any('rejected content' in text for text in texts):
             raise RuntimeError('embedding API HTTP 400; local encoding failed')
         return super().encode(texts)
+
+
+@pytest.mark.parametrize('pending_same_record', [False, True])
+def test_document_audit_only_waits_for_changes_to_its_records(tmp_path, pending_same_record):
+    from knowledge_service.services.projection_audit import IndexChangedDuringAudit, reconcile_milvus_index
+
+    repo = Repository(tmp_path / 'document-audit-scope')
+    project = repo.create_project('document audit scope')['id']
+    native = MemoryMilvus()
+    adapter = MilvusProjectionAdapter(native, encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3)
+    record = repo.put_record(project, {'id': 'target', 'kind': 'chunk', 'text': 'indexed'})
+    generation = sync.rebuild(project, 'milvus')['index_version']
+    if pending_same_record:
+        repo.put_record(project, {'id': 'target', 'kind': 'chunk', 'text': 'pending'},
+                        expected_version=record['version'])
+    else:
+        repo.put_record(project, {'id': 'other', 'kind': 'chunk', 'text': 'pending'})
+    request = {'scope': 'document', 'record_ids': ['target']}
+    if pending_same_record:
+        with pytest.raises(IndexChangedDuringAudit):
+            reconcile_milvus_index(repo, sync, project, request, lambda *_: None)
+    else:
+        result = reconcile_milvus_index(repo, sync, project, request, lambda *_: None)
+        assert (result['generation'], result['checked_records'], result['difference_count']) == (generation, 1, 0)
+
+
+@pytest.mark.parametrize('same_record', [False, True])
+def test_document_audit_fences_changes_delivered_during_native_read(tmp_path, monkeypatch, same_record):
+    from knowledge_service.services.projection_audit import IndexChangedDuringAudit, reconcile_milvus_index
+
+    repo = Repository(tmp_path / 'document-audit-race')
+    project = repo.create_project('document audit race')['id']
+    native = MemoryMilvus()
+    adapter = MilvusProjectionAdapter(native, encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3)
+    record = repo.put_record(project, {'id': 'target', 'kind': 'chunk', 'text': 'indexed'})
+    sync.rebuild(project, 'milvus')
+    read = adapter.read_records
+
+    def read_then_update(*args, **kwargs):
+        native_rows = read(*args, **kwargs)
+        if same_record:
+            repo.put_record(project, {'id': 'target', 'kind': 'chunk', 'text': 'new'},
+                            expected_version=record['version'])
+        else:
+            repo.put_record(project, {'id': 'other', 'kind': 'chunk', 'text': 'new'})
+        sync.drain_once(project, 'milvus')
+        return native_rows
+
+    monkeypatch.setattr(adapter, 'read_records', read_then_update)
+    request = {'scope': 'document', 'record_ids': ['target']}
+    if same_record:
+        with pytest.raises(IndexChangedDuringAudit):
+            reconcile_milvus_index(repo, sync, project, request, lambda *_: None)
+    else:
+        assert reconcile_milvus_index(repo, sync, project, request, lambda *_: None)['difference_count'] == 0
+
+
+def test_document_audit_retries_when_a_new_chunk_joins_its_selection(tmp_path, monkeypatch):
+    from knowledge_service.services.projection_audit import IndexChangedDuringAudit, reconcile_milvus_index
+
+    repo = Repository(tmp_path / 'document-audit-membership')
+    project = repo.create_project('document audit membership')['id']
+    adapter = MilvusProjectionAdapter(MemoryMilvus(), encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3)
+    document = repo.put_record(project, {'kind': 'document', 'text': 'document'})
+    repo.put_record(project, {'kind': 'chunk', 'text': 'first', 'source_id': document['id']})
+    sync.rebuild(project, 'milvus')
+    read = adapter.read_records
+
+    def read_then_add(*args, **kwargs):
+        native_rows = read(*args, **kwargs)
+        repo.put_record(project, {'kind': 'chunk', 'text': 'second', 'source_id': document['id']})
+        return native_rows
+
+    monkeypatch.setattr(adapter, 'read_records', read_then_add)
+    with pytest.raises(IndexChangedDuringAudit, match='范围在校验期间有变化'):
+        reconcile_milvus_index(repo, sync, project, {'scope': 'document', 'identifier': document['id']},
+                               lambda *_: None)
+
+
+def test_document_repair_requires_complete_index_for_its_verification(tmp_path, monkeypatch):
+    from knowledge_service.services import projection_audit
+
+    repo = Repository(tmp_path / 'document-repair-fence')
+    project = repo.create_project('document repair fence')['id']
+    native = MemoryMilvus()
+    adapter = MilvusProjectionAdapter(native, encoder=Encoder())
+    sync = ProjectionSync(repo.projections, {'milvus': adapter}, schema_version=3)
+    repo.put_record(project, {'id': 'target', 'kind': 'chunk', 'text': 'repair me'})
+    sync.rebuild(project, 'milvus')
+    native.rows.clear()
+
+    def nudge(project_id):
+        sync.drain_once(project_id, 'milvus')
+        repo.put_record(project_id, {'id': 'other', 'kind': 'chunk', 'text': 'not delivered yet'})
+
+    moments = iter((0, 0, 91))
+    monkeypatch.setattr(projection_audit, 'monotonic', lambda: next(moments))
+    monkeypatch.setattr(projection_audit, 'sleep', lambda _: None)
+    request = {'scope': 'document', 'record_ids': ['target'], 'repair': True}
+    result = projection_audit.reconcile_milvus_index(repo, sync, project, request, lambda *_: None, nudge=nudge)
+    assert result['repair_pending'] is True
 
 
 def test_single_failed_event_leaves_a_durable_gap_and_later_events_can_finish(tmp_path):

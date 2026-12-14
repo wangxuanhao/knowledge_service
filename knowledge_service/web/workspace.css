@@ -124,31 +124,89 @@ button:disabled{cursor:not-allowed}button:disabled:hover{filter:none}.discovery-
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 @media(max-width:700px){.cb-row{flex-wrap:wrap}.cb-field{min-width:100%;max-width:none}.cb-op{min-width:80px}.cb-value{flex:1 1 100%}.cb-date-from,.cb-date-to{flex:1 1 45%}.metadata-discovery{grid-template-columns:1fr}}
 
-/* Records use one consistent accordion language; governance is a guided workflow. */
-.record-governance>.entity-governance-panel{padding:17px!important;background:var(--ks-surface)}
-.record-governance .entity-governance-bar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch;gap:12px}
-.record-governance .governance-step{display:grid;grid-template-columns:minmax(0,1fr) auto;align-content:start;align-items:end;gap:9px;padding:14px;border:1px solid var(--ks-line);border-radius:9px;background:var(--ks-surface);min-width:0}
-.record-governance .governance-step>header{grid-column:1/-1;display:flex;align-items:flex-start;gap:9px;padding-bottom:10px;border-bottom:1px solid var(--ks-line)}
-.record-governance .governance-step>header>b{display:grid;place-items:center;width:25px;height:25px;flex:0 0 25px;border-radius:50%;background:var(--ks-sunken);color:#2b684f;font-size:11px}
-.record-governance .governance-step h3{margin:0;color:#2c5142;font-size:13px}.record-governance .governance-step header small{display:block;margin-top:2px;font-size:11px;line-height:1.45}
-.record-governance .governance-step label{min-width:0;margin:0;font-size:11px;color:#5e7469}.record-governance .governance-step input{width:100%;height:36px;margin-top:5px;font-size:11px}
-.record-governance .governance-step button{height:36px;padding:7px 10px;align-self:end;white-space:nowrap;font-size:11px}.record-governance .governance-step label:first-of-type{grid-column:1/-1}
-.record-governance .governance-step-risk{border-color:var(--ks-amber-line);background:var(--ks-surface)}.record-governance .governance-step-risk>header>b{background:var(--ks-danger-soft);color:#9a6223}
-.record-governance .governance-step-risk .merge-check{grid-column:1/-1;display:flex;align-items:center;gap:7px;padding:8px 10px;background:var(--ks-surface);border-radius:6px;color:#79521f}.record-governance .governance-step-risk .merge-check input{width:auto;height:auto;margin:0}
-.record-governance .governance-note{margin:13px 2px 0;padding:9px 11px;border-left:3px solid var(--ks-line);background:var(--ks-sunken);color:#587064;font-size:11px;line-height:1.65}
-.record-governance #resolve-result:not(:empty),.record-governance #operations:not(:empty){margin-top:14px;padding:13px;border:1px solid var(--ks-line);border-radius:8px;background:var(--ks-surface)}
+/* Manual duplicate review inside the ledger drawer. */
+.record-governance .entity-governance-bar{
+  display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);align-items:start;gap:20px;
+}
+.record-governance :is(.governance-lookup,.governance-review){
+  min-width:0;padding:16px;border:1px solid var(--ui-line,#d5e4e4);border-radius:10px;background:var(--ui-surface,#fff);
+}
+.record-governance .governance-review{position:sticky;top:0;background:var(--ui-surface-2,#eef5f5)}
+.record-governance .entity-governance-bar h3{margin:0 0 14px;color:var(--ui-ink,#124242);font-size:16px;line-height:1.4}
+.record-governance :is(.governance-search-fields,.governance-alias-fields){display:grid;align-items:end;gap:8px}
+.record-governance .governance-search-fields{grid-template-columns:minmax(0,1fr) 70px auto}
+.record-governance .governance-alias-fields{grid-template-columns:minmax(0,1fr) auto;margin-top:10px}
+.record-governance .entity-governance-bar label{min-width:0;margin:0;color:var(--ui-ink-2,#3d5e5e);font-size:12px;font-weight:600}
+.record-governance .entity-governance-bar input:not([type=checkbox]){width:100%;height:38px;margin:4px 0 0;font-size:13px}
+.record-governance .entity-governance-bar button{
+  width:auto;height:auto;min-height:34px;margin:0;padding:6px 10px;font-size:12px;line-height:1.4;box-shadow:none;
+}
+.record-governance :is(.governance-search-fields,.governance-alias-fields) button{min-height:38px}
+.record-governance #ledger-find-duplicates{margin-top:10px}
+.record-governance #ledger-duplicate-feedback{margin:8px 0 0;color:var(--ui-ink-2,#3d5e5e);font-size:12px}
+.record-governance #ledger-duplicate-feedback:empty{display:none}
+.record-governance #resolve-result:not(:empty){
+  display:grid;gap:6px;max-height:min(54vh,480px);margin-top:16px;padding:0;border:0;overflow:auto;scrollbar-gutter:stable;
+}
+.record-governance #resolve-result:not(:empty)+.governance-result-hint{display:none}
+.record-governance :is(.governance-result-hint,.governance-result-status){
+  margin:0;color:var(--ui-ink-2,#3d5e5e);font-size:12px;line-height:1.6;
+}
+.record-governance .governance-result-hint{margin:14px 0 0;padding:10px 12px;border-radius:6px;background:var(--ui-surface-2,#eef5f5)}
+.record-governance #resolve-result .candidate{
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;
+  min-width:0;margin:0;padding:9px 10px;border:1px solid var(--ui-line,#d5e4e4);border-radius:7px;background:var(--ui-surface,#fff);
+}
+.record-governance .governance-candidate-info{flex:1 1 130px;min-width:0;overflow-wrap:anywhere}
+.record-governance .governance-candidate-title{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;font-size:14px;line-height:1.5}
+.record-governance .governance-match-score{
+  padding:1px 5px;border-radius:4px;background:var(--ui-surface-2,#eef5f5);color:var(--ui-ink-2,#3d5e5e);
+  font-size:11px;font-variant-numeric:tabular-nums;
+}
+.record-governance .governance-candidate-info small{display:block;margin:2px 0 0;color:var(--ui-ink-2,#3d5e5e);font-size:11px;line-height:1.5}
+.record-governance .governance-candidate-actions{display:flex;flex-wrap:wrap;gap:6px}
+.record-governance #resolve-result .candidate[data-role=keep]{border-color:#8fbcac;background:#f1f8f4}
+.record-governance #resolve-result .candidate[data-role=drop]{border-color:#d9b48b;background:#fff8ef}
+.record-governance #resolve-result [data-keep][aria-pressed=true]{border-color:#25654f;background:#25654f;color:#fff}
+.record-governance #resolve-result [data-drop][aria-pressed=true]{border-color:#9b5d24;background:#9b5d24;color:#fff}
 .record-governance .governance-technical-id{display:none}
-.record-governance .governance-selection{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:74px;padding:11px 12px;border:1px solid var(--ks-line);border-left:4px solid #3c8765;border-radius:8px;background:var(--ks-surface)}
-.record-governance .governance-selection.is-empty{border-color:var(--ks-line);border-left-color:var(--ks-line);background:var(--ks-surface)}
-.record-governance .governance-selection>div{display:grid;min-width:0;gap:2px}.record-governance .governance-selection small{color:#49705e;font-size:11px;letter-spacing:.08em}.record-governance .governance-selection strong{overflow:hidden;color:#204b39;font-size:14px;text-overflow:ellipsis;white-space:nowrap}.record-governance .governance-selection span{color:#73847b;font-size:11px}.record-governance .governance-selection button{height:auto;padding:5px 8px}
-.record-governance .governance-merge-preview{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr);align-items:center;gap:6px 8px;min-height:50px;padding:9px 10px;border:1px solid var(--ks-amber-line);border-radius:7px;background:var(--ks-surface);text-align:left;overflow-wrap:anywhere}
-.record-governance .governance-merge-preview b{color:#654519}.record-governance .governance-merge-preview span{color:#926321;font-size:11px}.record-governance .governance-merge-preview small{grid-column:1/-1;text-align:left}
-@media(min-width:701px){.record-governance .governance-merge-preview:has(>small){grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);text-align:center}}
-.record-governance .governance-merge-preview.is-error{background:var(--ks-sunken)}.record-governance .governance-merge-preview.is-error b{color:#a4432b}.record-governance .governance-merge-preview.is-error span{color:#7f5a50}
-.record-governance .governance-result-help{display:grid;gap:3px;margin:-2px -1px 9px;padding:10px 11px;border-radius:6px;background:var(--ks-sunken)}.record-governance .governance-result-help b{color:#275b45;font-size:12px}.record-governance .governance-result-help span{color:#647a6e;font-size:11px;line-height:1.55}
-.record-governance #resolve-result .candidate{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--ks-line)}.record-governance #resolve-result .candidate>strong{min-width:120px;color:#244d3c}.record-governance #resolve-result .candidate>small{flex:1 1 100%;order:3;color:#84938b;font-size:11px}.record-governance #resolve-result [data-keep],.record-governance #resolve-result [data-drop]{height:auto;padding:6px 9px}.record-governance #resolve-result [aria-pressed="true"]{border-color:#2f7958;background:#2f7958;color:#fff;box-shadow:0 0 0 2px #d7eadf}
-@media(max-width:1050px){.record-governance .entity-governance-bar{grid-template-columns:1fr 1fr}.record-governance .governance-step-risk{grid-column:1/-1}}
-@media(max-width:700px){.record-governance .entity-governance-bar{grid-template-columns:1fr}.record-governance .governance-step-risk{grid-column:auto}.record-governance .governance-step>*{min-width:0}.record-governance .governance-step button{width:auto}.record-governance .governance-selection{align-items:flex-start}.record-governance #resolve-result .candidate>button{flex:1}}
+.record-governance .governance-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.record-governance .governance-selection{
+  display:grid;justify-items:start;align-content:start;gap:4px;min-height:112px;min-width:0;padding:10px;
+  border:1px solid #8fbcac;border-top-width:3px;border-radius:7px;background:var(--ui-surface,#fff);overflow-wrap:anywhere;
+}
+.record-governance .governance-selection[data-role=drop]{border-color:#d9b48b}
+.record-governance .governance-selection small{color:#25654f;font-size:12px;font-weight:600}
+.record-governance .governance-selection[data-role=drop] small{color:#8b541f}
+.record-governance .governance-selection.is-empty{border-color:var(--ui-line-strong,#bed5d5);border-style:dashed;border-top-width:1px}
+.record-governance .governance-selection strong{font-size:14px;line-height:1.4}
+.record-governance .governance-selection :is(span,.is-empty strong){color:var(--ui-ink-2,#3d5e5e)}
+.record-governance .governance-selection span{font-size:11px;line-height:1.5}
+.record-governance .governance-selection span:empty{display:none}
+.record-governance .governance-selection button{min-height:30px;margin-top:2px;padding:4px 7px}
+.record-governance .governance-merge-preview{
+  display:grid;gap:4px;margin-top:12px;padding:10px 12px;border-radius:7px;background:var(--ui-surface,#fff);
+  font-size:13px;line-height:1.55;overflow-wrap:anywhere;
+}
+.record-governance .governance-merge-preview :is(span,small){font-size:12px;color:var(--ui-ink-2,#3d5e5e)}
+.record-governance .governance-merge-preview.is-error{background:#fff2e8;color:#8b481f}
+.record-governance .governance-alias{margin:12px 0;padding:0 0 12px;border-bottom:1px solid var(--ui-line,#d5e4e4)}
+.record-governance .governance-alias summary{margin:0;color:var(--ui-ink,#124242);font-size:12px;font-weight:600;cursor:pointer}
+.record-governance .governance-review .merge-check{
+  display:flex;align-items:flex-start;gap:8px;margin:0;padding:0;background:transparent;font-size:12px;font-weight:400;line-height:1.6;
+}
+.record-governance .merge-check input{flex:none;width:16px;height:16px;margin:2px 0 0;accent-color:var(--ui-accent,#0e7c7b)}
+.record-governance .governance-merge-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:8px;margin-top:14px}
+.record-governance .governance-merge-actions button{min-height:38px}
+.record-governance .governance-note{margin:14px 0 0;color:var(--ui-ink-2,#3d5e5e);font-size:11px;line-height:1.65}
+@media(max-width:780px){
+  .record-governance .entity-governance-bar{grid-template-columns:minmax(0,1fr);gap:12px}
+  .record-governance .governance-review{position:static}
+  .record-governance #resolve-result:not(:empty){max-height:none;overflow:visible;scrollbar-gutter:auto}
+}
+@media(max-width:400px){
+  .record-governance :is(.governance-lookup,.governance-review){padding:12px}
+}
 
 /* Retrieval follows the approved query / evidence / canvas hierarchy. */
 html,body{max-width:100%;overflow-x:hidden}body>aside{z-index:20}

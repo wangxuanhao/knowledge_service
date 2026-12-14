@@ -890,6 +890,9 @@ def test_merge_preview_states_the_impact_before_confirming(page):
     """合并是不可逆动作：确认之前必须看到影响面，且口径写清楚是按哪些记录统计的。"""
     page.click('#ledger-open-governance')
     page.click('#ledger-manual-merge')
+    lookup = page.locator('.governance-lookup')
+    review = page.locator('.governance-review')
+    assert lookup.bounding_box()['x'] < review.bounding_box()['x']
     page.click('#resolve-entity')
     page.wait_for_selector('#resolve-result [data-keep]', timeout=5000)
     cards = page.locator('#resolve-result .candidate')
@@ -899,6 +902,11 @@ def test_merge_preview_states_the_impact_before_confirming(page):
     instruction = prompt.locator('span').bounding_box()
     assert heading['width'] >= 105 and heading['y'] + heading['height'] <= instruction['y'] + 1
     cards.nth(1).locator('[data-drop]').click()               # e3 合并
+    kept = review.locator('[data-role="keep"]')
+    retired = review.locator('[data-role="drop"]')
+    assert kept.bounding_box()['y'] == pytest.approx(retired.bounding_box()['y'], abs=1)
+    assert cards.nth(0).get_attribute('data-role') == 'keep'
+    assert cards.nth(1).get_attribute('data-role') == 'drop'
     assert prompt.locator('small').bounding_box()['width'] >= prompt.bounding_box()['width'] - 30
     preview = page.inner_text('.governance-merge-preview')
     assert '影响面' in preview and '条关系' in preview
@@ -907,6 +915,15 @@ def test_merge_preview_states_the_impact_before_confirming(page):
     assert page.is_disabled('#merge-entities') is True        # 还没勾确认
     page.check('#merge-confirm')
     assert page.is_disabled('#merge-entities') is False
+    cards.nth(1).locator('[data-keep]').click()
+    assert page.input_value('#keep-id') == 'e3'
+    assert page.input_value('#drop-id') == ''
+    assert not page.is_checked('#merge-confirm')
+    assert page.is_disabled('#merge-entities')
+
+    page.set_viewport_size({'width': 360, 'height': 800})
+    assert lookup.bounding_box()['y'] < review.bounding_box()['y']
+    assert review.bounding_box()['x'] + review.bounding_box()['width'] <= 360
 
 
 def test_ledger_never_blanks_the_table_when_a_side_request_fails(page):

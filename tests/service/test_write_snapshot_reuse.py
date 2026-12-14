@@ -189,7 +189,7 @@ class WriteSnapshotReuseTests(unittest.TestCase):
             reads = 0
 
             @contextmanager
-            def _formal_write_transaction(self):
+            def _formal_write_transaction(self, project_id):
                 yield
 
             def _formal_write_snapshot_data(self, project):

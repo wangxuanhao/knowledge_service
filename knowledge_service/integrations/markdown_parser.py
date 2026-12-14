@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit, unquote
 import bleach
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 PARSER_VERSION = '1.4'
 IMAGE_LIMIT = 10 * 1024 * 1024
@@ -113,8 +114,10 @@ class SourceHTMLParser(HTMLParser):
     line_tags = {'p', 'div', 'table', 'tr', 'caption', 'li', 'blockquote', 'pre',
                  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'br', 'hr'}
 
-    def __init__(self):
+    def __init__(self, *, html_document=False):
         super().__init__(convert_charrefs=True)
+        if html_document:
+            self.blocked_tags = self.blocked_tags | {'head', 'title'}
         self.context = []
         self.blocked = []
         self.register_image = None
@@ -260,14 +263,18 @@ class MarkdownParser:
     def __init__(self):
         self.md = MarkdownIt('commonmark', {'html': True}).enable('table')
 
-    def parse(self, text, document_version_id=''):
-        tokens = self.md.parse(text)
+    def parse(self, text, document_version_id='', *, html_document=False):
         lines = text.splitlines(keepends=True)
+        if html_document:
+            # Keep HTML parser state across blank lines and indented markup.
+            tokens = [Token('html_block', '', 0, map=[0, len(lines)], content=text)] if lines else []
+        else:
+            tokens = self.md.parse(text)
         offsets = [0]
         for line in lines:
             offsets.append(offsets[-1] + len(line))
         blocks, images, headings = [], [], []
-        html_parser = SourceHTMLParser()
+        html_parser = SourceHTMLParser(html_document=html_document)
         index = 0
         while index < len(tokens):
             token = tokens[index]
@@ -367,6 +374,11 @@ class MarkdownParser:
 
 def parse_markdown(text, document_version_id=''):
     return MarkdownParser().parse(text, document_version_id)
+
+
+def parse_html(text, document_version_id=''):
+    """Render a standalone HTML document using the source markup allowlist."""
+    return MarkdownParser().parse(text, document_version_id, html_document=True)
 
 
 def _table_chunk_ranges(text, payload, header_end, max_chars):

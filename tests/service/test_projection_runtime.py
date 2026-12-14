@@ -1,5 +1,6 @@
 import pytest
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from knowledge_service.domain.search_filter_catalog import default_catalog
@@ -121,6 +122,48 @@ def test_milvus_adapter_rejects_envelopes_outside_the_frozen_project_build(misma
     assert store.upserts == store.deletes == []
 
 
+@pytest.mark.parametrize('change', ['labels', 'text', 'missing_previous'])
+def test_chunk_replacement_reuses_only_a_matching_previous_embedding(change):
+    store, encoder = RecordingMilvus(), RecordingEncoder()
+
+    def read_projection_embeddings(vector_ids, *, project_id, index_version, catalog):
+        assert catalog == CATALOG
+        return [row for (project, generation, _), row in store.rows.items()
+                if project == project_id and generation == index_version and row['vector_id'] in vector_ids]
+
+    store.read_projection_embeddings = read_projection_embeddings
+    store.dim = 1
+    adapter = MilvusProjectionAdapter(store, encoder=encoder)
+    params = {'index_version': 1, 'catalog': CATALOG, 'fence': 'claim'}
+    adapter.apply('project', event(1), **params)
+    stored = store.rows[('project', 1, 'record')]
+    stored['embedding'] = [0.25]
+    old_vector = stored['vector_id']
+    remove = event(2, 'tombstone')
+    remove['version_id'] = remove['payload']['version_id'] = 'version-1'
+    replace_event = event(3)
+    payload = replace_event['payload']
+    payload['metadata'] = {'applicability': {'businesses': {'mode': 'specific', 'values': ['零售']}}}
+    if change == 'text':
+        payload['text'] = 'updated text'
+    if change == 'missing_previous':
+        store.rows.clear()
+    row = build_projection(ProjectionInput(payload), CATALOG, index_version=1)
+    payload['_milvus_projection'].update(row=row, rows=[row], record_id='record')
+    encoder.encoded.clear()
+
+    adapter.apply_batch('project', [remove, replace_event], lease_is_current=lambda: True, **params)
+
+    updated = store.rows[('project', 1, 'record')]
+    assert updated['version_id'] == 'version-3' and updated['vector_id'] != old_vector
+    assert updated['business_values'] == ['零售']
+    if change == 'labels':
+        assert encoder.encoded == [] and updated['embedding'] == [0.25]
+        assert store.deletes == [(['record'], 'project', 1, CATALOG.fingerprint)]
+    else:
+        assert encoder.encoded == [[payload['text']]] and updated['embedding'] == [1.0]
+
+
 def test_milvus_adapter_resolves_a_store_reconnected_after_startup():
     current = {'store': None}
     encoder = RecordingEncoder()
@@ -135,6 +178,46 @@ def test_milvus_adapter_resolves_a_store_reconnected_after_startup():
                          index_version=1, catalog=CATALOG) is True
     assert len(current['store'].upserts) == 1
     assert encoder.encoded == [['text']]
+
+
+def test_large_entity_event_encodes_once_without_blocking_other_delivery():
+    encoding, resume = threading.Event(), threading.Event()
+
+    class PausingEncoder(RecordingEncoder):
+        def encode(self, texts):
+            if texts[0] == '美团':
+                encoding.set()
+                assert resume.wait(5)
+            return super().encode(texts)
+
+    encoder = PausingEncoder()
+    store = RecordingMilvus()
+    adapter = MilvusProjectionAdapter(store, encoder=encoder)
+    value = event(2)
+    envelope = value['payload']['_milvus_projection']
+    prototype = dict(envelope['row'], text='美团', kind='entity', support_context_version=1)
+    rows = [dict(prototype, vector_id=f'vector-{i}', support_context_id=f'context-{i}')
+            for i in range(454)]
+    envelope.update(record_id=prototype['record_id'], rows=rows)
+    kwargs = dict(fence='claim', index_version=1, catalog=CATALOG)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        large = pool.submit(adapter.apply_batch, 'project', [value],
+                            lease_is_current=lambda: True, **kwargs)
+        try:
+            assert encoding.wait(5)
+            other = pool.submit(adapter.apply, 'other', event(3, project='other'), **kwargs)
+            assert other.result(timeout=2)
+            assert store.deletes == []
+        finally:
+            resume.set()
+        assert large.result(timeout=5)
+
+    assert encoder.encoded == [['text'], ['美团']]
+    writes = [batch for batch, project, _, _ in store.upserts if project == 'project']
+    assert all(len(batch) <= adapter.BATCH_SIZE for batch in writes)
+    assert [row for batch in writes for row in batch] == [dict(row, embedding=[1.0]) for row in rows]
+    assert [ids for ids, project, _, _ in store.deletes if project == 'project'] == [['record']]
 
 
 def test_milvus_adapter_lost_fence_after_write_refuses_ack_and_further_writes():

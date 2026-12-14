@@ -24,7 +24,8 @@ from ..models import UploadOptions,IngestBatchSettings
 from ..repository.preparation_store import PreparationStore,encoded
 from ..integrations.document_package import SingleDocumentPackageReader
 from ..integrations.document_attachments import PdfAttachments
-from ..integrations.markdown_parser import parse_markdown
+from ..integrations.document_parser import HTML_EXTENSIONS
+from ..integrations.markdown_parser import parse_html, parse_markdown
 from ..integrations.pdf_preview import render_immutable_pdf_page
 
 LOG = logging.getLogger(__name__)
@@ -98,7 +99,8 @@ def _parser_runtime():
     root=Path(__file__).resolve().parents[1]
     code=['integrations/document_parser.py','integrations/document_package.py','integrations/image_ocr.py',
           'integrations/video_asr.py','services/source_ingest.py','services/image_ocr.py','services/video_asr.py',
-          'services/source_documents.py','services/source_media.py','integrations/markdown_parser.py','integrations/document_media.py']
+          'services/source_documents.py','services/source_media.py','integrations/markdown_parser.py',
+          'integrations/document_media.py','integrations/pdf_text_layer.py']
     versions={path:hashlib.sha256((root/path).read_bytes()).hexdigest() for path in code}
     legacy_media_keys = {'KG_IMAGE_OCR_BACKEND', 'KG_IMAGE_OCR_PROTOCOL', 'KG_IMAGE_OCR_URL',
                          'KG_IMAGE_OCR_MODEL', 'KG_IMAGE_OCR_API_KEY'}
@@ -115,7 +117,7 @@ def _parser_runtime():
             if key=='KG_DOCUMENT_ARTIFACTS_PATH' and not path.is_absolute():path=root.parent/path
             model_config[key]=str(path.resolve())
     runtime={}
-    for package in ('docling','docling-core','rapidocr','onnxruntime','funasr','torch','semantica'):
+    for package in ('docling','docling-core','rapidocr','onnxruntime','funasr','torch','semantica','pypdfium2'):
         try:runtime[package]=version(package)
         except PackageNotFoundError:runtime[package]=None
     # An unchanged model directory string must not hide replaced model artifacts.
@@ -551,7 +553,9 @@ class Preparations:
             rendered=docx_html(data)
             return dict(html=rendered['html'],warnings=(rendered['warnings']+warnings)[:100])
         else:raise ValueError('该格式请打开原件预览；可下载原件核对版式')
-        parsed=parse_markdown(text,uuid4().hex)
+        source_suffix=Path(primary_path).suffix.lower() if primary_path else suffix
+        parse_source=parse_html if source_suffix in HTML_EXTENSIONS else parse_markdown
+        parsed=parse_source(text,uuid4().hex)
         pdfs=PdfAttachments(parsed['rendered_html'])
         rendered=pdfs.html
         images=parsed.get('images',[])
@@ -623,7 +627,8 @@ class Preparations:
                 primary = reader.validate_upload(data)['entry']
                 members, _ = reader._members(archive)
                 text = archive.read(members[primary]).decode('utf-8-sig')
-                pdfs = PdfAttachments(parse_markdown(text)['rendered_html'], include_html=False)
+                parse_source = parse_html if Path(primary).suffix.lower() in HTML_EXTENSIONS else parse_markdown
+                pdfs = PdfAttachments(parse_source(text)['rendered_html'], include_html=False)
                 # Keep only ZIP entry metadata and links for exact staged bytes.
                 with self._attachment_indexes_lock:
                     self._attachment_indexes[key] = (primary, members, pdfs)

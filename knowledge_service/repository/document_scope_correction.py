@@ -1,5 +1,8 @@
 """Bounded authority reads and atomic writes for a document scope correction."""
 import json
+from uuid import uuid4
+
+from psycopg.errors import LockNotAvailable
 
 from .assertions_store import AssertionStore, SCOPE_REVIEW_PREFIX
 from .scoped_reads import _support_matches_record
@@ -9,15 +12,20 @@ SYSTEM_FIELDS = {'project_id', 'version', 'version_id', 'recorded_at', 'supersed
 COMPARISON_REVIEW_PREFIX = 'comparison-scope-review:'
 
 
+class ScopeDocumentsBusy(LockNotAvailable):
+    def __init__(self, document_ids):
+        super().__init__('资料写锁正被占用')
+        self.document_ids = tuple(document_ids)
+
+
 class DocumentScopeStore:
     def __init__(self, repository):
         self.repo = repository
         self.db = repository._db
 
-    def lock_write_dependencies(self):
+    def lock_write_dependencies(self, project_id):
         """Freeze formal records and related comparisons in the caller's transaction."""
-        self.repo._lock_project_write_tables()
-        self.db.execute('LOCK TABLE regulatory_comparisons IN SHARE ROW EXCLUSIVE MODE')
+        self.repo._lock_project_write(project_id)
 
     def active_task(self, project_id, document):
         item = self.db.execute("""SELECT id,batch_id,status FROM ingest_batch_items
@@ -99,6 +107,38 @@ class DocumentScopeStore:
               AND (regulation_document_id=? OR rule_document_id=?) AND status<>'rejected' ORDER BY id""",
             (project_id, document_id, document_id)).fetchall()
         return [dict(row) for row in rows]
+
+    def lock_scope_batch(self, project_id, document_ids):
+        # Match the document-before-project order of single-document revisions.
+        self.db.execute("SET LOCAL lock_timeout = '350ms'")
+        attempts = self.db.execute('''
+            SELECT id, pg_try_advisory_xact_lock(hashtextextended(? || id,0)) AS acquired
+            FROM unnest(?::text[]) WITH ORDINALITY AS keys(id,ordinal) ORDER BY ordinal
+            ''', ('document-reprocess:' + project_id + ':', sorted(document_ids))).fetchall()
+        blocked = [attempt['id'] for attempt in attempts if not attempt['acquired']]
+        if blocked:
+            raise ScopeDocumentsBusy(blocked)
+        if not self.db.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(?,0)) AS acquired',
+                               (project_id,)).fetchone()['acquired']:
+            raise LockNotAvailable('项目写锁正被占用')
+
+    def write_scope_batch(self, project_id, plans):
+        revisions, chunk_versions = [], {}
+        for plan in plans:
+            operation = self.repo._reserve_record_operation(project_id)
+            version = str(uuid4())
+            revisions.append((plan['document'], self._record_payload(plan['revision']),
+                              version, operation.recorded_at))
+            for old, incoming in plan['chunk_updates']:
+                chunk_version = str(uuid4())
+                body = self._record_payload(incoming)
+                body['metadata'] = {**body['metadata'], 'source_version_id': version}
+                revisions.append((old, body, chunk_version, operation.recorded_at))
+                chunk_versions[old['version_id']] = chunk_version
+        records = self.repo._write_scope_record_revisions(project_id, revisions)
+        self._copy_source_spans(project_id, chunk_versions)
+        documents = {record['id']: record for record in records if record['kind'] == 'document'}
+        return documents, [(revision[0], record) for revision, record in zip(revisions, records)]
 
     def write_revision(self, project_id, old, new, chunk_updates):
         operation = self.repo._reserve_record_operation(project_id)

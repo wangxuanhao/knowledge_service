@@ -37,6 +37,9 @@ class ApplicationData:
     def unit_of_work(self, *, serializable=False):
         return self.__repository.unit_of_work(serializable=serializable)
 
+    def delete_project(self, project_id):
+        return self.__repository.delete_project_on_separate_connection(project_id)
+
     # 断言表示某次来源出现或审核对正式知识的支撑。台账先分页拿记录 ID，再一次取这一页的证据，减少逐行发请求。
     def assertions_batch(self, project_id, record_ids):
         """Bounded evidence for a displayed ledger page."""

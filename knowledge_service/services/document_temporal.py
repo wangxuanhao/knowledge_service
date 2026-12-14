@@ -13,12 +13,16 @@ from zoneinfo import ZoneInfo
 from ..core.time import normalize_time
 
 
-RESOLVER_VERSION = 'document-temporal-v3'
+RESOLVER_VERSION = 'document-temporal-v4'
 TIMEZONE = 'Asia/Shanghai'
 _DATE = (r'\d{4}(?:年\d{1,2}月\d{1,2}日|[-/]\d{1,2}[-/]\d{1,2})'
          r'(?:[T \t]?\d{1,2}[:：]\d{2}(?:[:：]\d{2}(?:\.\d{1,6})?)?'
          r'(?:Z|[+-]\d{2}:?\d{2})?)?')
 _DATES = re.compile(_DATE)
+_SPACED_CHINESE_DATE = r'\d{4}[ \t]*年[ \t]*\d{1,2}[ \t]*月[ \t]*\d{1,2}[ \t]*日'
+_PUBLICATION_BYLINE = re.compile(
+    rf'[ \t]*(?:#{{1,6}}[ \t]+)?(?P<date>{_DATE}|{_SPACED_CHINESE_DATE})'
+    r'[ \t]*(?:首次[ \t]*)?(?:发布|公布)(?:[ \t]*[。.])?[ \t]*')
 _FIELDS = ('published_at', 'valid_from', 'valid_until', 'revised_at')
 _HEADERS = {'发布日期': 'published_at', '发布时间': 'published_at',
             '公布日期': 'published_at', '公布时间': 'published_at',
@@ -50,6 +54,7 @@ _TENTATIVE_START = re.compile(r'预计|计划|原定|暂定|拟(?:于|自|定|�
 
 
 def _parse_date(raw, inclusive=False):
+    raw = re.sub(r'[ \t]*([年月日])[ \t]*', r'\1', raw)
     value = raw.replace('：', ':').replace('年', '-').replace('月', '-').replace('日', '').replace('/', '-')
     match = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})(.*)$', value)
     year, month, day, clock = match.groups()
@@ -195,13 +200,32 @@ def _header_dates(line, header):
         yield action.lastgroup if action else field, date
 
 
+def _leading_publication(text, masked, supplied_title):
+    """Find an unmasked publication byline at the start or just below the title."""
+    lines = re.finditer(r'^[ \t]*\S[^\r\n]*', text, re.MULTILINE)
+    first = next(lines, None)
+    if first is None:
+        return None
+    publication = _PUBLICATION_BYLINE.fullmatch(text, *first.span())
+    if publication is None:
+        title = masked[first.start():first.end()].strip()
+        if not title or not (title == supplied_title or re.match(r'#{1,6}[ \t]+\S', title)):
+            return None
+        second = next(lines, None)
+        if second is not None:
+            publication = _PUBLICATION_BYLINE.fullmatch(text, *second.span())
+    if publication and publication[0] == masked[publication.start():publication.end()]:
+        return publication
+    return None
+
+
 def _candidates(text, supplied_title, excluded_ranges):
     masked = temporal_evidence_text(text, excluded_ranges)
     result = {name: [] for name in _FIELDS}
     source_status = None
 
-    def add(name, match, kind, inclusive=False, base=0):
-        start, end = base + match.start(), base + match.end()
+    def add(name, match, kind, inclusive=False, base=0, *, group=0):
+        start, end = base + match.start(group), base + match.end(group)
         raw = text[start:end]
         candidate = {'raw': raw, 'start_char': start, 'end_char': end, 'kind': kind,
                      'value': None, 'timezone': TIMEZONE}
@@ -213,6 +237,10 @@ def _candidates(text, supplied_title, excluded_ranges):
             candidate['end_semantics'] = 'inclusive_day'
         if not any(item['start_char'] == start and item['end_char'] == end for item in result[name]):
             result[name].append(candidate)
+
+    publication = _leading_publication(text, masked, supplied_title)
+    if publication:
+        add('published_at', publication, 'header', group='date')
 
     # Header fields are accepted only in the leading metadata area.
     offset = 0

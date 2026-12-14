@@ -43,7 +43,7 @@
   };
   const LINKS = {
     parent: { title: '新增继承关系', from: '子类', to: '父类', submit: '确认新增继承', write: confirmParent },
-    relation: { title: '新增关联关系', from: '起点', to: '终点', submit: '确认建关系', write: confirmRelation },
+    relation: { title: '新增约束关系', from: '主体类', to: '客体类', submit: '确认新增约束关系', write: confirmRelation },
   };
 
   // 浅青（teal）语义色：与整站 theme.css 同一套（白纸面 + 深青/靛蓝/橄榄黄）。
@@ -770,15 +770,15 @@
     const input = M.mode === 'relation' ? mkEl('input', 'om-canvas-confirm-input') : null;
     if (input) {
       input.type = 'text';
-      input.placeholder = '关系名（如：属于）';
-      input.setAttribute('aria-label', '关系名');
+      input.placeholder = '约束关系名（如“属于”）';
+      input.setAttribute('aria-label', '约束关系名');
       actions.appendChild(input);
       setTimeout(() => { if (M.pending === pending) input.focus?.({preventScroll:true}); }, 0);
     }
     const save = mkButton(link.submit, async () => {
       if (M.saving || M.pending !== pending || M.ctx?.S?.preview) return;
       const name = (input?.value || '').trim();
-      if (input && !name) { status('请先填写关系名。', true); input.focus?.(); return; }
+      if (input && !name) { status('请先填写约束关系名。', true); input.focus?.(); return; }
 
       M.saving = pending;
       save.disabled = cancel.disabled = true;
@@ -813,12 +813,12 @@
 
   async function confirmRelation({ from, to }, label) {
     await createRelation(label, from, to);
-    return `已新增关系类型「${label}」，${labelOf(from)} → ${labelOf(to)}，已写入草案待审核。`;
+    return `约束关系「${label}」已写入草案待审核（${labelOf(from)} → ${labelOf(to)}）。`;
   }
 
   async function createRelation(labelZh, domainIri, rangeIri) {
     if (M.ctx && M.ctx.S && M.ctx.S.preview) throw new Error('历史版本只读，请先回到最新。');
-    if (!M.ctx || typeof M.ctx.createTerm !== 'function') throw new Error('主控未就绪，无法新建关系。');
+    if (!M.ctx || typeof M.ctx.createTerm !== 'function') throw new Error('主控未就绪，无法新增约束关系。');
     await M.ctx.createTerm({
       kind: 'relation', label: labelZh, label_zh: labelZh,
       domains: [domainIri], ranges: [rangeIri],
@@ -870,7 +870,7 @@
     const body = mkEl('div', 'om-canvas-legend-body');
     const items = [
       ['line inherit', '鼠尾草虚线 / 空心箭头 = 继承（子→父）'],
-      ['line rel', '青绿实线 / 实心箭头 = 业务关系（domain→range）'],
+      ['line rel', '青绿实线 / 实心箭头 = 约束关系（主体类 → 客体类）'],
       ['line pending', '橄榄黄虚线 = 待收下候选'],
       ['dot', '青绿边框 = 当前选中 · * = 已声明必填'],
     ];
@@ -929,13 +929,11 @@
     const pend = nodes.filter(x => x.state === 'pending').length;
     const classes = nodes.filter(x => x.kind === 'class').length;
     e.flatNotice.hidden = !isFlatHierarchy();
-    // 两个"关系"数必须分开说：左栏数的是本体里**有几条关系类型**，这里数的是**画得出几条线**
-    // （只有两端 domain/range 都知道才画得出来）。以前两边都写"关系 N"，同一屏出现
-    // "关系类型 9"和"关系 0"，用户第一反应就是"关系怎么没了"——这正是这轮反馈的起因。
+    // 每条画布约束线表示一个已声明的主体类和客体类组合。同一关系类型可对应多条线。
     const summary = (M.ctx && M.ctx.S && M.ctx.S.summary) || null;
     const relTotal = summary ? (summary.relations || []).filter(r => r.active !== false).length : null;
     e.stats.textContent = `实体类 ${classes} · 继承线 ${inh}`
-      + (relTotal === null ? ` · 关系线 ${rel}` : ` · 关系类型 ${relTotal} · 关系线 ${rel}`)
+      + (relTotal === null ? ` · 约束线 ${rel}` : ` · 关系类型 ${relTotal} · 约束线 ${rel}`)
       + (pend ? ` · 待收下 ${pend}` : '');
     // 历史版本是只读预览：编辑入口一律锁住，并把"去哪才能改"写在工具条上
     const locked = !!(M.ctx && M.ctx.S && M.ctx.S.preview);

@@ -37,19 +37,27 @@
     for(let i=0;i<count;i++)ordered.add(ordinary[count===1?Math.floor(ordinary.length/2):Math.floor(i*(ordinary.length-1)/(count-1))].id);
     return ordered;
   }
-  function avoidLabelOverlap(nodes,candidates,{project,measure,width,height,size=()=>[20,20]}){
-    const points=new Map(nodes.map(node=>[node.id,project(node)])),byId=new Map(nodes.map(node=>[node.id,node])),boxes=[],visible=new Set();
+  function avoidLabelOverlap(nodes,candidates,{project,measure,width,height,size=()=>[20,20],limit=Infinity}){
+    const onScreen=new Map(),symbols=[],boxes=[],visible=new Set();
+    for(const node of nodes){
+      const point=project(node);if(!point)continue;
+      const [x,y]=point,[w,h]=size(node);
+      const symbol={id:node.id,left:x-w/2,right:x+w/2,top:y-h/2,bottom:y+h/2};
+      if(symbol.right>=0&&symbol.left<=width&&symbol.bottom>=0&&symbol.top<=height)symbols.push(symbol);
+      if(x>=0&&x<width&&y>=0&&y<height)onScreen.set(node.id,{node,x,y,left:symbol.right+6});
+    }
     const intersects=(a,b)=>a.left<b.right+2&&a.right+2>b.left&&a.top<b.bottom+2&&a.bottom+2>b.top;
     for(const id of candidates){
-      const node=byId.get(id),point=points.get(id);if(!node||!point)continue;
-      const [x,y]=point,[w]=size(node),text=String(node.text||node.name||node.id),left=x+w/2+6;
+      if(visible.size>=limit)break;
+      const position=onScreen.get(id);if(!position)continue;
+      const {node,y,left}=position,text=String(node.text||node.name||node.id);
       const box={left,right:left+Math.min(128,measure(text)),top:y-7,bottom:y+7};
       if(box.left<0||box.right>width||box.top<0||box.bottom>height||boxes.some(other=>intersects(box,other)))continue;
-      if(nodes.some(other=>{if(other.id===id)return false;const [nx,ny]=points.get(other.id),[nw,nh]=size(other);return intersects(box,{left:nx-nw/2,right:nx+nw/2,top:ny-nh/2,bottom:ny+nh/2});}))continue;
+      if(symbols.some(symbol=>symbol.id!==id&&intersects(box,symbol)))continue;
       boxes.push(box);visible.add(id);
     }
     // Keep one on-screen priority name in an extremely dense local cluster.
-    if(!visible.size)for(const id of candidates){const p=points.get(id);if(p&&p[0]>=0&&p[0]<width&&p[1]>=0&&p[1]<height){visible.add(id);break;}}
+    if(limit>0&&!visible.size)for(const id of candidates){if(onScreen.has(id)){visible.add(id);break;}}
     return visible;
   }
   root.GraphAppearance=Object.freeze({tokens,colorFor,rgbFor,sizesFor,categoryKey,labelSize,labelsFor,avoidLabelOverlap});

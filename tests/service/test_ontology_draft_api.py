@@ -831,6 +831,50 @@ def test_one_click_review_approves_only_auto_approvable_and_reports_the_rest(
     assert retire[0]['operation_id'] not in decided
 
 
+@pytest.mark.parametrize('add_low_risk', [False, True])
+def test_explicit_batch_approves_high_risk_without_reason(workbench, add_low_risk):
+    client, project_id, ontology = workbench
+    draft = create_draft(client, project_id, ontology)
+    relation = 'https://example.test/ns#rel'
+    draft = command(client, project_id, draft, {
+        'action': 'retire_term', 'target_iri': relation, 'reason': '关系已失效'})
+    if add_low_risk:
+        draft = command(client, project_id, draft, {
+            'action': 'add_annotation', 'target_iri': 'https://example.test/ns#Root',
+            'predicate': 'http://www.w3.org/2000/01/rdf-schema#comment',
+            'value': 'Updated description'})
+    submitted = submit(client, project_id, draft)
+    path = f"/api/projects/{project_id}/ontology-drafts/{draft['id']}"
+    body = {
+        'expected_revision': submitted['revision'],
+        'expected_ontology_id': ontology['id'],
+        'validation_fingerprint': submitted['validation_fingerprint'],
+    }
+    plan = client.get(path + '/review-plan').json()
+    high = next(item for item in plan['items'] if item['target_iri'] == relation)
+    assert high['risk'] == 'high' and high['auto_approvable'] is False
+    assert high['approvable'] is True and plan['warnings'] == []
+    single = client.post(path + '/decisions/by-definition', json={
+        **body, 'target_iri': relation, 'action': 'approve'})
+    assert single.status_code == 422, single.text
+
+    response = client.post(path + '/decisions/batch-approve?view=receipt', json={
+        **body, 'include_high_risk': True})
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['batch']['approved'] == 1 + add_low_risk
+    assert high['batch_approvable_without_reason'] is True
+    assert result['batch']['skipped'] == 0
+    assert result['approval']['revision'] == submitted['revision'] + 1
+    assert {row['operation_id'] for row in result['approval']['decisions']} == {
+        item['operation_id'] for item in plan['items']}
+    for row in result['approval']['decisions']:
+        assert row['action'] == 'approve' and row['reason'] is None
+        assert row['actor'] and row['created_at']
+    assert client.get(path).json()['decisions'] == result['approval']['decisions']
+
+
 def test_one_click_review_is_stale_revision_safe(workbench):
     """一键审核带着过期修订号时必须整批拒绝，不产生部分决定。"""
     client, project_id, ontology = workbench

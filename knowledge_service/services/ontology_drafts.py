@@ -16,11 +16,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager
 import json
 import logging
-from threading import Thread
+from threading import Lock, Thread
 from uuid import uuid4
 
 from rdflib import Literal, RDF, RDFS, URIRef
@@ -47,6 +48,8 @@ from ..integrations.semantica_ontology import (
 )
 
 LOG = logging.getLogger(__name__)
+_PASSING_HISTORICAL_CHECKS = OrderedDict()
+_HISTORICAL_CHECK_LOCK = Lock()
 
 
 class OntologyDrafts(
@@ -998,10 +1001,12 @@ class OntologyDrafts(
             'issues': [], 'error': 'not_run',
         }
         try:
-            candidate_ontology = replay_operations(candidate_turtle, [
+            semantic_operations = [
                 _semantic_operation(row) for row in operations
                 if (row.get('validation') or {}).get('rebase_status') != 'conflict'
-                and not (row.get('validation') or {}).get('errors')])
+                and not (row.get('validation') or {}).get('errors')]
+            validation_base = candidate_turtle
+            candidate_ontology = replay_operations(validation_base, semantic_operations)
             candidate_turtle = candidate_ontology.graph.serialize(format='turtle')
             graph_report = validate_ontology_invariants(candidate_ontology)
             errors.extend(graph_report.get('errors') or [])
@@ -1046,22 +1051,17 @@ class OntologyDrafts(
                       'errors': []}
         prospective = {'conforms': not errors, 'errors': list(errors)}
         if not errors:
-            records = self.repository.current_records(
-                project_id, kinds=('entity', 'relation', 'attribute'))
-            formal = [row for row in records
-                      if row.get('kind') in {'entity', 'relation', 'attribute'}]
-            historical['checked_records'] = len(formal)
-            if formal:
-                historical_report = candidate_ontology.validate_timeline(formal)
-                if not historical_report.get('conforms'):
-                    historical['nonconforming_records'] = len(
-                        historical_report.get('errors') or [])
-                    historical['errors'] = historical_report.get('errors') or []
-                    info.append({
-                        'code': 'historical_impact', 'severity': 'info',
-                        'message': 'historical records do not satisfy the prospective ontology',
-                        'operation_ids': [], 'term_iris': [],
-                    })
+            checked, failure = self._validate_historical_records(
+                project_id, candidate_ontology, validation_base, semantic_operations)
+            historical['checked_records'] = checked
+            if failure is not None:
+                historical['nonconforming_records'] = len(failure)
+                historical['errors'] = failure
+                info.append({
+                    'code': 'historical_impact', 'severity': 'info',
+                    'message': 'historical records do not satisfy the prospective ontology',
+                    'operation_ids': [], 'term_iris': [],
+                })
         report = {
             'rule_version': self.validation_rule_version,
             'graph_integrity': graph_report,
@@ -1087,6 +1087,33 @@ class OntologyDrafts(
             'report': report,
         })
         return report, fingerprint, candidate_turtle
+
+    def _validate_historical_records(self, project_id, ontology, base_turtle, operations):
+        read_fingerprint = getattr(self.repository, 'formal_snapshot_fingerprint', None)
+        snapshot = read_fingerprint(project_id) if read_fingerprint else None
+        if snapshot is not None:
+            key = (project_id, self.validation_rule_version, snapshot, _fingerprint([base_turtle, operations]))
+            with _HISTORICAL_CHECK_LOCK:
+                if key in _PASSING_HISTORICAL_CHECKS:
+                    _PASSING_HISTORICAL_CHECKS.move_to_end(key)
+                    return _PASSING_HISTORICAL_CHECKS[key], None
+
+        kinds = ('entity', 'relation', 'attribute')
+        formal = [row for row in self.repository.current_records(project_id, kinds=kinds)
+                  if row.get('kind') in kinds]
+        if formal:
+            result = ontology.validate_timeline(formal)
+            if not result.get('conforms'):
+                return len(formal), result.get('errors') or []
+        # A concurrent change between the two reads prevents caching the result.
+        # Failed results always regenerate the detailed temporal/scope diagnostics.
+        if snapshot is not None and read_fingerprint(project_id) == snapshot:
+            with _HISTORICAL_CHECK_LOCK:
+                _PASSING_HISTORICAL_CHECKS[key] = len(formal)
+                _PASSING_HISTORICAL_CHECKS.move_to_end(key)
+                if len(_PASSING_HISTORICAL_CHECKS) > 16:
+                    _PASSING_HISTORICAL_CHECKS.popitem(last=False)
+        return len(formal), None
 
     @project_operation(LOG, '校验本体草案')
     def validate(self, project_id, draft_id, expected_revision):
@@ -1192,7 +1219,8 @@ class OntologyDrafts(
     def _decide(self, project_id, draft_id, expected_revision,
                 expected_ontology_id, validation_fingerprint, decisions,
                 acknowledged_warning_codes, actor, *, assisted_batch=False,
-                definition=None, review_history=None, receipt=False):
+                definition=None, review_history=None, receipt=False,
+                include_high_risk=False):
         actor = _text(actor, 'actor')
         quality_engine = self._prepare_quality_engine()
         with self.repository.unit_of_work():
@@ -1246,26 +1274,23 @@ class OntologyDrafts(
                     not (issue.get('operation_ids') or [])
                     for issue in report.get('errors') or [])
                 warning_codes = self._warning_codes(report)
-                if len(proposed) > 1 and definition is None:
-                    # 批量决定有两条通道，判据都在服务端：
-                    # ① 默认（严格）：只允许「服务端判定低风险 + 草案无警告」的批准；
-                    # ② assisted_batch=True（工作台「一键批准」）：允许「可批准且不需要写理由」的
-                    #    中风险变更 —— 阻断项、高风险项、草案带警告时的全部变更仍然一条都不放行。
-                    # 任何一条不满足就整批拒绝，绝不产生"批了一半"的决定。
+                if definition is None and (len(proposed) > 1 or include_high_risk):
+                    # 写入前按同一修订的校验结果复核整批资格，显式批量只有一条也复核。
                     def batch_allowed(item):
                         operation = operations.get(item.get('operation_id'))
-                        if item.get('action') != 'approve' or operation is None:
+                        if item.get('action') != 'approve' or operation is None or warning_codes:
                             return False
                         if not assisted_batch:
-                            return (is_batch_eligible(operation, ontology=turtle)
-                                    and not warning_codes)
+                            return is_batch_eligible(operation, ontology=turtle)
                         if operation['id'] in blocked_ids or has_unscoped_errors:
                             return False
-                        return not warning_codes and operation.get('risk') != 'high'
+                        if include_high_risk:
+                            return not (operation.get('validation') or {}).get('warnings')
+                        return operation.get('risk') != 'high'
 
                     if not all(batch_allowed(item) for item in proposed):
                         raise BatchNotAllowed(
-                            '批量决定包含不可批量的变更：阻断项、高风险项或需要写理由的变更必须逐条处理')
+                            '批量决定包含当前批量审核无法处理的变更，请重新读取审核计划')
                 saved = []
                 for item in proposed:
                     if not isinstance(item, dict):
@@ -1286,7 +1311,7 @@ class OntologyDrafts(
                     reason = item.get('reason')
                     if action in {'reject', 'request_changes'}:
                         reason = _text(reason, 'reason')
-                    if action == 'approve' and operation['risk'] == 'high':
+                    if action == 'approve' and operation['risk'] == 'high' and not include_high_risk:
                         reason = _text(reason, 'reason')
                     if action == 'approve' and warning_codes:
                         reason = _text(reason, 'reason')

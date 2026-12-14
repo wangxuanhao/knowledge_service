@@ -67,7 +67,7 @@ test('two-click relation creation delegates both endpoints to the canonical atom
   const f = fixture('graph', undefined, { globals: { api: async (url, body) => calls.push({url, body}), endpoint: suffix => '/p' + suffix },
     ctx: { S: { ontologyId: 'current-release' }, createTerm: async spec => calls.push(JSON.parse(JSON.stringify(spec))) } });
   t.after(() => f.canvas.destroy());
-  f.button('新增关联关系').listeners.click();
+  f.button('新增约束关系').listeners.click();
   assert.equal(f.cy.nodes('.is-focus').length,0);
   f.cy.$id('a').emit('tapstart').emit('tap');
   assert.deepEqual(f.cy.nodes('.is-focus').map(n=>n.id()),['a']);
@@ -75,7 +75,7 @@ test('two-click relation creation delegates both endpoints to the canonical atom
   assert.deepEqual(f.cy.nodes('.is-focus').map(n=>n.id()),['a','b']);
   const all = node => [node, ...node.children.flatMap(all)];
   all(f.host).find(x => x.tag === 'input').value = '属于';
-  await f.button('确认建关系').listeners.click();
+  await f.button('确认新增约束关系').listeners.click();
   for (let i=0;i<10;i++) await Promise.resolve();
   assert.deepEqual(calls, [{kind:'relation', label:'属于', label_zh:'属于', domains:['a'], ranges:['b']}]);
 });
@@ -84,14 +84,14 @@ test('canvas retains contextual connections with one generic creation menu elsew
   const f=fixture();t.after(()=>f.canvas.destroy());
   assert.equal(f.button('＋ 新建类'),undefined);
   assert.ok(f.button('新增继承关系'));
-  assert.ok(f.button('新增关联关系'));
+  assert.ok(f.button('新增约束关系'));
 });
 
 test('inheritance uses two explicit canvas picks and writes only after confirmation', async t => {
   const f = fixture(); t.after(() => f.canvas.destroy());
   f.canvas.render({ graph: f.graph, view: 'graph', selected: null });
   const parent = f.button('新增继承关系');
-  const relation = f.button('新增关联关系');
+  const relation = f.button('新增约束关系');
   assert.ok(parent, 'the inheritance entry uses an explicit creation label');
   assert.equal(parent.className, relation.className);
   assert.equal(parent.disabled, false);
@@ -345,19 +345,19 @@ test('drag cannot select a node or advance the two-click relation workflow', t =
   assert.deepEqual(f.selected, []);
   a.emit('tapstart'); a.emit('tap');
   assert.deepEqual(f.selected, ['a'], 'the next intentional click selects normally');
-  f.button('新增关联关系').listeners.click();
+  f.button('新增约束关系').listeners.click();
   a.emit('tapstart'); a.emit('drag'); a.emit('tap');
   f.cy.$id('b').emit('tapstart').emit('tap');
   const confirm = f.host.children[0].children.find(x => x.className === 'om-canvas-confirm');
   assert.equal(confirm.hidden, false);
-  assert.equal(f.button('确认建关系'), undefined, 'B must be the first endpoint after dragging A');
+  assert.equal(f.button('确认新增约束关系'), undefined, 'B must be the first endpoint after dragging A');
   assert.deepEqual(f.cy.nodes('.is-focus').map(n=>n.id()),['b']);
   assert.deepEqual(f.commands, []);
 });
 
 test('remounting a new project host clears gesture and link state', t => {
   const f = fixture('hierarchy'); t.after(() => f.canvas.destroy());
-  f.button('新增关联关系').listeners.click();
+  f.button('新增约束关系').listeners.click();
   f.cy.$id('a').emit('tapstart').emit('tap');
   f.cy.$id('b').emit('tapstart').emit('drag');
   const host = element('new-project');
@@ -442,7 +442,7 @@ test('link confirmation clears a wrapped toolbar', t => {
   const f = fixture(); t.after(() => f.canvas.destroy());
   const stage = f.host.children[0];
   stage.children.find(x => x.className === 'om-canvas-bar').offsetHeight = 90;
-  f.button('新增关联关系').listeners.click();
+  f.button('新增约束关系').listeners.click();
   f.cy.$id('a').emit('tapstart').emit('tap');
   f.cy.$id('b').emit('tapstart').emit('tap');
   const confirm = stage.children.find(x => x.className === 'om-canvas-confirm');

@@ -244,10 +244,12 @@
 :is(.duplicate-partition-dialog,.duplicate-partition-receipt) [data-tone="2"] { --group-ink:#36588c; --group-line:#aabedc; --group-wash:#eff4fc; }
 :is(.duplicate-partition-dialog,.duplicate-partition-receipt) [data-tone="3"] { --group-ink:#83455b; --group-line:#d7abb8; --group-wash:#faf0f3; }
 .duplicate-partition-body { min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 24px 18px; border-top:1px solid var(--duplicate-line); }
-.duplicate-partition-instructions { display:flex; flex-wrap:wrap; align-items:center; gap:7px 16px; padding:12px 0 9px; }
+.duplicate-partition-instructions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:7px 16px; padding:12px 0 9px; line-height:1.5rem; }
 .duplicate-partition-instructions label { margin:0 0 0 auto; align-items:center; color:var(--duplicate-muted); font-size:.81rem; }
-.partition-block-reason { font-size:.81rem; color:var(--duplicate-muted); }
-.partition-block-reason p { margin:.5em 0; }
+.duplicate-partition-instructions label input { margin:0; }
+.partition-block-reason { max-width:40%; font-size:.81rem; color:var(--duplicate-muted); }
+.partition-block-reason > summary { justify-content:flex-end; margin:0; font-size:var(--ui-fs-sm,12px); }
+.partition-block-reason p { margin:.5em 0; overflow-wrap:anywhere; }
 .duplicate-partition-members {
   border:1px solid var(--duplicate-line); border-radius:8px; max-width:100%;
   max-height:min(59dvh,650px);

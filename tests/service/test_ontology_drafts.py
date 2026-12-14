@@ -1245,6 +1245,35 @@ def test_impact_includes_formal_endpoint_and_constraint_references(tmp_path):
     assert changed['operations'][0]['risk'] == 'high'
 
 
+def test_draft_historical_validation_reuses_unchanged_formal_snapshot(tmp_path, monkeypatch):
+    repo, service, project_id, base = setup_service(tmp_path)
+    row = {'id': 'store', 'kind': 'entity', 'type': 'https://example.test/Child', 'text': '店铺'}
+    repo.put_record(project_id, row)
+    draft = service.create(project_id, base['id'], 'manual', 'validation cache', 'author')
+    draft = add_label(service, project_id, draft)
+    reads = []
+    current_records = repo.current_records
+
+    def read(project, kinds=None):
+        reads.append(kinds)
+        return current_records(project, kinds=kinds)
+
+    monkeypatch.setattr(repo, 'current_records', read)
+    first = service._compute_validation(project_id, draft, source_snapshot=[])
+    second = OntologyDrafts(repo)._compute_validation(project_id, draft, source_snapshot=[])
+    assert first[:2] == second[:2]
+    assert len(reads) == 1
+
+    repo.put_record(project_id, {'id': 'source', 'kind': 'document', 'text': '原文'})
+    service._compute_validation(project_id, draft, source_snapshot=[])
+    assert len(reads) == 1
+
+    repo.put_record(project_id, {**row, 'text': '修订的店铺'}, expected_version=1)
+    report, _, _ = service._compute_validation(project_id, draft, source_snapshot=[])
+    assert report['historical_impact']['checked_records'] == 1
+    assert len(reads) == 2
+
+
 def test_discovery_candidates_contribute_to_pending_risk(tmp_path):
     repo, service, project_id, base = setup_service(tmp_path)
     repo.put_record(project_id, {

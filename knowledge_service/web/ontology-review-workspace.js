@@ -10,6 +10,7 @@
     retire_term:'停用定义',restore_term:'恢复定义',add_annotation:'添加名称或说明',remove_annotation:'移除名称或说明'};
   const localName=value=>String(value||'').split(/[#/:]/).pop()||String(value||'未命名');
   const finalDecision=item=>['approve','reject'].includes(item.decision?.action);
+  const canBulkApprove=item=>!finalDecision(item)&&item.batch_approvable_without_reason===true;
   function terms(draft){
     const ontology=draft.ontology?.summary||draft.ontology||{};
     return ['classes','relations','attributes'].flatMap((key,i)=>(ontology[key]||[]).map(term=>({...term,reviewKind:['实体类型','关系类型','属性'][i]})));
@@ -178,8 +179,8 @@
       await save('/decisions/by-definition',{target_iri:group.iri,action,reason:reason.trim(),acknowledged_warning_codes:acknowledged},next);
     }
     async function bulkApprove(){
-      if(!(state.plan?.items||[]).some(item=>!item.decision&&item.auto_approvable===true))return;
-      await save('/decisions/batch-approve',{},true);
+      if(!(state.plan?.items||[]).some(canBulkApprove))return;
+      await save('/decisions/batch-approve',{include_high_risk:true},true);
     }
     return {state,load,select,setFilter,navigate,visible,decide,bulkApprove,close(){closed=true;++epoch;}};
   }
@@ -202,6 +203,7 @@
     list.setAttribute('aria-label','定义列表');detail.tabIndex=0;
     const previous=button('上一项',()=>controller.navigate(-1)),following=button('下一项',()=>controller.navigate(1));
     const retry=button('重新读取',()=>{void controller.load();}),bulk=button('批量批准',()=>{void execute(()=>controller.bulkApprove());});
+    bulk.title='批准当前草案中无警告、无阻断的待审变更（含高风险），无需填写理由';
     toolbar.append(filter,bulk,retry);body.append(list,detail);dialog.append(header,summary,knowledge,toolbar,feedback,body,footer);
     let reasonValue='',acknowledged=new Set(),shownIri=null,shownRevision=null,rulesDraft;
     const reason=el('textarea');reason.rows=2;reason.placeholder='说明批准或不批准的原因';reason.setAttribute('aria-label','处理理由');
@@ -248,7 +250,7 @@
         return;
       }
       const pending=state.groups.filter(g=>g.pending.length).length,total=state.plan?.items.length||0,done=state.plan?.items.filter(finalDecision).length||0;
-      const eligible=state.plan?.items.filter(i=>!i.decision&&i.auto_approvable===true).length||0;
+      const eligible=state.plan?.items.filter(canBulkApprove).length||0;
       dialog.setAttribute('aria-busy',String(state.busy||state.loading));
       summaryText.textContent=state.draft?`${state.groups.length} 个定义 · ${pending} 个待审核 · ${total} 项变更，已处理 ${done} 项`:'';
       progress.max=total||1;progress.value=done;progress.hidden=!state.draft;
@@ -276,7 +278,7 @@
         const keys=identity.keys?.length?` · 身份键 ${identity.keys.join('、')}`:' · 未配置身份键';
         detail.append(el('p','odr-identity',`实体身份规则 · ${identity.declared?'已声明':'默认'}${mode}${keys}`));
       }
-      const reasonLabels={medium_risk:'中风险变更：请核对定义与适用范围',high_risk:'高风险变更：需要理由与人工确认',
+      const reasonLabels={medium_risk:'中风险变更：请核对定义与适用范围',high_risk:'高风险变更：请核对影响范围',
         irreversible_action:'涉及停用等影响较大的操作',rebase_conflict:'与当前基线冲突，请先处理冲突',blocking_error:'校验未通过，请先修正相关问题',
         operation_warning:'此操作有警告，请确认影响',draft_warning_requires_acknowledgement:'草案有警告，需要逐项确认并填写理由',requires_review:'需要人工核对'};
       const riskReasons=[...new Set(active.items.flatMap(i=>i.reason_codes||[]))].filter(code=>code!=='low_risk_no_warning');
@@ -309,7 +311,7 @@
         const operation=(state.draft.operations||[]).find(op=>op.id===item.operation_id),change=el('section','odr-change');
         change.append(el('h4',null,actions[item.action]||item.action),el('span','odr-change-state',finalDecision(item)?item.decision.action==='approve'?'已批准':'已不批准':item.approvable?'待审核':'校验阻断'));
         for(const error of item.errors||[])change.append(el('p','odr-error',error.message||error.code));
-        if(item.risk==='high')change.append(el('p','odr-error','高风险变更：请核对影响并填写理由。'));
+        if(item.risk==='high')change.append(el('p','odr-error','高风险变更：请核对影响。单独批准时须填写理由。'));
         if(operation){
           const pair=el('dl','odr-values');
           for(const [key,label] of [['before','修改前'],['after','修改后']]){
@@ -331,7 +333,7 @@
       }
       detail.append(changes);
       if(active.pending.length){
-        detail.append(el('label','odr-reason-label',active.requiresReason?'处理理由（批准与不批准均必填）':'处理理由（不批准时必填）'));
+        detail.append(el('label','odr-reason-label',active.requiresReason?'处理理由（单独批准或不批准时必填）':'处理理由（不批准时必填）'));
         reason.value=reasonValue;reason.disabled=locked;detail.append(reason);
       }
       const technical=el('details','odr-technical');technical.append(el('summary',null,'技术详情（标识与原始操作）'),el('p',null,active.iri),el('pre',null,JSON.stringify(active.items.map(item=>({review:item,operation:(state.draft.operations||[]).find(op=>op.id===item.operation_id)})),null,2)));detail.append(technical);

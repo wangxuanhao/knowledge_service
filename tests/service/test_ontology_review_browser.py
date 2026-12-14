@@ -49,7 +49,7 @@ def review_browser_check(width, output=None):
           for(const operation of operations)operation.fingerprint='fp-'+operation.id;
           operations[0].evidence=[{quote:'资料中的定义原文'},'document-version:1'];
           window.fixtureDraft={id:'working',status:'pending',revision:5,submitted_at:'now',validation_fingerprint:'fp',base_ontology_id:'release',ontology:fixtureSummary,operations};
-          window.fixturePlan={revision:5,validation_fingerprint:'fp',warnings:[],items:operations.map(op=>({operation_id:op.id,operation_fingerprint:op.fingerprint,target_iri:op.target_iri,action:op.action,approvable:true,auto_approvable:true}))};
+          window.fixturePlan={revision:5,validation_fingerprint:'fp',warnings:[],items:operations.map(op=>({operation_id:op.id,operation_fingerprint:op.fingerprint,target_iri:op.target_iri,action:op.action,approvable:true,auto_approvable:true,batch_approvable_without_reason:true}))};
           fixturePlan.items[0].reason_codes=['medium_risk'];fixturePlan.items[0].impact={affected_records:6};
           window.fixtureCalls=[];window.delayReadiness=true;window.delayWrite=false;window.failWrite=false;window.fixtureGate={allowed:true};
           window.compactDraft=draft=>{
@@ -75,7 +75,8 @@ def review_browser_check(width, output=None):
               fixtureDraft={...fixtureDraft,revision:fixtureDraft.revision+1};
               const decisions=[];
               fixturePlan={...fixturePlan,revision:fixtureDraft.revision,items:fixturePlan.items.map(item=>{
-                if(item.decision||!(body.target_iri===item.target_iri||url.endsWith('/batch-approve')&&item.auto_approvable))return item;
+                const eligible=body.include_high_risk?item.batch_approvable_without_reason:item.auto_approvable;
+                if(item.decision||!(body.target_iri===item.target_iri||url.endsWith('/batch-approve')&&eligible))return item;
                 const decision={action:body.action||'approve',reason:body.reason,actor:'tester',created_at:'now'};
                 decisions.push({...decision,id:'decision-'+item.operation_id,operation_id:item.operation_id,operation_fingerprint:item.operation_fingerprint});
                 return {...item,decision};
@@ -148,11 +149,13 @@ def review_browser_check(width, output=None):
         # Server flags control high risk, warnings, and blocked approval.
         page.evaluate('''() => {
           fixturePlan.warnings=[{code:'scope_warning',message:'请确认此定义对关联知识的影响'}];
-          fixturePlan.items=fixturePlan.items.map(item=>item.target_iri==='urn:entity:1'?{...item,risk:'high',requires_reason:true,auto_approvable:false,
-            warnings:[{code:'scope_warning',message:item.operation_id.endsWith('create')?'涉及类型定义':'涉及名称或说明'}]}:item);
+          fixturePlan.items=fixturePlan.items.map(item=>({...item,auto_approvable:false,batch_approvable_without_reason:false,
+            ...(item.target_iri==='urn:entity:1'?{risk:'high',requires_reason:true,
+              warnings:[{code:'scope_warning',message:item.operation_id.endsWith('create')?'涉及类型定义':'涉及名称或说明'}]}:{})}));
         }''')
         dialog.get_by_role('button', name='重新读取', exact=True).click()
-        dialog.get_by_text('高风险变更：请核对影响并填写理由。').first.wait_for()
+        dialog.get_by_text('高风险变更：请核对影响。单独批准时须填写理由。').first.wait_for()
+        assert dialog.get_by_role('button', name='批量批准（0 项变更）', exact=True).is_disabled()
         assert '涉及类型定义' in dialog.locator('.odr-warning').inner_text()
         assert '涉及名称或说明' in dialog.locator('.odr-warning').inner_text()
         assert dialog.get_by_role('checkbox').count() == 1
@@ -166,16 +169,23 @@ def review_browser_check(width, output=None):
         dialog.get_by_role('checkbox').check()
         dialog.get_by_role('button', name='批准并下一项', exact=True).click()
         page.wait_for_function("document.querySelector('.odr-detail h3')?.textContent==='实体类型 3'")
-        page.evaluate("fixturePlan.items=fixturePlan.items.map(i=>i.target_iri==='urn:entity:2'?{...i,approvable:false,auto_approvable:false,errors:[{code:'blocked',message:'仍有依赖未解决'}]}:i)")
+        page.evaluate('''() => {
+          fixturePlan.warnings=[];
+          fixturePlan.items=fixturePlan.items.map(i=>i.target_iri==='urn:entity:2'?
+            {...i,approvable:false,errors:[{code:'blocked',message:'仍有依赖未解决'}]}:
+            i.decision?i:{...i,risk:'high',requires_reason:true,batch_approvable_without_reason:true});
+        }''')
         dialog.get_by_role('button', name='重新读取', exact=True).click()
         dialog.get_by_text('仍有依赖未解决', exact=True).first.wait_for()
         assert dialog.get_by_role('button', name='批准此定义', exact=True).is_disabled()
         assert dialog.get_by_role('button', name='不批准此定义', exact=True).is_enabled()
         reads_before_approval = page.evaluate(
             r"fixtureCalls.filter(c=>c.method==='GET'&&/\/ontology-drafts\/working(?:\?|$)/.test(c.url)).length")
-        dialog.get_by_role('button', name=re.compile(r'^批量批准（\d+ 项变更）$')).click()
+        assert dialog.get_by_role('textbox', name='处理理由').input_value() == ''
+        dialog.get_by_role('button', name='批量批准（176 项变更）', exact=True).click()
         page.wait_for_function("""() => document.querySelectorAll('.odr-row').length===1 &&
-            fixtureCalls.some(c=>c.method==='POST'&&c.url.endsWith('/batch-approve?view=receipt'))""")
+            fixtureCalls.some(c=>c.method==='POST'&&c.url.endsWith('/batch-approve?view=receipt')&&
+              c.body.include_high_risk&&c.body.reason===undefined)""")
         assert page.evaluate(
             r"fixtureCalls.filter(c=>c.method==='GET'&&/\/ontology-drafts\/working(?:\?|$)/.test(c.url)).length"
         ) == reads_before_approval

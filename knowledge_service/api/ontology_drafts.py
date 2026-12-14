@@ -70,16 +70,18 @@ class RebaseRequest(RevisionRequest):
     expected_ontology_id: str | None
 
 
-class BatchApproveRequest(RevisionRequest):
-    """一键审核：只提交意图与乐观锁，集合由服务端取值。"""
-
+class ReviewDecisionRequest(RevisionRequest):
     expected_ontology_id: str | None
     validation_fingerprint: str
     acknowledged_warning_codes: list[str] = Field(default_factory=list)
 
 
+class BatchApproveRequest(ReviewDecisionRequest):
+    include_high_risk: bool = False
+
+
 # 按定义审核时用术语 IRI 定位当前生效的变更，具体的操作清单由服务端在事务内确定。
-class DefinitionDecisionRequest(BatchApproveRequest):
+class DefinitionDecisionRequest(ReviewDecisionRequest):
     target_iri: str = Field(min_length=1)
     # request_changes = 退回继续编辑：作废本轮校验与提交，草案回到可编辑状态。
     action: Literal['approve', 'reject', 'request_changes']
@@ -291,17 +293,13 @@ def install(app, service):
         """只读证据投影：把操作上的机器引用还原成可读的来源条目。"""
         return drafts.evidence_index(p, draft_id)
 
-    # 为审核人一次批准服务端当前认定可批量处理的所有未决操作。带警告、阻断或需人工理由的项目仍留待处理。
-    # 合格的批准在同一事务保存。返回批准数、跳过数及原因，receipt 模式只提供轻量决定回执和统计，便于更新大草案。
     @router.post('/{draft_id}/decisions/batch-approve')
     def batch_approve(p: str, draft_id: str, request: BatchApproveRequest, http_request: Request,
                       view: Literal['full', 'review', 'receipt'] = Query('full')):
-        """一键审核：服务端挑出「可批准且无需理由」的变更并整批批准。
-
-        集合由服务端 review_plan 决定；阻断项、高风险项、需要写理由的变更
-        永远不在其中，前端只表达意图、不参与挑选。
-        """
+        """批量批准服务端筛选的待审变更，可明确选择纳入无警告的高风险项。"""
         options = {'receipt': True} if view == 'receipt' else {}
+        if request.include_high_risk:
+            options['include_high_risk'] = True
         result = drafts.batch_approve(
             p, draft_id, request.expected_revision,
             request.expected_ontology_id, request.validation_fingerprint,

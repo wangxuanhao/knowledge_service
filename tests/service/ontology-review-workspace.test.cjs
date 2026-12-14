@@ -1,7 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const review=require('../../knowledge_service/web/ontology-review-workspace.js');
-const item=(id,target,extra={})=>({operation_id:id,target_iri:target,action:'add_annotation',approvable:true,auto_approvable:true,...extra});
+const item=(id,target,extra={})=>({operation_id:id,target_iri:target,action:'add_annotation',approvable:true,auto_approvable:true,batch_approvable_without_reason:true,...extra});
 
 test('review explains linked knowledge rules from the scoped draft without calling an empty draft a pending write',()=>{
   const node=(tag,text)=>({tag,text,children:[],append(...children){this.children.push(...children);}});
@@ -77,6 +77,16 @@ test('bulk command delegates eligibility to server without operation lists',asyn
   const f=fixture();await f.controller.load();await f.controller.bulkApprove();
   assert.ok(f.writes[0].route.endsWith('/decisions/batch-approve'));
   assert.equal(f.writes[0].body.decisions,undefined);assert.equal(f.writes[0].body.target_iri,undefined);
+});
+
+test('explicit bulk approval is available when only high-risk items can be approved',async()=>{
+  const f=fixture();
+  f.setPlan({...f.getPlan(),items:[item('a','urn:A',{risk:'high',requires_reason:true,auto_approvable:false})]});
+  await f.controller.load();
+  await f.controller.bulkApprove();
+  assert.equal(f.writes.length,1);
+  assert.equal(f.writes[0].body.include_high_risk,true);
+  assert.equal(f.writes[0].body.reason,undefined);
 });
 
 test('batch approval applies saved decisions to the current review without reloading drafts or evidence',async()=>{

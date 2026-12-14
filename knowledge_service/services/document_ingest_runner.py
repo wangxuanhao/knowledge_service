@@ -239,7 +239,7 @@ class DocumentIngestRunner:
         provisional=DocumentCheckpointContext(self.store,self.checkpoints,item,owner,self.sources,[],self.halt,options.get('extraction_mode'))
         guard_token=ingest_commit_guard.set(provisional.formal_guard)
         try:
-            with self.service.repository._formal_write_transaction():
+            with self.service.repository._formal_write_transaction(item['project_id']):
                 existing=self._ensure_receipt(item,source,options,title,metadata,prepared=bool(prepared))
         finally:
             ingest_commit_guard.reset(guard_token)
@@ -378,7 +378,7 @@ class DocumentIngestRunner:
         context=DocumentCheckpointContext(self.store,self.checkpoints,item,owner,self.sources,[],self.halt)
         token=ingest_commit_guard.set(context.formal_guard)
         try:
-            with self.service.repository._formal_write_transaction():
+            with self.service.repository._formal_write_transaction(item['project_id']):
                 try:document=self.service.repository.get_record(item['project_id'],item['document_id'])
                 except KeyError:return
                 if document.get('metadata',{}).get('status') in ('ready','failed'):return

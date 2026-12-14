@@ -209,6 +209,13 @@ def test_review_plan_blocks_operations_with_structural_errors(tmp_path):
     assert item['errors'], '阻断原因必须可定位到具体操作'
     assert item['errors'][0]['operation_ids'] == [operation['id']]
     assert plan['counts']['blocked'] == 1
+    batch = service.batch_approve(
+        project_id, draft['id'], submitted['revision'], base['id'],
+        submitted['validation_fingerprint'], [], 'reviewer',
+        include_high_risk=True, receipt=True)
+    assert batch['batch']['skipped_operation_ids'] == [operation['id']]
+    assert batch['approval']['decisions'] == []
+    assert item['batch_approvable_without_reason'] is False
 
 
 def test_review_plan_and_readiness_gate_on_draft_warnings(tmp_path):
@@ -232,6 +239,14 @@ def test_review_plan_and_readiness_gate_on_draft_warnings(tmp_path):
     assert item['requires_reason'] is True
 
     operation = submitted['operations'][0]
+    batch = service.batch_approve(
+        project_id, draft['id'], submitted['revision'], base['id'],
+        submitted['validation_fingerprint'], ['active_custom_annotation_dependency'],
+        'reviewer', include_high_risk=True, receipt=True)
+    assert batch['batch']['skipped_operation_ids'] == [operation['id']]
+    assert batch['batch']['skipped_reasons'] == {'draft_warning_requires_acknowledgement': 1}
+    assert batch['approval']['decisions'] == []
+    assert item['batch_approvable_without_reason'] is False
     service.decide(
         project_id, draft['id'], submitted['revision'], base['id'],
         submitted['validation_fingerprint'],

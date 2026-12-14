@@ -341,9 +341,9 @@ class DuplicateReads:
             self.repo.save_artifact('duplicate_review_group', dict(id=self._review_pointer(project, ids),
                 project_id=project, signature=self.review_signature(project, ids, scope), receipt=receipt))
 
-    def review_transaction(self):
+    def review_transaction(self, project):
         # Receipts and any rewritten facts share the formal writer's lock order and commit.
-        return self.repo._formal_write_transaction()
+        return self.repo._formal_write_transaction(project)
 
     def relation_contexts(self, project, entity_ids):
         contexts = {entity_id: dict(total=0, examples=[]) for entity_id in entity_ids}

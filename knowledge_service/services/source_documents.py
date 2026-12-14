@@ -13,7 +13,7 @@ from uuid import uuid4
 from collections import defaultdict,deque
 from urllib.parse import quote
 from ..core.logging import project_operation
-from ..integrations.markdown_parser import parse_markdown
+from ..integrations.markdown_parser import parse_html, parse_markdown
 from ..integrations.document_attachments import PdfAttachments
 from ..integrations.document_package import SingleDocumentPackageReader
 from ..integrations.markdown_package import MarkdownPackageReader, safe_path
@@ -72,7 +72,8 @@ class SourceDocumentService:
         standalone_image=(provenance or {}).get('media_type')=='image'
         text=('' if standalone_video or standalone_image else data.decode('utf-8-sig')) if text is None else text
         reading_text='<video src="source-video"></video>' if standalone_video else '![](source-image)' if standalone_image else text if reading_text is None else reading_text
-        parsed=parse_markdown(reading_text,version_id)
+        parse_reading=parse_html if (metadata or {}).get('document_parser')=='builtin-html' else parse_markdown
+        parsed=parse_reading(reading_text,version_id)
         # Attribute only unambiguous native text; repeated PDF headers must not
         # borrow the page of another occurrence merely because text is equal.
         native=defaultdict(list)

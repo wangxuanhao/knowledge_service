@@ -564,6 +564,24 @@ def test_local_name_culling_follows_fit_resize_and_finished_zoom(redesign_page):
     assert errors==[]
 
 
+def test_local_zoom_reveals_entity_names_outside_the_initial_label_budget(redesign_page):
+    page, errors = redesign_page
+    nodes = [dict(id=f'n{i}', kind='entity', type='Thing', text=f'实体{i}', version=1) for i in range(103)]
+    page.route('**/projects/p/graph-neighborhood', lambda route: route.fulfill(json={'records':nodes}))
+    page.click('[data-tab="search"]')
+    page.evaluate("""() => drawGraph('n0', 20)""")
+    page.evaluate("""() => {
+      const chart=wb.chart,s=chart.getModel().getSeriesByIndex(0);
+      const data=s.option.data.map((node,i)=>({...node,x:i*100,y:(i%10)*100}));
+      chart.setOption({series:[{data}]});GraphWorkbench.fit(chart);
+    }""")
+    labels = """() => wb.chart.getModel().getSeriesByIndex(0).option.data.find(n=>n.id==='n1').label.show"""
+    assert page.evaluate(labels) is False
+    page.evaluate("""() => {GraphWorkbench.zoom(wb.chart, 4); GraphWorkbench.locate('n1');}""")
+    page.wait_for_function(labels, timeout=3000)
+    assert errors == []
+
+
 def test_graph_mode_buttons_keep_a_clear_active_state_at_each_width(redesign_page):
     page,errors=redesign_page
     page.click('[data-tab="search"]')

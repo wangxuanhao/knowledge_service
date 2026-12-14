@@ -4,7 +4,7 @@ from unittest.mock import Mock
 from pymilvus import DataType
 from knowledge_service.domain.search_filter_catalog import default_catalog
 from knowledge_service.domain.search_projection import ProjectionInput, build_projection
-from knowledge_service.integrations.milvus_store import COLLECTION, MilvusStore, bounded_batches
+from knowledge_service.integrations.milvus_store import COLLECTION, MilvusIndexesPending, MilvusStore, bounded_batches
 
 
 class FlatMilvusStoreTests(unittest.TestCase):
@@ -70,6 +70,27 @@ class FlatMilvusStoreTests(unittest.TestCase):
         self.assertEqual(kwargs.get('expr_params'), params)
         self.assertNotIn('filter_params', kwargs)
         store._client.query_iterator.return_value.close.assert_called_once()
+
+    def test_previous_embedding_read_ignores_invalid_vectors(self):
+        store = MilvusStore(dim=2)
+        store.check_collection = Mock()
+        rows = [{'vector_id': str(i), 'embedding': embedding} for i, embedding in enumerate(
+            ([1., 0.], [0., 0.], [float('nan'), 1.], [1.], ['invalid', 0.]))]
+        store._query_pages = Mock(return_value=iter(rows))
+        ids = [row['vector_id'] for row in rows]
+        result = store.read_projection_embeddings(ids, project_id='p', index_version=4, catalog=default_catalog())
+        self.assertEqual(result, rows[:1])
+        expression, params, _ = store._query_pages.call_args.args
+        self.assertIn("kind == 'chunk'", expression)
+        self.assertEqual(params, {'project': 'p', 'index': 4, 'vectors': ids})
+
+    def test_pending_native_indexes_skip_optional_embedding_read(self):
+        store = MilvusStore(dim=2)
+        store.check_collection = Mock(side_effect=MilvusIndexesPending(['dense']))
+        store._query_pages = Mock()
+        self.assertEqual(store.read_projection_embeddings(
+            ['previous'], project_id='p', index_version=4, catalog=default_catalog()), [])
+        store._query_pages.assert_not_called()
 
     def test_search_parameterization_retains_build_scope_for_every_mode(self):
         for mode in ('keyword', 'semantic', 'hybrid'):

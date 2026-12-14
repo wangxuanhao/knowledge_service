@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import re
 from time import sleep
@@ -12,7 +12,7 @@ from rdflib import Literal, OWL, RDF, RDFS, URIRef
 from rdflib.compare import to_canonical_graph
 
 from ..core.time import utc_now
-from ..domain.entity_identity import compatible_identity, source_boundary
+from ..domain.entity_identity import compatible_identity, identity_scope, key_conflict, source_boundary
 from ..repository import OntologyNotPublished
 from ..repository.core import FormalWriteConflict, OntologyPublicationConflict
 from .discovery_term_groups import PublishedTermIndex, read_term_bindings
@@ -23,8 +23,9 @@ from .ontology_intake import materialization_context, materialized_records, prep
 
 _CONNECTORS = re.compile(r'[\s《》「」【】“”"：:，,]*')
 _QUALIFIED = re.compile(r'不得|禁止|不适用|不应|除非|除外|以外|仅限|拟|征求意见|公示期|示例|假设')
-_SELF_REFERENCE = r'本(?:规则|规范|办法|条例|协议|制度|活动|规定|细则|标准|法)'
+_SELF_REFERENCE = r'本(?:规则|规范|办法|条例|协议|制度|活动|规定|细则|标准|文件|法)'
 _ARTICLE_START = re.compile(r'^\s*第[一二三四五六七八九十百千万零〇两\d]+条\s*')
+_ARCHIVED_TITLE = re.compile(r'【已失效】《(?P<title>[^\r\n]+)》[（(]\d{8}版本于\d{8}失效[）)]')
 _BASIS_INTRO = re.compile(r'(?:为[^。；\r\n]{1,180}[，,]\s*)?(?:根据|依据|依照)\s*《')
 _BASIS_END = re.compile(r'[，,]\s*(?:现|特)?制定' + _SELF_REFERENCE + r'[。；;]?$')
 _BASIS_TITLES = re.compile(
@@ -35,9 +36,9 @@ _NAMED_BASIS = re.compile(
     r'(?:根据|依据|依照)\s*'
     r'(?P<citations>《[^《》\r\n]+》(?:\s*[、，,和及]?\s*《[^《》\r\n]+》)*)'
     r'(?:\s*等(?:法律、法规和规章|法律法规|法律、法规|有关规定|相关规定)?)?'
-    r'(?:的(?:有关)?规定)?[，,]\s*'
+    r'(?:的(?:有关)?规定|之规定)?\s*[，,]\s*'
     r'(?:[\u3400-\u9fff]{2,24}(?:局|部|委|委员会|政府|办公室))?'
-    r'(?:制定|编制)了?\s*《(?P<work>[^《》\r\n]+)》'
+    r'(?:现|特)?(?:制定|编制)了?\s*《(?P<work>[^《》\r\n]+)》'
     r'(?:（附后）)?(?:[，,]\s*现予以发布)?[。；;]?')
 _PUBLISHER_LABELS = ('发布单位', '发布机关', '发布机构', '监管发布单位')
 _PUBLISHER_FIELD = re.compile(r'[*\s]*(?:发布单位|发布机关|发布机构)[*]*[：:]\s*([^\r\n。；;]+)[。；;]?')
@@ -48,10 +49,29 @@ _SUCCESSOR_NOTE = re.compile(r'\s*(?:（现[^（）]+）|\(现[^()]+\))$')
 _UNNAMED_PUBLISHERS = re.compile(r'等(?:[一二三四五六七八九十百\d]+(?:部门|单位|机构))?$')
 _REGULATORY_OBLIGATION = '平台经营者应遵守监管规范'
 _QUOTED_TITLE = re.compile(r'《([^《》\r\n]+)》')
+_SECTION_ORDINAL = r'第[一二三四五六七八九十百零〇两\d]+[章节条][ \t：:]*'
+_SECTION_HEADING = re.compile(
+    rf'^[ \t]*(?:#{{1,6}}[ \t]+(?:{_SECTION_ORDINAL})?|{_SECTION_ORDINAL})'
+    r'(?:[一二三四五六七八九十百\d]+[、.．][ \t]*)?[【《]?[ \t]*([^】》\r\n]+)', re.MULTILINE)
+_ACTIVE_RULE_EXCLUSIONS = re.compile(r'征求意见|意见征集|征集意见|草案|关于废止|修订.{0,80}公示通知')
+_INSPECTION_BASIS = {'检验依据', '检测依据', '引用检测依据', '抽检依据'}
+_CITATION_SECTIONS = {
+    '检验依据', '检测依据', '抽检依据', '法律依据', '法规依据', '引用文件', '规范性引用文件',
+}
+_SCOPE_SECTIONS = {'适用范围', '适用对象', '适用平台', '适用类目'}
+_CATEGORY_SCOPE = re.compile(
+    _SELF_REFERENCE + r'\s*适用于?\s*(?:[一二三四五六\d]级)?类目\s*'
+    r'(【[^】\r\n]+】(?:\s*[、，,]\s*【[^】\r\n]+】)*)')
+_STANDARD_CODE = re.compile(
+    r'^(?:GB(?:/T|/Z)?|JJ[FG]|QB/T|SN/T|HG/T|NY/T|ISO(?:/IEC)?|IEC)\s*'
+    r'\d+(?:\.\d+)*(?:(?:[-—－:]\s*)\d{4})?(?![A-Za-z\d.\-—－:])', re.IGNORECASE)
 
 
 def _document_name(value):
-    return re.sub(r'^标准号[：:]\s*', '', str(value or '').strip()).strip('《》').strip()
+    title = str(value or '').strip()
+    if archived := _ARCHIVED_TITLE.fullmatch(title):
+        return archived['title'].strip()
+    return re.sub(r'^标准号[：:]\s*', '', title).strip('《》').strip()
 
 
 def _drafting_document_title(source, title, source_document):
@@ -87,6 +107,71 @@ def _explicit_relation(row, subject, obj):
         + re.escape(o) + connector + r'[。；;]?', evidence.strip()) is not None
 
 
+@lru_cache(maxsize=16)
+def _document_sections(text):
+    return tuple((heading.start(), heading[1].strip(' \t：:'))
+                 for heading in _SECTION_HEADING.finditer(text))
+
+
+def _source_section(row, document, quote):
+    text = document.get('text') or ''
+    offset = row.get('assertion_start_char')
+    if type(offset) is not int or offset < 0 or text[offset:offset + len(quote)] != quote:
+        return None
+    for start, title in reversed(_document_sections(text)):
+        if start < offset:
+            return title
+    return None
+
+
+def _standard_code(text):
+    match = _STANDARD_CODE.match(text)
+    return re.sub(r'\s+', '', match[0]).upper().replace('—', '-').replace('－', '-') if match else None
+
+
+def _contextual_document_relation(row, subject, obj, quote, document):
+    """Accept a structured citation or applicability claim in its fixed source."""
+    metadata = document.get('metadata') or {}
+    title = metadata.get('title') or ''
+    if metadata.get('material_category') not in ('platform_rule', 'regulatory') or _ACTIVE_RULE_EXCLUSIONS.search(title):
+        return None
+    if '已失效' in title and not document.get('valid_until'):
+        return None
+    source, target = (_document_name(item['text']) for item in (subject, obj))
+    name = _document_name(title)
+    if _document_name(row.get('document_title')) != name:
+        return None
+    label = row.get('proposed_type')
+    if label in _INSPECTION_BASIS or label in _BASIS_LABELS:
+        section = _source_section(row, document, quote)
+        product_rule = section in {'检验依据', '检测依据', '抽检依据'} and name.startswith(
+            tuple(source + suffix for suffix in ('产品品质抽检', '商品品质抽检', '品质抽检')))
+        if section in _CITATION_SECTIONS and (source == name or product_rule):
+            code = _standard_code(target)
+            if code and _standard_code(quote.strip()) == code:
+                return '依据'
+            if source == name and quote.strip().startswith('《' + target + '》'):
+                return '依据'
+    if source != name or (label not in _SCOPE_SECTIONS and label != '适用于'):
+        return None
+    categories = _CATEGORY_SCOPE.match(quote.strip())
+    if categories:
+        return '适用类目' if target in re.findall(r'【([^】]+)】', categories[1]) else None
+    target_type = (obj.get('proposed_type') or '').strip()
+    scope = label if label in {'适用平台', '适用类目', '适用对象'} else {
+        '平台': '适用平台', '类目': '适用类目', '商品类目': '适用类目',
+    }.get(target_type, '适用对象')
+    listing = re.fullmatch(_SELF_REFERENCE + r'\s*适用于?\s*([^。\r\n；;]+)[。；;]?', quote.strip())
+    if listing and target in re.split(r'[、，,及和]', listing[1].removesuffix('等')):
+        return scope
+    section = _source_section(row, document, quote)
+    if section in _SCOPE_SECTIONS and _whole_source_line(row, document, quote):
+        entry = re.fullmatch(r'(?:\|\s*([^|]+?)\s*\||[-*•]\s+(.+))', quote.strip())
+        if entry and _document_name(entry[1] or entry[2]) == target:
+            return section if section in {'适用平台', '适用类目', '适用对象'} else scope
+    return None
+
+
 def _source_bound_relation(row, subject, obj, quote, source_document=None):
     """Recognize explicit publication, applicability and citation statements."""
     predicate = str(row.get('proposed_type') or '').strip()
@@ -97,6 +182,9 @@ def _source_bound_relation(row, subject, obj, quote, source_document=None):
                       for record in (subject, obj))
     if not source or not target or source == target:
         return None
+    contextual = _contextual_document_relation(row, subject, obj, raw_quote, source_document or {})
+    if contextual:
+        return contextual
     if predicate in ('发布规则', '平台发布规则') and re.fullmatch(
             re.escape(source) + r'\s*(?:正式|现)?发布\s*《' + re.escape(target) + r'》[。；;]?', quote):
         return '平台发布规则'
@@ -105,6 +193,11 @@ def _source_bound_relation(row, subject, obj, quote, source_document=None):
             r'(?:' + _SELF_REFERENCE + r'所称\s*)?[“「]?' + re.escape(source)
             + r'[”」]?\s*(?:包括|包含)(?:\s*但不限于)?\s*[:：]?\s*([^。\r\n；;]+)[。；;]?', quote)
         if listing and target in _named_list(listing[1].removesuffix('等')):
+            return '包含'
+    if (predicate == '包含子类目' and (source_document or {}).get('metadata', {}).get('material_category') == 'platform_rule'
+            and not re.search(r'[:：\r\n。；;]', quote)):
+        categories = re.split(r'\s*>>\s*', quote)
+        if all(categories) and (source, target) in zip(categories, categories[1:]):
             return '包含'
     if predicate in _DRAFTER_LABELS and source_document:
         metadata = source_document.get('metadata') or {}
@@ -157,8 +250,10 @@ def _source_bound_relation(row, subject, obj, quote, source_document=None):
                 return '监管发布单位'
     if predicate in ('适用对象', '适用平台', '适用类目'):
         listing = re.fullmatch(_SELF_REFERENCE + r'\s*适用于?\s*([^。\r\n；;]+)[。；;]?', quote)
-        if listing and target in _named_list(listing[1].removesuffix('等')):
-            return predicate
+        if listing:
+            entries = _named_list(listing[1].removesuffix('等'))
+            if target in entries or any(entry.endswith(('及' + target, '和' + target)) for entry in entries):
+                return predicate
     return None
 
 
@@ -196,7 +291,8 @@ def _explicit_regulatory_obligation(row, subject, obj, quote):
     return bool(clause and _document_name(obj['text']) in _QUOTED_TITLE.findall(clause[1]))
 
 
-def select_confirmable(candidates, verified, terms, *, source_document=None, accepted_types=None):
+def select_confirmable(candidates, verified, terms, *, source_document=None, accepted_types=None,
+                       reviewed_relations=None):
     """Require an unambiguous published mapping and a verbatim source span."""
     by_id = {row['id']: row for row in candidates}
     selected, held = {}, {}
@@ -239,6 +335,20 @@ def select_confirmable(candidates, verified, terms, *, source_document=None, acc
             continue
         term = terms.match(row)
         left, right = (row.get(key) for key in ('subject_id', 'object_id'))
+        if decision := (reviewed_relations or {}).get(cid):
+            iri = decision['relation_iri']
+            if cid not in verified:
+                held[cid] = 'unverified_source'
+            elif ((decision['document_version_id'], decision['subject_id'], decision['object_id'])
+                    != (row.get('assertion_document_version_id'), left, right)
+                    or terms.terms.get(iri, {}).get('target_kind') != 'relation'
+                    or (term and term['target_iri'] != iri)):
+                held[cid] = 'stale_relation_review'
+            elif left not in selected or right not in selected or left == right:
+                held[cid] = 'unresolved_endpoint'
+            else:
+                selected[cid] = iri
+            continue
         supported = False
         if cid in verified and left in selected and right in selected:
             quote = verified[cid]
@@ -271,7 +381,26 @@ def _name(text):
     return str(text or '').strip().casefold()
 
 
-def _merge_records(records, existing, ontology):
+def _reviewed_reference_covers(mention, target, policy):
+    """Use a reviewed reference without inheriting the mention's scope into the entity."""
+    start, end, applicability = source_boundary(mention)
+    target_start, target_end, target_applicability = source_boundary(target)
+    return (applicability == target_applicability
+            and identity_scope(mention, policy) == identity_scope(target, policy)
+            and not key_conflict(mention, target, policy)
+            and (target_start is None or (start is not None and target_start <= start))
+            and (target_end is None or (end is not None and end <= target_end)))
+
+
+def _reviewed_direction(candidate, decision):
+    if not decision.get('reverse'):
+        return candidate
+    return {**candidate, 'subject_id': candidate['object_id'], 'object_id': candidate['subject_id'],
+            'subject': candidate.get('object'), 'object': candidate.get('subject')}
+
+
+def _merge_records(records, existing, ontology, *, reviewed_endpoints=None, archived_entities=(),
+                   allow_covering_reference=False):
     """Use an identical name, published type and compatible scope for reuse."""
     names = defaultdict(dict)
     merged, targets = {}, {}
@@ -280,8 +409,10 @@ def _merge_records(records, existing, ontology):
         for name in {_name(record['text']), *map(_name, aliases)} - {''}:
             names[record['type'], name][record['id']] = record
 
+    reviewed_endpoints = reviewed_endpoints or {}
+    existing_ids = {row['id'] for row in existing}
     for row in existing:
-        if row['kind'] == 'entity':
+        if row['kind'] == 'entity' and not row.get('metadata', {}).get('_deleted'):
             index(row)
 
     def attach(target, item):
@@ -294,15 +425,46 @@ def _merge_records(records, existing, ontology):
         if row['kind'] != 'entity':
             continue
         matches = names[row['type'], _name(row['text'])]
+        candidate_ids = set(row['metadata'].get('discovery_candidate_ids') or ())
+        explicit = {reviewed_endpoints[cid] for cid in candidate_ids & reviewed_endpoints.keys()}
+        policy = ontology.identity_policy(row['type'])
+        if explicit:
+            if len(explicit) != 1:
+                continue
+            requested, = explicit
+            target = matches.get(requested)
+            if (target is None or requested not in existing_ids
+                    or (row['id'] in existing_ids and row['id'] != requested)
+                    or not _reviewed_reference_covers(row, target, policy)):
+                continue
+            # The edge cites the reviewed identity. A mention with its own
+            # bounds does not become an assertion about the canonical node.
+            merged.setdefault(requested, deepcopy(target))
+            targets[row['id']] = requested
+            continue
         if row['id'] in matches:
             target = matches[row['id']]
         elif matches:
             compatible = [other for other in matches.values()
                           if source_boundary(other) == source_boundary(row)
-                          and compatible_identity(other, row, ontology.identity_policy(row['type']))]
-            if len(compatible) != 1:
+                          and compatible_identity(other, row, policy)]
+            if len(compatible) == 1:
+                target = compatible[0]
+            elif not compatible:
+                references = [match for match in matches.values() if match['id'] in existing_ids
+                              and _reviewed_reference_covers(row, match, policy)] if allow_covering_reference else []
+                if len(references) == 1:
+                    reference, = references
+                    merged.setdefault(reference['id'], deepcopy(reference))
+                    targets[row['id']] = reference['id']
+                    continue
+                if (references or candidate_ids.isdisjoint(archived_entities) or policy.declared or policy.keys
+                        or any(source_boundary(match)[:2] == source_boundary(row)[:2] for match in matches.values())):
+                    continue
+                target = row
+                index(row)
+            else:
                 continue
-            target = compatible[0]
         else:
             target = row
             index(row)
@@ -323,13 +485,13 @@ def _merge_records(records, existing, ontology):
     return list(merged.values())
 
 
-def _selected_records(project, candidates, selected, existing, repo, ontology, release):
+def _selected_records(project, candidates, selected, existing, repo, ontology, release, **merge_options):
     scoped = [row for row in candidates if row['id'] in selected]
     source = {'id': 'automatic-batch-confirmation', 'candidate_snapshot': scoped}
     records, _ = _materialize_candidates(project, source, release, repository=repo, candidate_types=selected)
     processed = {row['id'] for row in scoped if row['assertion_status'] == 'accepted'}
     records = _reuse_materialized_records(records, existing, processed)
-    return _merge_records(records, existing, ontology)
+    return _merge_records(records, existing, ontology, **merge_options)
 
 
 @lru_cache(maxsize=4)
@@ -355,7 +517,8 @@ def additive_review_ontology(previous, current):
 
 def confirm_batch_discovery(repo, project, batch, progress=lambda *_: None, *, apply=True,
                             include_attributes=True, allow_running=False, source_run_ids=None,
-                            relations_only=False, allow_additive_upgrade=False, group_sources=False):
+                            relations_only=False, allow_additive_upgrade=False, group_sources=False,
+                            reviewed_relations=None, reviewed_ontology_id=None):
     """Resume by reading the persisted assertion decisions of each finished source."""
     header = repo.ingest_batches.get_batch(project, batch)
     states = ('completed', 'running') if allow_running else ('completed',)
@@ -366,6 +529,8 @@ def confirm_batch_discovery(repo, project, batch, progress=lambda *_: None, *, a
     except OntologyNotPublished:
         return {'batch_id': batch, 'status': 'needs_review', 'reason': 'ontology_unpublished'}
     release = active['id']
+    if reviewed_relations is not None and (not relations_only or reviewed_ontology_id != release):
+        raise ValueError('关系复核结果必须用于其对应的已发布本体和仅关系处理模式')
     expected = header['settings'].get('ontology_id')
     bindings = {}
     if expected and release != expected:
@@ -382,11 +547,19 @@ def confirm_batch_discovery(repo, project, batch, progress=lambda *_: None, *, a
     all_sources = repo.ingest_batches.discovery_confirmation_sources(project, batch)
     sources = all_sources if source_run_ids is None else [
         source for source in all_sources if source['run_id'] in source_run_ids]
+    if reviewed_relations is not None:
+        versions = {decision['document_version_id'] for decision in reviewed_relations.values()}
+        sources = [source for source in sources if source['document_version_id'] in versions]
+        if {source['document_version_id'] for source in sources} != versions:
+            raise ValueError('关系复核包含不属于本批成功抽取的原文版本')
     totals, reasons = Counter(), Counter()
     reviewed, deferred = [], []
     options = {'include_attributes': include_attributes, 'relations_only': relations_only}
+    if reviewed_relations is not None:
+        options['reviewed_relations'] = reviewed_relations
     remaining = sources
-    if group_sources and 1 < len(sources) <= 8:
+    group_limit = 32 if reviewed_relations is not None else 8
+    if group_sources and 1 < len(sources) <= group_limit:
         try:
             with repo.read_snapshot():
                 if repo.current_ontology_id(project) != release:
@@ -407,17 +580,14 @@ def confirm_batch_discovery(repo, project, batch, progress=lambda *_: None, *, a
         progress(f'核对本批知识 {index + 1}/{len(sources)}', 5 + 90 * index // len(sources))
         for attempt in range(3):
             try:
-                locked = apply and attempt == 2 and not group_sources
-                with repo._formal_write_transaction() if locked else repo.read_snapshot():
+                with repo.read_snapshot():
                     if repo.current_ontology_id(project) != release:
                         return {'batch_id': batch, 'status': 'needs_review', 'reason': 'ontology_changed',
                                 **totals, 'review_ontology_id': release, 'review_reasons': dict(reasons),
                                 'reviewed_run_ids': reviewed, 'deferred_run_ids': deferred}
                     counts, held, plan = _plan_source(repo, project, source, ontology, terms, release,
-                                                      **options, **({'scoped': True} if group_sources else {}))
-                    if locked and plan:
-                        repo.execute_formal_write(plan)
-                if apply and not locked and plan:
+                                                      **options)
+                if apply and plan:
                     repo.execute_formal_write(plan)
                 totals.update(counts)
                 reasons.update(held)
@@ -448,9 +618,11 @@ class _SourceSelection:
     candidates: list
     pending: set
     selected: dict
+    archived_entities: set = field(default_factory=set)
 
 
-def _select_source(repo, project, source, ontology, terms, *, include_attributes, relations_only):
+def _select_source(repo, project, source, ontology, terms, *, include_attributes, relations_only,
+                   reviewed_relations=None):
     document = repo.get_record(project, source['document_id'])
     if document['metadata'].get('run_id') != source['run_id'] or document['metadata'].get('_deleted'):
         return _SourceSelection(Counter(skipped_documents=1), {}, [], set(), {})
@@ -463,7 +635,11 @@ def _select_source(repo, project, source, ontology, terms, *, include_attributes
     kinds = ('entity', 'relation', 'attribute') if include_attributes else ('entity', 'relation')
     title = (frozen.get('metadata') or {}).get('title', document['id'])
     candidates = [{**row, 'document_title': title} for row in _candidates([document], assertions)
-                  if row.get('assertion_id') and row['kind'] in kinds]
+                  if row.get('assertion_id') and row['kind'] in kinds
+                  and (reviewed_relations is None or row['kind'] != 'relation' or row['id'] in reviewed_relations)]
+    if reviewed_relations is not None:
+        involved = {row[key] for row in candidates if row['kind'] == 'relation' for key in ('subject_id', 'object_id')}
+        candidates = [row for row in candidates if row['kind'] == 'relation' or row['id'] in involved]
     selected_assertions = {row['id']: row for row in assertions}
     text = frozen.get('text') or ''
     verified = {}
@@ -488,7 +664,7 @@ def _select_source(repo, project, source, ontology, terms, *, include_attributes
                 continue
         accepted_types = {cid: active_types[rid] for cid, rid in accepted_ids.items() if rid in active_types}
     selected, held = select_confirmable(candidates, verified, terms, source_document=frozen,
-                                        accepted_types=accepted_types)
+                                        accepted_types=accepted_types, reviewed_relations=reviewed_relations)
     pending = {row['id'] for row in candidates if row['assertion_status'] == 'pending'}
     counts = Counter(already_confirmed=sum(row['assertion_status']=='accepted' for row in candidates))
     if not selected.keys() & pending:
@@ -507,26 +683,37 @@ def _select_source(repo, project, source, ontology, terms, *, include_attributes
         selected = {cid: iri for cid, iri in selected.items() if cid not in held}
     if relations_only and all(row['id'] not in selected for row in relations):
         return _SourceSelection(counts, held, [], set(), {})
-    return _SourceSelection(counts, held, candidates, pending, selected)
+    archival_subjects = set()
+    if reviewed_relations is not None and frozen.get('valid_until') and _ARCHIVED_TITLE.fullmatch(title):
+        subjects = {_reviewed_direction(row, reviewed_relations[row['id']])['subject_id']
+                    for row in relations if row['id'] in selected.keys() & reviewed_relations.keys()}
+        archival_subjects = {row['id'] for row in candidates if row['id'] in subjects & pending
+                            and _document_name(row['text']) == _document_name(title)
+                            and terms.terms.get(selected.get(row['id']), {}).get('label') in ('规则文档', '规则制度')}
+    return _SourceSelection(counts, held, candidates, pending, selected, archival_subjects)
 
 
 def _plan_source(repo, project, source, ontology, terms, release, *, include_attributes=True,
-                 relations_only=False, scoped=False):
+                 relations_only=False, reviewed_relations=None):
     selection = _select_source(repo, project, source, ontology, terms,
-                               include_attributes=include_attributes, relations_only=relations_only)
+                               include_attributes=include_attributes, relations_only=relations_only,
+                               reviewed_relations=reviewed_relations)
     return _write_selection(repo, project, [selection], ontology, release,
-                            relations_only=relations_only, scoped=scoped)
+                            relations_only=relations_only, reviewed_relations=reviewed_relations)
 
 
-def _plan_group(repo, project, sources, ontology, terms, release, *, include_attributes, relations_only):
+def _plan_group(repo, project, sources, ontology, terms, release, *, include_attributes, relations_only,
+                reviewed_relations=None):
     selections = [_select_source(repo, project, source, ontology, terms,
-                                 include_attributes=include_attributes, relations_only=relations_only)
+                                 include_attributes=include_attributes, relations_only=relations_only,
+                                 reviewed_relations=reviewed_relations)
                   for source in sources]
     return _write_selection(repo, project, selections, ontology, release,
-                            relations_only=relations_only, scoped=True)
+                            relations_only=relations_only, reviewed_relations=reviewed_relations)
 
 
-def _write_selection(repo, project, selections, ontology, release, *, relations_only, scoped):
+def _write_selection(repo, project, selections, ontology, release, *, relations_only,
+                     reviewed_relations=None):
     counts, held, selected, candidates, pending = Counter(), {}, {}, [], set()
     for selection in selections:
         counts.update(selection.counts)
@@ -536,12 +723,28 @@ def _write_selection(repo, project, selections, ontology, release, *, relations_
         pending.update(selection.pending)
     if not selected:
         return counts, Counter(held.values()), None
+    decisions = reviewed_relations or {}
+    reviewed_ids = selected.keys() & decisions.keys()
+    reviewed_endpoints = {}
+    for cid in reviewed_ids:
+        decision = decisions[cid]
+        for endpoint in ('subject', 'object'):
+            target = decision.get(endpoint + '_record_id')
+            if target and reviewed_endpoints.setdefault(decision[endpoint + '_id'], target) != target:
+                raise ValueError('同一来源实体在关系复核中指向多个正式实体')
     scope_ids = {row[key] for row in candidates if row['id'] in selected
                  for key in ('document_id', 'assertion_chunk_id') if row.get(key)}
-    scope = {'assertion_ids': sorted(selected)} if scoped else {}
-    snapshot = repo.discovery_write_snapshot(project, sorted(scope_ids), **scope)
+    snapshot = repo.discovery_write_snapshot(project, sorted(scope_ids), assertion_ids=sorted(selected))
     existing = materialized_records(repo, project, snapshot=snapshot)
-    records = _selected_records(project, candidates, selected, existing, repo, ontology, release)
+    directed = [_reviewed_direction(row, decisions[row['id']])
+                if row['id'] in reviewed_ids else row for row in candidates]
+    records = _selected_records(
+        project, directed, selected, existing, repo, ontology, release, reviewed_endpoints=reviewed_endpoints,
+        archived_entities={cid for selection in selections for cid in selection.archived_entities},
+        allow_covering_reference=relations_only)
+    for row in records:
+        if row['kind'] == 'relation' and decisions.keys() & set(row['metadata'].get('discovery_candidate_ids', ())):
+            row['metadata']['reviewed_in_context'] = True
     if relations_only:
         relations = [row for row in records if row['kind'] == 'relation']
         endpoints = {row[key] for row in relations for key in ('subject_id', 'object_id')}

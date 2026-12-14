@@ -117,7 +117,7 @@ def service_class(extra=None):
                                   '_active_operations', '_active_from_history',
                                   '_effective_decisions', '_ontology_for_draft', '_preview',
                                   'get', 'stage_state', '_next_action', '_compute_validation',
-                                  '_require_validation'})
+                                  '_require_validation', '_validate_historical_records'})
 
 
 class ScopedDraftReadTests(unittest.TestCase):

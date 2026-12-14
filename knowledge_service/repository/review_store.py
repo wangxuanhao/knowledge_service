@@ -58,7 +58,7 @@ class ReviewStore:
             'SELECT * FROM resolution_reviews WHERE id=?', (item['id'],)).fetchone())
 
     def create(self, project_id, item):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             return self._create(project_id, item)
 
@@ -110,7 +110,7 @@ class ReviewStore:
             'SELECT * FROM resolution_reviews WHERE id=?', (review_id,)).fetchone())
 
     def decide(self, project_id, review_id, expected_version, decision, reason, actor):
-        with self.repo._transaction():
+        with self.repo._project_write_transaction(project_id):
             self.repo.get_project(project_id)
             return self._decide(
                 project_id, review_id, expected_version, decision, reason, actor)

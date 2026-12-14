@@ -4,11 +4,12 @@ import json
 
 class RegulatorySyncStore:
     def __init__(self, repository):
+        self.repo = repository
         self.db = repository._db
 
     def enable(self, project):
-        # The first run scans existing regulator clauses. All later changes are
-        # captured by the outbox, including changes committed during that scan.
+        # The first run scans existing regulator clauses. Later requests use
+        # the outbox to find changes beyond this starting point.
         self.db.execute("""INSERT INTO regulatory_sync(project_id, processed_seq)
             SELECT project.id, COALESCE(sequence.projection_seq, 0) FROM projects project
             LEFT JOIN project_projection_sequences sequence ON sequence.project_id=project.id
@@ -33,37 +34,51 @@ class RegulatorySyncStore:
     def bind_job(self, project, job_id):
         self.db.execute('UPDATE regulatory_sync SET job_id=? WHERE project_id=?', (job_id, project))
 
+    def request(self, project, watermark):
+        self.db.execute('UPDATE regulatory_sync SET requested_seq=?,job_id=NULL WHERE project_id=?',
+                        (watermark, project))
+
     def projects_to_schedule(self):
         return [row['project_id'] for row in self.db.execute("""SELECT sync.project_id FROM regulatory_sync sync
             JOIN projection_cursors cursor ON cursor.project_id=sync.project_id AND cursor.target='milvus'
-            LEFT JOIN project_projection_sequences sequence ON sequence.project_id=sync.project_id
             WHERE cursor.status='ready' AND cursor.active_destination IS NOT NULL
-              AND cursor.applied_seq >= COALESCE(sequence.projection_seq,0)
-              AND (NOT sync.baseline_done OR sync.processed_seq < cursor.applied_seq)
+              AND cursor.applied_seq >= sync.requested_seq
+              AND (NOT sync.baseline_done OR sync.processed_seq < sync.requested_seq)
             ORDER BY sync.project_id""").fetchall()]
 
-    def baseline(self, project, after, limit):
+    def baseline(self, project, after, limit, *, watermark=None):
+        bound = """AND COALESCE((SELECT min(event.seq) FROM projection_outbox event
+                WHERE event.project_id=record_versions.project_id AND event.version_id=record_versions.version_id
+                  AND event.operation='upsert'),0)<=?""" if watermark is not None else ''
+        params = (project, after, watermark, limit) if watermark is not None else (project, after, limit)
         return self.db.execute("""SELECT version_id, 'regulation' AS side FROM record_versions
             WHERE project_id=? AND version_id>? AND superseded_at IS NULL AND read_visible AND read_kind='chunk'
               AND payload::jsonb#>>'{metadata,material_category}'='regulatory'
               AND EXISTS (SELECT 1 FROM record_versions doc WHERE doc.project_id=record_versions.project_id
                   AND doc.id=record_versions.payload::jsonb->>'source_id' AND doc.superseded_at IS NULL
                   AND doc.payload::jsonb#>>'{metadata,status}'='ready')
-            ORDER BY version_id LIMIT ?""", (project, after, limit)).fetchall()
+            """ + bound + " ORDER BY version_id LIMIT ?", params).fetchall()
 
     def changes(self, project, after, watermark, limit):
-        return self.db.execute("""SELECT event.seq AS event_seq, event.version_id,
-                CASE WHEN material.category='regulatory' THEN 'regulation' ELSE 'rule' END AS side
-            FROM projection_outbox event
-            JOIN record_versions chunk ON chunk.project_id=event.project_id AND chunk.version_id=event.version_id
-            CROSS JOIN LATERAL (SELECT chunk.payload::jsonb#>>'{metadata,material_category}' AS category) material
-            JOIN record_versions doc ON doc.project_id=chunk.project_id AND doc.id=chunk.payload::jsonb->>'source_id'
-                AND doc.superseded_at IS NULL AND doc.read_kind='document'
-            WHERE event.project_id=? AND event.seq>? AND event.seq<=? AND event.operation='upsert'
-              AND chunk.superseded_at IS NULL AND chunk.read_visible AND chunk.read_kind='chunk'
-              AND COALESCE(material.category, 'platform_rule') IN ('regulatory', 'platform_rule')
-              AND doc.payload::jsonb#>>'{metadata,status}'='ready'
-            ORDER BY event.seq LIMIT ?""", (project, after, watermark, limit)).fetchall()
+        with self.repo.independent_read_view() as reader:
+            # Keep the lookup correlated so PostgreSQL can walk the ordered outbox
+            # range and stop after a page of eligible events.
+            return reader._db.execute("""SELECT event.seq AS event_seq, event.version_id, eligible.side
+                FROM projection_outbox event
+                JOIN LATERAL (
+                    SELECT CASE WHEN material.category='regulatory' THEN 'regulation' ELSE 'rule' END AS side
+                    FROM record_versions chunk
+                    CROSS JOIN LATERAL (SELECT chunk.payload::jsonb#>>'{metadata,material_category}' AS category) material
+                    JOIN record_versions doc ON doc.project_id=chunk.project_id AND doc.id=chunk.payload::jsonb->>'source_id'
+                        AND doc.superseded_at IS NULL AND doc.read_kind='document'
+                    WHERE chunk.project_id=event.project_id AND chunk.version_id=event.version_id
+                      AND chunk.superseded_at IS NULL AND chunk.read_visible AND chunk.read_kind='chunk'
+                      AND COALESCE(material.category, 'platform_rule') IN ('regulatory', 'platform_rule')
+                      AND doc.payload::jsonb#>>'{metadata,status}'='ready'
+                    OFFSET 0
+                ) eligible ON true
+                WHERE event.project_id=? AND event.seq>? AND event.seq<=? AND event.operation='upsert'
+                ORDER BY event.seq LIMIT ?""", (project, after, watermark, limit)).fetchall()
 
     def advance(self, project, job_id, *, expected, next_position, baseline, count=None, end=False):
         field = 'baseline_after' if baseline else 'processed_seq'

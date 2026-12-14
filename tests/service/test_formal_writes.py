@@ -2,7 +2,7 @@ from ontology_seed import seed_ontology
 from datetime import datetime, timedelta
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 
 import pytest
 from pydantic import ValidationError
@@ -775,6 +775,88 @@ def test_merge_rebind_freezes_new_event_without_redirecting_old_mapping(tmp_path
     assert event['canonical_record_id'] == 'target'
     assert _mapping_ids(repo, project_id) == before | {(
         'target', target['version_id'], source_assertion['id'], event['id'])}
+
+
+def test_two_projects_can_commit_formal_writes_from_overlapping_snapshots(tmp_path, monkeypatch):
+    repo, _, project_id = _system(tmp_path)
+    other = repo.create_project('另一个正式图谱')['id']
+    ontology = repo.get_ontology(project_id)
+    seed_ontology(repo, other, ontology['turtle'], ontology['summary'])
+    concurrent = Repository(tmp_path / 'formal.sqlite', bootstrap=False)
+    projects = [(repo, project_id, 'first-entity'), (concurrent, other, 'second-entity')]
+    plans = [
+        FormalFactWriter(writer).prepare(
+            'manual_write', project, [], {}, {'records': [_entity(record_id)]})
+        for writer, project, record_id in projects
+    ]
+    snapshots = Barrier(2)
+
+    def overlap(original):
+        def read(*args, **kwargs):
+            snapshot = original(*args, **kwargs)
+            snapshots.wait(timeout=10)
+            return snapshot
+        return read
+
+    for writer, _, _ in projects:
+        monkeypatch.setattr(writer, '_formal_write_snapshot_data', overlap(writer._formal_write_snapshot_data))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = [workers.submit(writer.execute_formal_write, plan)
+                   for (writer, _, _), plan in zip(projects, plans)]
+        for result in results:
+            result.result(timeout=15)
+
+    for _, project, record_id in projects:
+        assert repo.get_record(project, record_id)['id'] == record_id
+
+
+def test_formal_plan_does_not_block_deleting_another_project(tmp_path, monkeypatch):
+    repo, _, project_id = _system(tmp_path)
+    other = repo.create_project('旧项目')['id']
+    repo.put_record(other, {'id': 'old-doc', 'kind': 'document', 'text': '旧资料'})
+    concurrent = Repository(tmp_path / 'formal.sqlite', bootstrap=False)
+    plan = FormalFactWriter(repo).prepare(
+        'manual_write', project_id, [], {}, {'records': []})
+    entered = Event()
+    release = Event()
+    original_snapshot = repo._formal_write_snapshot_data
+
+    def hold_lock(*args, **kwargs):
+        snapshot = original_snapshot(*args, **kwargs)
+        entered.set()
+        assert release.wait(10)
+        return snapshot
+
+    monkeypatch.setattr(repo, '_formal_write_snapshot_data', hold_lock)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        formal = workers.submit(repo.execute_formal_write, plan)
+        try:
+            assert entered.wait(5)
+            deleting = workers.submit(concurrent.delete_project, other)
+            assert deleting.result(timeout=3)['records'] == 1
+        finally:
+            release.set()
+        formal.result(timeout=5)
+
+    assert repo.get_project(project_id)['id'] == project_id
+    with pytest.raises(KeyError):
+        repo.get_project(other)
+
+
+def test_project_delete_does_not_wait_for_the_shared_application_connection(tmp_path):
+    repo, service, project_id = _system(tmp_path)
+    other = repo.create_project('旧项目')['id']
+    repo.put_record(other, {'id': 'old-doc', 'kind': 'document', 'text': '旧资料'})
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        with repo.unit_of_work():
+            repo.rename_project(project_id, '还在写入')
+            deleting = workers.submit(service.data.delete_project, other)
+            assert deleting.result(timeout=3)['records'] == 1
+
+    assert repo.get_project(project_id)['name'] == '还在写入'
+    with pytest.raises(KeyError):
+        repo.get_project(other)
 
 
 def test_formal_plan_dependency_lock_serializes_post_cas_assertion_insert(

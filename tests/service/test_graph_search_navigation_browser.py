@@ -81,6 +81,93 @@ def test_selected_base_node_can_shrink_and_grow_using_the_shared_hop_control(ove
     assert errors == []
 
 
+def test_expand_neighborhood_fits_nodes_after_zooming_into_the_seed(overview_page):
+    page, errors, _, state = overview_page
+    _loaded(page)
+    _shrinking_neighborhoods(page, state)
+    _hops(page, 0)
+    _search(page, [state['nodes'][0]])
+    _local(page, 'n0')
+    page.wait_for_function("() => document.getElementById('graph-detail').dataset.recordId==='n0'")
+    page.evaluate("() => {GraphWorkbench.zoom(wb.chart, 4); GraphWorkbench.locate('n0');}")
+    _hops(page, 20)
+    page.click('#graph-expand')
+    page.wait_for_function("() => wb.nodes.size === 4 && !document.getElementById('graph-expand').disabled")
+    outside = page.evaluate("""() => {
+      const chart=wb.chart, series=chart.getModel().getSeriesByIndex(0);
+      return series.option.data.filter(node=>{
+        const [x,y]=series.coordinateSystem.dataToPoint([node.x,node.y]);
+        return x<0||x>chart.getWidth()||y<0||y>chart.getHeight();
+      }).map(node=>node.id);
+    }""")
+    assert outside == []
+    assert errors == []
+
+
+@pytest.mark.parametrize('mode,kind,record_id', [
+    ('local', 'entity', 'n0'), ('local', 'relation', 'edge-exact'),
+    ('full', 'entity', 'n0'), ('full', 'relation', 'edge-exact'),
+])
+def test_detail_locates_loaded_record_without_reloading_graph(overview_page, mode, kind, record_id):
+    page, errors, calls, state = overview_page
+    _loaded(page)
+    row = next(row for row in state['nodes'] + state['edges'] if row['id'] == record_id)
+    _search(page, [row])
+    if mode == 'local':
+        _local(page, record_id)
+    else:
+        page.locator('#hits [data-graph-view="full"]').click()
+    page.wait_for_function("id => document.getElementById('graph-detail').dataset.recordId===id", arg=record_id)
+    centered = """([mode,kind])=>{
+      const ids=kind==='entity'?['n0']:['n0','n1'];
+      if(mode==='full'){
+        const r=FullGraphView.renderer,p=r.renderPositions;
+        const indices=ids.map(id=>r.displayDataset.nodeIndex.get(id));
+        const x=indices.reduce((sum,i)=>sum+p[i*2],0)/indices.length;
+        const y=indices.reduce((sum,i)=>sum+p[i*2+1],0)/indices.length;
+        return Math.hypot(r.camera.x-x,r.camera.y-y)<.01;
+      }
+      const chart=wb.chart,s=chart.getModel().getSeriesByIndex(0);
+      const points=ids.map(id=>s.option.data.find(node=>node.id===id))
+        .map(n=>s.coordinateSystem.dataToPoint([n.x,n.y]));
+      const x=points.reduce((sum,p)=>sum+p[0],0)/points.length;
+      const y=points.reduce((sum,p)=>sum+p[1],0)/points.length;
+      return Math.hypot(x-chart.getWidth()/2,y-chart.getHeight()/2)<2;
+    }"""
+    page.wait_for_function(centered, arg=[mode, kind])
+    page.evaluate("""mode=>{
+      if(mode==='full'){FullGraphView.renderer.camera.x+=2;FullGraphView.renderer.requestDraw();}
+      else{const c=wb.chart,s=c.getModel().getSeriesByIndex(0);c.getViewOfSeriesModel(s)._controller.trigger('pan',{dx:700,dy:600});}
+    }""", mode)
+    assert not page.evaluate(centered, [mode, kind])
+    before = len(calls)
+    page.locator('#graph-detail').get_by_role('button', name='在图谱中定位').click(timeout=3000)
+    page.wait_for_function(centered, arg=[mode, kind])
+    assert page.evaluate('FullGraphView.mode') == mode
+    assert not any(path.endswith(('/graph-neighborhood', '/records/page', '/graph-sessions')) for path, _ in calls[before:])
+    assert page.locator('#graph-detail').get_attribute('data-record-id') == record_id
+    assert errors == []
+
+
+def test_detail_locates_unloaded_entity_with_a_zero_hop_local_view(overview_page):
+    page, errors, calls, state = overview_page
+    _loaded(page)
+    page.evaluate("() => drawGraph('n0', 0)")
+    row = state['nodes'][2]
+    page.evaluate("row => inspectKnowledgeRecord(row)", row)
+    assert page.evaluate("() => !wb.nodes.has('n2')")
+    before = len(calls)
+    page.locator('#graph-detail').get_by_role('button', name='在图谱中定位').click(timeout=3000)
+    page.wait_for_function("() => FullGraphView.mode==='local' && wb.nodes.has('n2')")
+    assert page.evaluate('() => [...wb.nodes.keys()]') == ['n2']
+    requests = _neighborhoods(calls[before:])
+    assert len(requests) == 1
+    assert requests[0]['seeds'] == ['n2']
+    assert requests[0]['hops'] == 0
+    assert page.locator('#graph-detail').get_attribute('data-record-id') == 'n2'
+    assert errors == []
+
+
 def test_base_shrink_keeps_another_explicitly_expanded_visible_branch(overview_page):
     page, errors, _, state = overview_page
     _loaded(page)
@@ -462,20 +549,14 @@ def test_local_controls_and_single_inspector_stay_reachable(overview_page, width
     assert page.locator('#graph-hops').count() == 1
     assert page.locator('#graph-hops').is_visible() and page.locator('#graph-expand').is_visible()
     assert page.locator('.search-graph-workspace .inspector-rail').count() == 1
-    page.wait_for_function("() => document.querySelector('.graph-discovery-notice summary')?.textContent === '待核对候选'")
+    assert page.locator('#graph-workspace-surface').get_by_text('待核对候选', exact=True).count() == 0
     bounds = page.locator('#graph-canvas').bounding_box()
     assert bounds['height'] >= 160 and bounds['width'] >= 150
     assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth+1')
-    notice = page.locator('.graph-discovery-notice')
-    notice.locator('summary').click()
-    assert notice.locator('[data-goto-discovery]').is_visible()
     assert not any(path.endswith('/ontology-discovery') for path, _ in calls)
-    assert abs(page.locator('#graph-canvas').bounding_box()['height'] - bounds['height']) <= 1
-    notice.locator('summary').click()
-    assert abs(page.locator('#graph-canvas').bounding_box()['height'] - bounds['height']) <= 1
-    notice.locator('summary').click()
-    notice.locator('[data-goto-discovery]').click()
-    assert page.locator('#tab-ontology-model').is_visible()
+    if width == 1440:
+        page.locator('[data-tab="ontology-model"]').click()
+        assert page.locator('#tab-ontology-model').is_visible()
     assert errors == []
 
 

@@ -667,7 +667,7 @@
       window.FullGraphView?.switchMode('local');inspect(row,{scope:effective});openEpoch=recordOpenEpoch;
       await window.GraphWorkspaceLayout?.settled();if(isCurrent())GraphWorkbench.focusRecord(row);return row;
     }
-    const result=await window.drawGraph(row.kind==='relation'?row.subject_id:row.id,depth,{scope:effective,exactRecord:row,
+    const result=await window.drawGraph(row.kind==='relation'?row.subject_id:row.id,depth,{scope:effective,exactRecord:row,fitViewport:localIntent,
       seeds:row.kind==='relation'?[row.subject_id,row.object_id]:[row.id],...(!localIntent?{maxNodes:row.kind==='relation'?2:1,maxEdges:1}:{}),accepts:isCurrent});
     if(!result||!isCurrent())return null;
     if(row.kind==='entity')row={...result.nodes.find(node=>node.id===row.id),...row};
@@ -731,13 +731,32 @@
     }
     const inspectedScope=inspectionScope||effectiveGraphScope();
     window.renderEvidenceInspector(row,detailOptions,{scope:inspectedScope});
+    const actions=get('graph-detail').querySelector('.evidence-actions');
+    if(actions&&(isEntity||row.kind==='relation')){
+      const locate=make('button','在图谱中定位','secondary');locate.type='button';
+      const projectId=current;
+      locate.onclick=async()=>{
+        const epoch=recordOpenEpoch,mode=window.FullGraphView?.mode,owner=JSON.stringify(graphScope());
+        const accepts=()=>locate.isConnected&&epoch===recordOpenEpoch&&projectId===current&&
+          mode===window.FullGraphView?.mode&&owner===JSON.stringify(graphScope());
+        locate.disabled=true;
+        try{
+          const context={projectId,scope:inspectedScope};
+          if(mode==='full'&&await window.FullGraphView.focusRecord(row,context,accepts))return;
+          await window.GraphWorkspaceLayout?.settled();
+          if(!accepts())return;
+          if(mode!=='full'&&JSON.stringify(inspectedScope)===JSON.stringify(effectiveGraphScope())&&GraphWorkbench.focusRecord(row))return;
+          await window.openKnowledgeRecord({id:row.id,kind:row.kind,version_id:row.version_id,version:row.version,...context,view:'local',hops:0});
+        }catch(error){
+          if(error.name!=='AbortError'&&locate.isConnected&&projectId===current)status(error.message,true);
+        }finally{locate.disabled=false;}
+      };
+      actions.prepend(locate);
+    }
     GraphWorkbench.selection(row);
-    if(isEntity&&window.NeighborhoodSearch){
-      const actions=get('graph-detail').querySelector('.evidence-actions');
-      if(actions){
-        const neighborhood=make('button','以此实体检索邻域','secondary');neighborhood.type='button';
-        neighborhood.onclick=()=>window.NeighborhoodSearch.openForEntity(row,{scope:inspectedScope});actions.append(neighborhood);
-      }
+    if(actions&&isEntity&&window.NeighborhoodSearch){
+      const neighborhood=make('button','以此实体检索邻域','secondary');neighborhood.type='button';
+      neighborhood.onclick=()=>window.NeighborhoodSearch.openForEntity(row,{scope:inspectedScope});actions.append(neighborhood);
     }
   }
   // 图上紧凑节点可能缺少详情字段。实体需要补齐类别层级时读取零跳邻域，其他记录按 ID 读取。
@@ -857,7 +876,7 @@
     bar.querySelectorAll('button').forEach(button=>button.onclick=()=>renderGraph(base,['',...groups][Number(button.dataset.typeIndex)],base));
     window.GraphTypeMenu?.mount(bar,{row:bar.querySelector('div'),description:bar.querySelector('small'),total:groups.length,selectedLabel:selectedType?typeLabel(selectedType):''});
     const positioned=GraphWorkbench.positions(result,current);
-    const viewport=GraphWorkbench.viewport(current,effectiveGraphScope(),positioned);
+    const viewport=options.fitViewport?{}:GraphWorkbench.viewport(current,effectiveGraphScope(),positioned);
     ui.graph=result;wb.nodes=new Map(result.nodes.map(n=>[n.id,n]));
     const categoryKey=n=>window.GraphAppearance?GraphAppearance.categoryKey(n):(GraphTypeFilter.isAttributeNode(n)?'attribute:':'entity:'+String(n.type||''));
     const chart=initChart(), types=[...new Set(result.nodes.map(categoryKey))], matched=new Set(result.matched_ids||[]);
@@ -1242,11 +1261,8 @@ chart.setOption({animation:false,tooltip:{formatter:graphTooltip,backgroundColor
       }
       if(options.scope){localScopeOverride=JSON.parse(JSON.stringify(scopeSnapshot));localScopeOwner=JSON.stringify(graphOwnerScope());localScopeCanvas={entity_type:ownerSnapshot.entity_type,predicate:ownerSnapshot.predicate};}
       if(window.FullGraphView?.mode==='full')window.FullGraphView.switchMode('local');
-      renderGraph(result,localSelectedType,result,{preservePath:Boolean(expanding)});
+      renderGraph(result,localSelectedType,result,{preservePath:Boolean(expanding),fitViewport:options.expand||options.fitViewport});
       dirtyGraphModes.delete('local');
-      // 开放本体发现的提示条要跟着图谱一起刷新：这原本只在 workbench.js 的旧 drawGraph 副本里做，
-      // 收敛成单一份实现后带到这里，避免 discovery 模式下提示停留在旧状态。
-      renderDiscoveryHint().catch(()=>{});
       return result;
     }catch(error){
       if(isCurrent())window.GraphWorkspaceLayout?.setState('error',{message:'局部图谱未能完成：'+error.message+'；请检查当前范围后重试。'});

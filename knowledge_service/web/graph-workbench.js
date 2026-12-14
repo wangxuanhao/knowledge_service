@@ -82,12 +82,20 @@
     if(!state?.labelsEnabled||!window.GraphAppearance?.avoidLabelOverlap)return;
     const chart=state.chart,element=chart.getDom(),width=element.clientWidth,height=element.clientHeight;
     const series=chart.getModel().getSeriesByIndex(0);if(!width||!height||!series?.coordinateSystem?.dataToPoint)return;
-    const data=series.option.data||[],candidates=path?GraphAppearance.labelsFor(state.styles.data,path.nodes):state.candidates;
+    const data=series.option.data||[],zoom=series.get('zoom')||1;
+    const preferred=state.locatedIds||[],pathCandidates=path&&GraphAppearance.labelsFor(state.styles.data,path.nodes);
+    const candidates=new Set([...preferred,...(pathCandidates||state.candidates)]);
+    // At close range any node in view can earn a label through collision checks.
+    if(zoom>1&&!path)for(const node of data)candidates.add(node.id);
     textMeasure||=document.createElement('canvas').getContext('2d');textMeasure.font=(GraphAppearance.labelSize?.(data.length)||12)+'px sans-serif';
-    const factor=((series.get('zoom')||1)-1)*(series.get('nodeScaleRatio')??.6)+1;
+    const factor=(zoom-1)*(series.get('nodeScaleRatio')??.6)+1;
     const visible=GraphAppearance.avoidLabelOverlap(data,candidates,{project:node=>series.coordinateSystem.dataToPoint([node.x,node.y]),
-      measure:text=>textMeasure.measureText(text).width,width,height,size:node=>{const size=node.symbolSize||20;return (Array.isArray(size)?size:[size,size]).map(n=>n*factor);}});
-    if(path)for(const id of path.nodes)if(candidates.has(id))visible.add(id);
+      measure:text=>textMeasure.measureText(text).width,width,height,limit:50,size:node=>{const size=node.symbolSize||20;return (Array.isArray(size)?size:[size,size]).map(n=>n*factor);}});
+    if(path)for(const id of path.nodes)if(pathCandidates.has(id))visible.add(id);
+    for(const node of data)if(preferred.includes(node.id)){
+      const [x,y]=series.coordinateSystem.dataToPoint([node.x,node.y]);
+      if(x>=0&&x<width&&y>=0&&y<height)visible.add(node.id);
+    }
     if(data.some(node=>node.label?.show!==visible.has(node.id)))chart.setOption({series:[{data:data.map(node=>({...node,label:{...node.label,show:visible.has(node.id)}}))}]});
   }
   function screenBox(element){
@@ -367,6 +375,7 @@
     queueCull();
   }
   function selection(row){
+    if(state?.locatedIds){state.locatedIds=null;queueCull();}
     const onCanvas=Boolean(state&&row.kind==='entity'&&state.graph.nodes.some(n=>n.id===row.id));
     if($('graph-stage')?.dataset.graphMode!=='full')window.GraphExplorer?.select(onCanvas?row:null);
     const actions=$('graph-detail')?.querySelector('.evidence-actions');
@@ -436,19 +445,29 @@
   }
   function focusRecord(row){
     if(!state)return false;
-    if(row.kind!=='relation')return locate(row.id);
-    const edge=state.graph.edges.find(edge=>edge.id===row.id&&(!row.version_id||row.version_id===edge.version_id));
-    if(!edge)return false;
     flushWheel(state.chart);
-    const chart=state.chart,series=chart.getModel().getSeriesByIndex(0),points=[edge.subject_id,edge.object_id].map(id=>series.option.data.find(node=>node.id===id));
+    const chart=state.chart,series=chart.getModel().getSeriesByIndex(0);
+    const records=row.kind==='relation'?state.graph.edges:state.graph.nodes;
+    const index=records.findIndex(record=>record.id===row.id&&
+      (row.version_id?record.version_id===row.version_id:row.version==null||record.version===row.version));
+    if(index<0)return false;
+    if(row.kind!=='relation'){
+      state.locatedIds=[row.id];
+      zoom(chart,Math.max(1,1/(Number(series.get('zoom'))||1)));
+      if(!locate(row.id))return false;
+      chart.dispatchAction({type:'select',seriesIndex:0,dataIndex:index});
+      return true;
+    }
+    const edge=records[index],points=[edge.subject_id,edge.object_id].map(id=>series.option.data.find(node=>node.id===id));
     if(points.some(node=>!node))return false;
+    state.locatedIds=[edge.subject_id,edge.object_id];
     const pixels=points.map(node=>series.coordinateSystem.dataToPoint([node.x,node.y]));
     const spanX=Math.abs(pixels[0][0]-pixels[1][0]),spanY=Math.abs(pixels[0][1]-pixels[1][1]);
     const factor=Math.min(2,Math.max(.05,Math.min(Math.max(1,chart.getWidth()-120)/Math.max(1,spanX),Math.max(1,chart.getHeight()-100)/Math.max(1,spanY))));
     roam(chart,'zoom',{scale:factor,originX:chart.getWidth()/2,originY:chart.getHeight()/2});
     const updated=chart.getModel().getSeriesByIndex(0),center=points.map(node=>updated.coordinateSystem.dataToPoint([node.x,node.y]));
     roam(chart,'pan',{dx:chart.getWidth()/2-(center[0][0]+center[1][0])/2,dy:chart.getHeight()/2-(center[0][1]+center[1][1])/2});
-    chart.dispatchAction({type:'highlight',seriesIndex:0,dataType:'edge',dataIndex:state.graph.edges.indexOf(edge)});queueCull();return true;
+    chart.dispatchAction({type:'highlight',seriesIndex:0,dataType:'edge',dataIndex:index});queueCull();return true;
   }
   function clear(){window.GraphExplorer?.clear();generation++;clearWheel();if(revealFrame)cancelAnimationFrame(revealFrame);revealFrame=0;if(cullFrame)cancelAnimationFrame(cullFrame);cullFrame=0;if(cullTimer)clearTimeout(cullTimer);cullTimer=0;state?.chart.__maintenanceResetGesture?.();state=null;path=null;scopeStamp='';session.clear();if(host){host.open=false;syncTools();host.remove();host=null;}toggle?.remove();toggle=null;$('graph-relayout')?.remove();}
   window.GraphWorkbench={positions,viewport,bounds,mount,fit,zoom,setLabels,setEdgeLabels,setFocus,showExactPath,locate,focusRecord,reveal,selection,canClick:()=>session.canClick(),clear};

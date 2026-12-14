@@ -242,14 +242,14 @@ def test_knowledge_history_excludes_document_receipts_and_sources_show_build_sta
     assert "ontology_scope:'all',ontology_ids:null" in records
     assert "document:'文档'" not in records
     assert "record-library-panel" in records and "ledger-governance-drawer" in records
-    assert all(step in records for step in ('按名称查找','选择保留的实体','选择另一个重复实体'))
-    assert all(action in records for action in ('合并后保留','作为重复项合并','确认合并这两个实体'))
-    assert '已完成查重' in records and '技术 ID：' in records
+    assert all(heading in records for heading in ('查找实体','合并预览','合并后保留','合并后停用'))
+    assert all(action in records for action in ('设为重复项','核对合并影响','可撤销的操作'))
+    assert '查重结果' in records and '技术 ID：' in records
     assert '来源' in records
     assert 'governance-technical-id' in records
     assert not re.search(r'(?<!\.)\bget\([\'\"]',records)
     assert 'aliasButton.disabled=' in records
-    assert '.governance-step-risk' in styles
+    assert '.governance-lookup' in styles and '.governance-review' in styles
     assert '.governance-technical-id{display:none}' in styles
     assert '.governance-merge-preview' in styles and '.governance-selection' in styles
     assert "知识构建失败" in sources

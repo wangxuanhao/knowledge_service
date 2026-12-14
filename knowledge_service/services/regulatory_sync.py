@@ -5,6 +5,7 @@ from uuid import uuid4
 from ..core.logging import copy_log_context
 from ..core.time import utc_now
 from ..integrations.milvus_search_batch import MilvusSearchBatch
+from ..repository.regulatory_comparison import RegulatoryComparisonStore
 from ..repository.regulatory_sync import RegulatorySyncStore
 from .regulatory_comparison import RegulatoryComparison, synchronized_scope_key
 
@@ -15,6 +16,11 @@ STOPPED = {'failed', 'cancelled', 'interrupted'}
 PAGE_SIZE = 64
 EMBEDDING_BATCH_SIZE = 16
 SEARCH_WORKERS = 4
+
+
+def _has_requested_work(state):
+    target = state['requested_seq']
+    return target is not None and (not state['baseline_done'] or state['processed_seq'] < target)
 
 
 class RegulatorySync:
@@ -32,17 +38,18 @@ class RegulatorySync:
         job = state['job'] or {}
         status = job.get('status')
         if status not in ACTIVE | STOPPED:
-            if state['index_seq'] is None or state['index_seq'] < state['project_seq']:
-                status = 'waiting_index'
+            if _has_requested_work(state):
+                ready = state['index_seq'] is not None and state['index_seq'] >= state['requested_seq']
+                status = 'pending' if ready else 'waiting_index'
             elif not state['baseline_done'] or state['processed_seq'] < state['project_seq']:
-                status = 'pending'
+                status = 'awaiting_request'
             else:
                 status = 'synced'
         return {'status': status, 'baseline_done': state['baseline_done'], 'checked_chunks': state['checked_chunks'],
                 'created_candidates': state['created_candidates'], 'processed_seq': state['processed_seq'],
                 'stage': job.get('stage'), 'error': job.get('error') if status == 'failed' else None}
 
-    def schedule(self, project, *, manual=False):
+    def schedule(self, project, *, manual=False, completed_job_id=None):
         with self.repo.unit_of_work():
             if manual:
                 self.repo.get_project(project)
@@ -52,14 +59,24 @@ class RegulatorySync:
                 return None
             prior = state['job'] or {}
             status = prior.get('status')
+            # The polling worker or the user may already have queued a page.
+            if completed_job_id is not None and (state['job_id'] != completed_job_id or status != 'completed'):
+                return None
             if status in ACTIVE:
                 return prior
-            watermark = state['index_seq']
-            if watermark is None or watermark < state['project_seq']:
+            pending = _has_requested_work(state)
+            watermark = state['requested_seq']
+            if manual and (not pending or status in STOPPED):
+                # Freeze the scope at the click, even if indexing is behind.
+                # Retrying a stopped request keeps its original scope.
+                if not pending:
+                    watermark = state['project_seq']
+                    if state['baseline_done'] and watermark <= state['processed_seq']:
+                        return None
+                self.store.request(project, watermark)
+            elif not pending or status in STOPPED:
                 return None
-            if state['baseline_done'] and watermark <= state['processed_seq']:
-                return None
-            if status in STOPPED and not manual and watermark <= prior['payload']['watermark']:
+            if state['index_seq'] is None or state['index_seq'] < watermark:
                 return None
             job = {'id': str(uuid4()), 'kind': JOB_KIND, 'project_id': project, 'payload': {'watermark': watermark},
                    'status': 'queued', 'progress': 0, 'logs': ['法规对照同步已排队'],
@@ -73,17 +90,19 @@ class RegulatorySync:
             self.schedule(project)
 
     def run(self, project, payload, progress, job_id):
-        state = self.store.state(project)
-        if state is None or state['job_id'] != job_id:
-            raise RuntimeError('同步任务已由其他任务接管。')
         watermark = payload['watermark']
-        baseline = not state['baseline_done']
-        position = state['baseline_after'] if baseline else state['processed_seq']
-        if baseline:
-            rows = self.store.baseline(project, position, PAGE_SIZE)
-        else:
-            rows = self.store.changes(project, position, watermark, PAGE_SIZE)
-        documents = self.comparison.store.regulatory_document_ids(project) if rows else []
+        with self.repo.independent_read_view() as reader:
+            store = RegulatorySyncStore(reader)
+            state = store.state(project)
+            if state is None or state['job_id'] != job_id:
+                raise RuntimeError('同步任务已由其他任务接管。')
+            baseline = not state['baseline_done']
+            position = state['baseline_after'] if baseline else state['processed_seq']
+            if baseline:
+                rows = store.baseline(project, position, PAGE_SIZE, watermark=watermark)
+            else:
+                rows = store.changes(project, position, watermark, PAGE_SIZE)
+            documents = RegulatoryComparisonStore(reader).regulatory_document_ids(project) if rows else []
         native_batch = MilvusSearchBatch()
         created = 0
         with ThreadPoolExecutor(max_workers=self.search_workers) as pool:
@@ -98,7 +117,8 @@ class RegulatorySync:
                 # a chance to receive several of their query vectors together.
                 order = sorted(range(len(batch)), key=lambda i: synchronized_scope_key(anchors[i], batch[i]['side']))
                 searches = {i: pool.submit(copy_log_context().run, self.comparison.synchronized_pairs,
-                                          project, anchors[i], batch[i]['side'], documents, embeddings, native_batch)
+                                          project, anchors[i], batch[i]['side'], documents, embeddings, native_batch,
+                                          watermark=watermark)
                             for i in order}
                 # Later searches may finish first. Persist in checkpoint order so a
                 # failure leaves the cursor before the failed fragment.
@@ -109,7 +129,7 @@ class RegulatorySync:
                              5 + index * 90 // len(rows))
                     next_position = row['version_id'] if baseline else row['event_seq']
                     with self.repo.unit_of_work():
-                        count = self.comparison.store.add_synchronized(project, pairs)
+                        count = self.comparison.store.add_synchronized(project, pairs, watermark=watermark)
                         self.store.advance(project, job_id, expected=position, next_position=next_position,
                                            baseline=baseline, count=count)
                     position = next_position

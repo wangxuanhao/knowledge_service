@@ -239,8 +239,12 @@ def test_open_discovery_uses_domain_specific_entity_types(monkeypatch):
     assert candidates[0]['proposed_type']!='CONCEPT'
     assert candidates[0]['metadata']['extraction_method']=='llm_open_typed'
     assert 'DOMAIN-SPECIFIC' in captured['prompt']
-    assert 'Include each identifiable participant in a substantive business fact' in captured['prompt']
-    assert 'even when named by a generic business role' in captured['prompt']
+    assert 'Use the exact published class name for type' in captured['prompt']
+    assert 'For a new class in a Chinese document, write the type in Chinese' in captured['prompt']
+    assert 'Prefer the full name that appears in SOURCE_DOCUMENT' in captured['prompt']
+    assert 'Keep a generic role when the clause applies to that role as a group' in captured['prompt']
+    assert 'named laws, regulations, standards and cited provisions' in captured['prompt']
+    assert 'distinct platforms, operators, business lines and rule versions' in captured['prompt']
 
 
 def test_open_discovery_matches_relations_by_text_when_types_differ(monkeypatch):
@@ -429,8 +433,16 @@ def test_open_fact_prompt_contains_normalized_reserved_names(monkeypatch):
     assert 'Keep distinct supported relations' in captured['prompt']
     assert 'Copy evidence that includes any condition' in captured['prompt']
     assert 'Entity co-occurrence alone is insufficient' in captured['prompt']
-    assert 'If the consequence has no entity endpoint' in captured['prompt']
-    assert '注册即接受结算规则' in captured['prompt']
+    assert 'Resolve references to the exact text of an entity in ENTITIES only when the source identifies a unique referent' in captured['prompt']
+    assert 'Omit a relation whose subject or object cannot be identified from the source' in captured['prompt']
+    assert 'Keep conditions and consequences in the evidence for the relation they qualify' in captured['prompt']
+    assert 'legal basis, citation and compliance obligations' in captured['prompt']
+    assert 'explicit cross-platform and cross-business links' in captured['prompt']
+    assert 'publication, effective date, expiry, transition period and relative deadlines' in captured['prompt']
+    assert 'A deadline for performing an action is not the validity of the rule' in captured['prompt']
+    assert 'responsible party, required or prohibited action, and affected object' in captured['prompt']
+    assert 'starting event, amount of time and unit' in captured['prompt']
+    assert 'working days from calendar days' in captured['prompt']
 
 
 def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypatch):
@@ -475,7 +487,7 @@ def test_open_discovery_reuses_published_names_and_deduplicates_aliases(monkeypa
         ('entity', '商户'), ('entity', '服务'), ('entity', '审核凭据'), ('relation', '提供')]
     entity_prompt, entity_data = prompts[0]
     assert entity_data['source_document'] == source
-    assert 'reuse its exact name' in entity_prompt
+    assert 'Copy its name field even when the source or its aliases use a different language or spelling' in entity_prompt
     assert entity_data['published_class_guidance'][0] == {
         'name': '商户', 'aliases': ['Merchant', '店家'], 'description': '经营门店的主体'}
     assert all(item['name'] != 'Retired' for item in entity_data['published_class_guidance'])
@@ -505,6 +517,7 @@ def test_guided_entities_receive_definitions_without_source_contamination(monkey
     assert 'ONTOLOGY_ENTITY_GUIDANCE' in captured['prompt']
     assert 'Use only the allowed types. Omit an entity if none fits.' in captured['prompt']
     assert '提供商品或服务的经营主体' in captured['prompt']
+    assert 'distinct platforms, operators, business lines and rule versions' in captured['prompt']
     assert entities[0].metadata['extraction_method']=='llm_typed_guided'
     assert entities[0].metadata['evidence']=='测试商户'
 
@@ -554,6 +567,11 @@ def test_guided_relations_map_temporal_fields_into_metadata(monkeypatch):
     assert 'Review every substantive clause and list or table entry' in captured['prompt']
     assert 'Keep distinct supported relations' in captured['prompt']
     assert 'Copy evidence that includes any condition' in captured['prompt']
+    assert 'legal basis, citation and compliance obligations' in captured['prompt']
+    assert 'explicit cross-platform and cross-business links' in captured['prompt']
+    assert 'A deadline for performing an action is not the validity of the rule' in captured['prompt']
+    assert 'responsible party, required or prohibited action, and affected object' in captured['prompt']
+    assert 'starting event, amount of time and unit' in captured['prompt']
 
 
 @pytest.fixture

@@ -46,6 +46,8 @@ class ProjectionContextAuditTests(unittest.TestCase):
             result=audit_milvus_authority(repo,'p',{'index_version':1},default_catalog(),adapter,lambda:True,max_records=2)
         self.assertFalse(result['complete']);self.assertEqual(result['after'],'a1')
         self.assertEqual(result['authority_vectors'],2);adapter.validate.assert_not_called()
+        adapter.validate_subset.assert_called_once()
+        self.assertEqual(set(adapter.validate_subset.call_args.kwargs['expected']), set(list(expected)[:2]))
 
     def test_readonly_audit_does_not_lease_and_interrupt_page_searches(self):
         from knowledge_service.services.projection_runtime import ProjectionWorker

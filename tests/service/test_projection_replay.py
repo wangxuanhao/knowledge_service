@@ -75,6 +75,8 @@ def apply_claim(repo, adapter, claim):
 
 def test_partial_batch_failure_requires_explicit_rebuild_without_retry(tmp_path):
     repo, project, milvus, _adapter, sync = active_system(tmp_path)
+    # Force two external writes so the injected second RPC actually runs.
+    _adapter.BATCH_SIZE = 1
     generation = repo.projections.search_index(project, MILVUS_SCHEMA_VERSION)['index_version']
     for record_id in ('first', 'second'):
         repo.put_record(project, {'id': record_id, 'kind': 'chunk', 'text': record_id})

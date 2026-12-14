@@ -147,6 +147,46 @@ class LibraryRunTests(unittest.TestCase):
         self.assertEqual(self.requests[0], self.requests[1])
         self.assertEqual(len(self.receipts), 2)
 
+    def test_batch_settlement_blocks_next_submission_even_with_continue_on_errors(self):
+        self.run_script()
+        calls = []
+
+        def settle(project, batch, checkpoint, save):
+            calls.append(batch)
+            if not checkpoint.get('draft_id'):
+                checkpoint['draft_id'] = 'reviewed-draft'
+                save()
+                return {'status': 'needs_review'}
+            return {'status': 'completed', 'ontology_id': 'published-release'}
+
+        self.assertEqual(self.run_script(execute=True, settle_batch=settle,
+                                         continue_on_errors=True), 2)
+        self.assertEqual(len(self.requests), 1)
+        with self.assertRaisesRegex(ValueError, '审核发布'):
+            self.run_script(execute=True)
+
+        self.assertEqual(self.run_script(execute=True, settle_batch=settle, max_batches=1), 0)
+        self.assertEqual(calls, ['batch-1', 'batch-1'])
+        self.assertEqual(len(self.requests), 1)
+        state = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(state['batches']['1']['settlement']['result']['ontology_id'], 'published-release')
+
+    def test_in_progress_queued_batch_is_polled_before_settlement(self):
+        self.run_script()
+        self.statuses['batch-1'] = 'queued'
+        settled = []
+
+        def ready(_seconds):
+            self.statuses['batch-1'] = 'completed'
+
+        def settle(_project, batch, _checkpoint, _save):
+            settled.append(batch)
+            return {'status': 'completed'}
+
+        with patch.object(self.script.time, 'sleep', side_effect=ready):
+            self.assertEqual(self.run_script(execute=True, settle_batch=settle), 0)
+        self.assertEqual(settled, ['batch-1', 'batch-2'])
+
     def test_preview_freezes_material_filter_and_adaptive_mode(self):
         self.run_script(material='regulatory', extraction_context='adaptive', window_tokens=8000)
         expected = {'filters': {'field': 'metadata.material_category', 'op': 'eq', 'value': 'regulatory'}}

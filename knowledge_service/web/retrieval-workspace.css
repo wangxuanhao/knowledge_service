@@ -160,7 +160,6 @@ body :is(#graph-settings-drawer,#full-graph-settings-drawer) p{font-size:12px;li
  body main #tab-search #graph-workspace-surface :is(#graph-results-toggle,#graph-create-entity,#graph-fullscreen){padding:4px 7px;font-size:12px}
  body main #tab-search #graph-workspace-surface .graph-presentation-actions{flex:0 1 auto}
  body main #tab-search #graph-workspace-surface :is(.graph-toolbar,.full-graph-toolbar){position:static;height:76px;min-height:76px;padding:3px 0;align-content:center;overflow-x:auto;overflow-y:hidden}
- body main #tab-search #graph-workspace-surface :is(.graph-toolbar,.full-graph-toolbar)>.graph-discovery-notice{position:absolute;top:var(--retrieval-canvas-top,136px);left:14px;z-index:6;max-width:calc(100% - 28px);border:1px solid var(--ui-line);border-radius:6px;background:var(--ui-surface);box-shadow:var(--ui-shadow-lift)}
  body main #tab-search #graph-workspace-surface .graph-toolbar{display:grid;grid-template-columns:auto auto minmax(40px,1fr);grid-auto-rows:32px;gap:5px}
  body main #tab-search #graph-workspace-surface .graph-toolbar .graph-hop-control{grid-row:1;grid-column:1}
  body main #tab-search #graph-workspace-surface #graph-expand{grid-row:1;grid-column:2}

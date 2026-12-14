@@ -56,7 +56,14 @@ def write_state(path, state):
             temporary.unlink(missing_ok=True)
             raise
     try:
-        temporary.replace(path)
+        for attempt in range(8):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32) or attempt == 7:
+                    raise
+                time.sleep(0.15 * (attempt + 1))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -94,7 +101,7 @@ def catalog_ids(client, project_path, maximum, material=None):
 def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
         poll_seconds=10, continue_on_errors=False, material=None, extraction_context=None, window_tokens=None,
         first_batch_size=None, concurrency=None, max_batches=None, document_ids=None, confirm_batch=None,
-        extract_attributes=None, llm_profile_id=None):
+        extract_attributes=None, llm_profile_id=None, settle_batch=None):
     base_url = str(client.base_url)
     project_path = f'/api/projects/{quote(project, safe="")}'
     if path.exists():
@@ -149,6 +156,17 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
     print(f'项目 {project} · {state.get("material") or "全库"} · {len(ids)} 份资料 · {total} 批 '
           f'· 开放发现，{"含属性" if include_attributes else "仅实体和关系"} '
           f'· {state.get("extraction_context", "chunks")}', flush=True)
+    if execute and state.get('require_batch_settlement') and settle_batch is None:
+        raise ValueError('此计划要求按批审核发布，请使用 --review-and-publish 继续')
+    if settle_batch is not None:
+        directory = getattr(settle_batch, 'review_directory', None)
+        directory = str(directory) if directory is not None else None
+        if state.get('require_batch_settlement'):
+            if state.get('review_directory') != directory:
+                raise ValueError('此计划的发布复核目录已固定，请沿用原目录继续')
+        else:
+            state.update(require_batch_settlement=True, review_directory=directory)
+            write_state(path, state)
     if not execute:
         return 0
 
@@ -196,7 +214,7 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
                         detail = ' · '.join(f'{label} {count}' for label, count in zip(labels, progress))
                         print(f'批次 {number}/{total} · {detail}', flush=True)
                         previous = progress
-                    if status != 'running':
+                    if status not in ('queued', 'running'):
                         break
                     time.sleep(poll_seconds)
                 receipt['completed_at'] = batch.get('completed_at')
@@ -207,6 +225,17 @@ def run(client, path, project, *, execute=False, batch_size=None, maximum=None,
         if status not in ('completed', 'completed_with_errors', 'all_skipped'):
             print('请在构建与任务核对批次状态，再用同一个状态文件继续。', flush=True)
             return 2
+        if settle_batch is not None and receipt['id']:
+            checkpoint = receipt.setdefault('settlement', {})
+            completed_at = receipt.get('completed_at')
+            if (checkpoint.get('result', {}).get('status') != 'completed'
+                    or checkpoint.get('completed_at') != completed_at):
+                result = settle_batch(project, receipt['id'], checkpoint, lambda: write_state(path, state))
+                checkpoint.update(result=result, completed_at=completed_at)
+                write_state(path, state)
+                print(f'批次 {number}/{total} · 审核发布 · {json.dumps(result, ensure_ascii=False)}', flush=True)
+                if result.get('status') != 'completed':
+                    return 2
         previous_confirmation = receipt.get('graph_confirmation') or {}
         needs_confirmation = (previous_confirmation.get('status') != 'completed'
                               or receipt.get('graph_confirmation_at') != receipt.get('completed_at'))
@@ -271,12 +300,21 @@ def main(argv=None):
     parser.add_argument('--llm-profile-id', help='生成预览时显式固定批次使用的模型配置版本')
     parser.add_argument('--poll-seconds', type=positive_int, default=10)
     parser.add_argument('--execute', action='store_true', help='执行或继续已有的预览')
-    parser.add_argument('--confirm-into-graph', action='store_true',
-                        help='执行时确认每个已结束批次中的明确候选，使用同一服务的本机数据库配置')
+    workflow = parser.add_mutually_exclusive_group()
+    workflow.add_argument('--confirm-into-graph', action='store_true',
+                          help='执行时确认每个已结束批次中的明确候选，使用同一服务的本机数据库配置')
+    workflow.add_argument('--review-and-publish', action='store_true',
+                          help='每批抽取结束后审核实体和关系，发布已复核的新定义，通过后才提交下一批')
+    parser.add_argument('--review-directory', type=Path, help='可选，本批新定义的复核清单目录')
     parser.add_argument('--continue-on-errors', action='store_true', help='允许跳过有失败或跳过项的已结束批次')
     args = parser.parse_args(argv)
     if args.confirm_into_graph and not args.execute:
         parser.error('--confirm-into-graph 需与 --execute 一起使用')
+    if args.review_directory and not args.review_and_publish:
+        parser.error('--review-directory 需与 --review-and-publish 一起使用')
+    if ((args.confirm_into_graph or args.review_and_publish)
+            and httpx.URL(args.base_url).host not in ('127.0.0.1', 'localhost', '::1')):
+        parser.error('批次审核请在业务服务所在机器上运行，并使用本机服务地址')
     token = os.environ.get('KNOWLEDGE_LIBRARY_TOKEN', '').strip()
     username = os.environ.get('KNOWLEDGE_LIBRARY_USERNAME', '').strip()
     password = os.environ.get('KNOWLEDGE_LIBRARY_PASSWORD', '')
@@ -288,12 +326,15 @@ def main(argv=None):
         document_ids = json.loads(args.ids_file.read_text(encoding='utf-8-sig')) if args.ids_file else None
         confirm_batch = None
         if args.confirm_into_graph:
-            if httpx.URL(args.base_url).host not in ('127.0.0.1', 'localhost', '::1'):
-                parser.error('--confirm-into-graph 请在业务服务所在机器上运行，并使用本机服务地址')
             from confirm_discovery_batch import confirm_local_batch
             confirm_batch = confirm_local_batch
         with httpx.Client(base_url=args.base_url, headers=headers, auth=auth,
                           trust_env=False, timeout=60) as client:
+            settle_batch = None
+            if args.review_and_publish:
+                from settle_discovery_batch import BatchSettlement
+                directory = args.review_directory or args.state.with_suffix('.reviews')
+                settle_batch = BatchSettlement(client, directory.resolve())
             return run_with_retries(lambda: run(
                 client, args.state, args.project, execute=args.execute, batch_size=args.batch_size,
                 maximum=args.max_documents, poll_seconds=args.poll_seconds,
@@ -301,7 +342,8 @@ def main(argv=None):
                 extraction_context=args.extraction_context, window_tokens=args.window_tokens,
                 first_batch_size=args.first_batch_size, concurrency=args.concurrency, max_batches=args.max_batches,
                 document_ids=document_ids, confirm_batch=confirm_batch,
-                extract_attributes=args.extract_attributes, llm_profile_id=args.llm_profile_id))
+                extract_attributes=args.extract_attributes, llm_profile_id=args.llm_profile_id,
+                settle_batch=settle_batch))
     except httpx.HTTPStatusError as exc:
         print(f'服务返回 HTTP {exc.response.status_code}。核对服务版本、权限及任务状态后，用原状态文件重试。',
               file=sys.stderr)

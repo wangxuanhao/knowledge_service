@@ -158,7 +158,8 @@ def test_shacl_cardinality_respects_nonoverlapping_business_versions():
 
 
 def test_timeline_reuses_a_passing_fact_set_across_time_segments(monkeypatch):
-    ontology = Ontology(TTL)
+    ontology = Ontology(TTL + '''@prefix sh: <http://www.w3.org/ns/shacl#> .
+    ex:Shape a sh:NodeShape; sh:targetClass ex:Rule .''')
     validate = ontology.validate
     checked = []
     def capture(rows, **options):
@@ -175,6 +176,30 @@ def test_timeline_reuses_a_passing_fact_set_across_time_segments(monkeypatch):
     report = ontology.validate_timeline(records)
     assert report['conforms'] and report['segments_checked'] == 3
     assert checked == [{'persistent'}, {'temporary'}]
+
+
+def test_timeline_proves_shape_free_facts_in_one_validation(monkeypatch):
+    ontology = Ontology(TTL)
+    validate = ontology.validate
+    checked = []
+
+    def capture(rows, **options):
+        checked.append(len(rows))
+        return validate(rows, **options)
+
+    monkeypatch.setattr(ontology, 'validate', capture)
+    rows = [dict(id='rule', kind='entity', type='Rule'),
+            dict(id='store', kind='entity', type='Merchant', valid_from='2024-01-01'),
+            dict(id='edge', kind='relation', type='appliesTo', subject_id='rule', object_id='store',
+                 valid_from='2025-01-01', valid_until='2026-01-01')]
+    assert ontology.validate_timeline(rows)['segments_checked'] == 4
+    assert checked == [3]
+
+    rows[-1]['valid_from'] = '2023-01-01'
+    result = ontology.validate_timeline(rows)
+    assert not result['conforms']
+    assert result['valid_at'].startswith('2023-01-01')
+    assert result['errors'][0]['record_id'] == 'edge'
 
 
 def test_default_extraction_ontology_does_not_require_relations_from_every_mention():
