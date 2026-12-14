@@ -395,6 +395,9 @@ def test_ledger_speaks_its_scope_and_names_the_other_pages(page):
 
 
 def test_category_counts_come_from_the_server(page):
+    assert category_counts(page) == {'entity': '3', 'relation': '', 'attribute': '', 'chunk': ''}
+    for kind in ('relation', 'attribute', 'chunk'):
+        select_view(page, kind)
     assert category_counts(page) == {'entity': '3', 'relation': '1', 'attribute': '1', 'chunk': '1'}
 
 
@@ -712,7 +715,7 @@ def test_review_drawer_keeps_ledger_open_at_mobile_width(page):
     assert not page.locator('.ledger-entry-actions [data-create-record="entity"]').is_visible()
     page.set_viewport_size({'width': 390, 'height': 844})
     page.click('#ledger-open-reviews')
-    drawer = page.get_by_role('dialog', name='知识审核')
+    drawer = page.get_by_role('dialog', name='知识事实审核', exact=True)
     drawer.wait_for()
     page.wait_for_function("document.getElementById('review-view-facts').textContent === '待审核事实 0'")
     assert drawer.locator('.entity-review-card').count() == 0
@@ -742,7 +745,7 @@ def test_review_drawer_lists_conflicts_compactly_and_loads_more(page):
     }""")
     page.add_script_tag(path=str(WEB / 'task-review.js'))
     page.click('#ledger-open-reviews')
-    drawer = page.get_by_role('dialog', name='知识审核')
+    drawer = page.get_by_role('dialog', name='知识事实审核', exact=True)
     drawer.get_by_role('heading', name='属性冲突集合', exact=True).wait_for()
     assert drawer.locator('.entity-review-card').count() == 0
     assert drawer.get_by_role('button', name='处理属性冲突集合').count() == 1
@@ -946,7 +949,8 @@ def test_ledger_updates_enrichment_without_replacing_focused_links_or_open_detai
       const gate = new Promise(resolve => { window.releaseLedgerDetails = resolve; });
       window.fetch = async (url, options) => {
         const body = JSON.parse(options?.body || '{}');
-        if (/\\/ontologies|\\/assertions\\/batch/.test(url) || body.include_total === false) {
+        const referenceRead = url.endsWith('/records/page') && Array.isArray(body.record_ids) && !body.kinds;
+        if (/\\/ontologies|\\/assertions\\/batch/.test(url) || referenceRead) {
           await gate;
         }
         const response = await fetch(url, options);
