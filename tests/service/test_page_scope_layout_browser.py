@@ -9,10 +9,15 @@ def test_regulatory_filter_is_in_shared_panel_and_keeps_tab_scopes_separate(rede
     page, errors = redesign_page
     page.route('**/metadata/facets?field=regulatory_issuer*',
                lambda route: route.fulfill(json={'values': ['国家药监局'], 'has_more': False}))
+    page.route('**/applicability-values?material_category=regulatory',
+               lambda route: route.fulfill(json={'businesses': ['药品零售'], 'audiences': ['药品经营企业']}))
     page.evaluate("KnowledgeTabs.open('sources')")
     page.get_by_role('button', name='监管依据', exact=True).click()
     page.locator('#scope-toggle').click()
-    assert not page.locator('#query-platforms').is_visible()
+    page.locator('#query-businesses > summary').click()
+    page.get_by_role('checkbox', name='药品零售', exact=True).check()
+    page.locator('#query-audiences > summary').click()
+    page.get_by_role('checkbox', name='药品经营企业', exact=True).check()
     page.locator('#scope-material-type > summary').click()
     page.get_by_role('checkbox', name='标准', exact=True).check()
     page.locator('#scope-material-issuer > summary').click()
@@ -24,12 +29,18 @@ def test_regulatory_filter_is_in_shared_panel_and_keeps_tab_scopes_separate(rede
     conditions = request.value.post_data_json['filters']['and']
     assert {'field': 'metadata.regulatory_type', 'op': 'in', 'value': ['standard']} in conditions
     assert {'field': 'metadata.regulatory_issuer', 'op': 'in', 'value': ['国家药监局']} in conditions
+    applicability = request.value.post_data_json['applicability']
+    assert applicability['businesses'] == {'mode': 'specific', 'values': ['药品零售']}
+    assert applicability['audiences'] == {'mode': 'specific', 'values': ['药品经营企业']}
     assert '文件类型：标准' in page.locator('#applied-scope-chips').inner_text()
     assert '发布机关：国家药监局' in page.locator('#applied-scope-chips').inner_text()
     page.get_by_role('button', name='平台规则', exact=True).click()
     assert '发布机关' not in page.locator('#applied-scope-chips').inner_text()
+    assert '药品零售' not in page.locator('#applied-scope-chips').inner_text()
     page.get_by_role('button', name='监管依据', exact=True).click()
     assert '发布机关：国家药监局' in page.locator('#applied-scope-chips').inner_text()
+    assert '适用业务：药品零售' in page.locator('#applied-scope-chips').inner_text()
+    assert '适用对象：药品经营企业' in page.locator('#applied-scope-chips').inner_text()
     assert page.get_by_role('button', name='上传监管依据', exact=True).is_enabled()
     page.locator('#scope-toggle').click()
     page.locator('#reset-scope').click()
@@ -130,7 +141,7 @@ def test_scope_choice_checkboxes_align_with_their_labels_and_apply(redesign_page
 @pytest.mark.parametrize('width', [1440, 768, 390, 320])
 def test_inline_scope_entries_and_qa_popover(redesign_page, width):
     page, errors = redesign_page
-    page.route('**/applicability-values', lambda route: route.fulfill(json=dict(platforms=['筛选测试平台'])))
+    page.route('**/applicability-values*', lambda route: route.fulfill(json=dict(platforms=['筛选测试平台'])))
     page.set_viewport_size({'width': width, 'height': 950})
     assert page.locator('#scope-to-qa').count() == 0
     for tab, host in [('sources', '.source-actions-row'),
