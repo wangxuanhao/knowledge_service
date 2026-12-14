@@ -469,7 +469,7 @@ def test_ontology_model_shows_discovery_guide_when_not_yet_published():
     # 层级推断仍是显式的慢入口，不能挤进只读预览。
     assert 'id="om-discover-parents"' in model
     assert 'async function discoverParents' in model
-    assert '打开清单与预览不会创建草案' in model
+    assert '确认加入时才创建，读取与预览不会创建草案。' in read('ontology-intake.js')
 
 
 def test_ontology_model_pending_candidates_chip_reads_real_discovery_count():
