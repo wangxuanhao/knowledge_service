@@ -7,6 +7,14 @@ class RegulatorySyncStore:
         self.repo = repository
         self.db = repository._db
 
+    def try_project_write(self, project):
+        """Acquire the same transaction lock as formal writes without queuing."""
+        if not self.db.in_transaction:
+            raise RuntimeError('法规同步写锁必须在事务内获取')
+        return self.db.execute(
+            'SELECT pg_try_advisory_xact_lock(hashtextextended(?,0)) AS acquired',
+            (project,)).fetchone()['acquired']
+
     def enable(self, project):
         # The first run scans existing regulator clauses. Later requests use
         # the outbox to find changes beyond this starting point.
@@ -80,13 +88,13 @@ class RegulatorySyncStore:
                 WHERE event.project_id=? AND event.seq>? AND event.seq<=? AND event.operation='upsert'
                 ORDER BY event.seq LIMIT ?""", (project, after, watermark, limit)).fetchall()
 
-    def advance(self, project, job_id, *, expected, next_position, baseline, count=None, end=False):
+    def advance(self, project, job_id, *, expected, next_position, baseline, count=None, end=False, checked=1):
         field = 'baseline_after' if baseline else 'processed_seq'
         row = self.db.execute(f"""UPDATE regulatory_sync SET {field}=?,
                 baseline_done=baseline_done OR ?, checked_chunks=checked_chunks+?,
                 created_candidates=created_candidates+?
             WHERE project_id=? AND job_id=? AND {field}=? AND baseline_done=? RETURNING project_id""",
-            (next_position, baseline and end, int(count is not None), count or 0,
+            (next_position, baseline and end, checked if count is not None else 0, count or 0,
              project, job_id, expected, not baseline)).fetchone()
         if row is None:
             raise RuntimeError('同步任务检查点已更新，请刷新任务状态。')

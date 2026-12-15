@@ -723,8 +723,12 @@ class MilvusStore:
             lexical_fields = {'record_id', 'version_id', 'kind'}
             if eligible_source_contexts is not None:
                 lexical_fields.update({'support_context_id', 'support_context_version'})
+            # Directory batches can contain 5,000 qualified chunks. Grouping
+            # by record_id bounds the lexical result to one row per version.
+            # Keep every match eligible for the subsequent dense ranking.
+            lexical_limit = max(1000, len(eligible_version_ids or ()))
             lexical = self.search(project_id, query, retrieval_mode='keyword', kinds=kinds,
-                k=1000, scope=scope, index_version=index_version, catalog=catalog,
+                k=lexical_limit, scope=scope, index_version=index_version, catalog=catalog,
                 platform_match=platform_match, eligible_version_ids=eligible_version_ids,
                 eligible_source_contexts=eligible_source_contexts, lexical_outputs=lexical_fields)
             versions = list(dict.fromkeys(hit['version_id'] for hit in lexical if hit.get('version_id') and hit['score'] > 0))

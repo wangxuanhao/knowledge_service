@@ -68,6 +68,29 @@ def test_warm_queries_prepare_once_even_with_concurrent_platform_groups():
     assert requests[0]['consistency_level'] == 'Strong'
 
 
+def test_directory_rerank_keeps_lexical_matches_beyond_first_thousand():
+    store, _ = prepared_store()
+    versions = [f'v{i}' for i in range(5000)]
+    requests = []
+
+    def search(**request):
+        requests.append(request)
+        ids = request['filter_params']['eligible_versions']
+        if request['anns_field'] == 'embedding':
+            ids = ids[::-1]
+        return [[{'entity': {'record_id': v, 'version_id': v, 'kind': 'chunk'}, 'distance': .9}
+                 for v in ids[:request['limit']]]]
+
+    store._client.search = search
+    hits = store.search('p', '查询', retrieval_mode='hybrid', query_vector=[1, 0],
+                        index_version=2, catalog=default_catalog(), k=1, kinds=['chunk'],
+                        scope={'hybrid_strategy': 'keyword_rerank'}, eligible_version_ids=versions,
+                        lexical_outputs={'record_id', 'version_id', 'kind'})
+    assert [request['limit'] for request in requests] == [5000, 1]
+    assert hits[0]['version_id'] == 'v4999'
+    assert 'text' not in requests[0]['output_fields']
+
+
 def test_native_batch_keeps_query_results_and_filter_groups_separate():
     from knowledge_service.integrations.milvus_search_batch import MilvusSearchBatch
 

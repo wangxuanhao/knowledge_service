@@ -1,6 +1,7 @@
 """显式 embedding 后端；演示哈希被标记为非语义。"""
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from collections import OrderedDict
 from functools import lru_cache
 import hashlib
 import json
@@ -178,6 +179,7 @@ class LocalEncoder:
         self.runtime_ready = False
         self._lock = threading.RLock()
         self._state_lock = threading.Lock()
+        self._query_vectors = OrderedDict()
         self._warmup_thread = None
         self.initialization_state = 'cold'
         self.initialization_error = None
@@ -242,6 +244,22 @@ class LocalEncoder:
                 self.initialization_state = 'ready' if self.runtime_ready else 'failed'
                 self.initialization_error = None
             return output
+
+    def encode_query(self, text):
+        # Cache only the deterministic local model output. Never retain user
+        # text, search scopes, results or a remote provider's fallback vector.
+        key = (self.identity, self.dimension, hashlib.sha256(text.encode('utf-8')).digest())
+        with self._state_lock:
+            cached = self._query_vectors.get(key) if self.runtime_ready else None
+            if cached is not None:
+                self._query_vectors.move_to_end(key)
+                return list(cached)
+        vector = self.encode([text])[0]
+        with self._state_lock:
+            self._query_vectors[key] = tuple(vector)
+            if len(self._query_vectors) > 128:
+                self._query_vectors.popitem(last=False)
+        return vector
 
     def _encode_locked(self, texts):
         if self._model is None:
@@ -390,6 +408,10 @@ class RemoteEncoder:
             try:
                 return self._encode_remote(texts)
             except (_EmbeddingProviderUnavailable, _EmbeddingInputRejected, EmbeddingDimensionMismatch) as exc:
+                # Only BGE-M3 has a request-specific recovery path for rejected
+                # inputs. Other models must surface malformed requests.
+                if isinstance(exc, _EmbeddingInputRejected) and self.model.casefold().rsplit('/', 1)[-1] != 'bge-m3':
+                    raise
                 remote_error = exc
                 cause = exc.__cause__
                 reason = (f'HTTP {cause.response.status_code}' if isinstance(cause, httpx.HTTPStatusError)
@@ -401,7 +423,7 @@ class RemoteEncoder:
             _validate_vectors(output, len(texts), self.dimension)
         except Exception as exc:
             self._retry_remote_at = 0.0
-            if remote_error is None:
+            if remote_error is None or isinstance(exc, EmbeddingDimensionMismatch):
                 raise
             reason = redact(remote_error).splitlines()[0]
             raise RuntimeError(f'远程向量化失败（{reason}），本地向量化也失败（{redact(exc)}）') from exc

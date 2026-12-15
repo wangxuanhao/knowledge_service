@@ -76,18 +76,21 @@ def cached_query_vector(encoder, query, cache=None):
     prepare = getattr(encoder, 'prepare_query', None)
     if callable(prepare):
         prepare()
+    def encode():
+        single = getattr(encoder, 'encode_query', None)
+        return single(query) if callable(single) else encoder.encode([query])[0]
     if cache is None:
-        return encoder.encode([query])[0]
+        return encode()
     lock = cache.get('lock')
     if lock is None:
         vectors = cache.setdefault('vectors', {})
         if query not in vectors:
-            vectors[query] = encoder.encode([query])[0]
+            vectors[query] = encode()
         return vectors[query]
     with lock:
         vectors = cache.setdefault('vectors', {})
         if query not in vectors:
-            vectors[query] = encoder.encode([query])[0]
+            vectors[query] = encode()
         return vectors[query]
 
 

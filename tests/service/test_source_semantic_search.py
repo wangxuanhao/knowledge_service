@@ -190,6 +190,41 @@ def test_hybrid_sources_fuses_both_milvus_channels_and_binds_cursor_to_mode(tmp_
         explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1,cursor=result['next_cursor'])
 
 
+def test_directory_hybrid_overlaps_only_the_two_milvus_channels(tmp_path, monkeypatch):
+    from threading import Barrier
+    repo, project, rows, explorer, calls = setup(tmp_path, monkeypatch)
+    store = explorer.service.milvus_store
+    original = store.search
+    barrier = Barrier(2, timeout=3)
+    def overlapping(*args, **kwargs):
+        barrier.wait()
+        return original(*args, **kwargs)
+    store.search = overlapping
+    result = explorer.sources(project, {}, query='meaning', retrieval_mode='hybrid')
+    assert result['complete'] and len(calls) == 2
+    assert calls[0]['eligible_version_ids'] == calls[1]['eligible_version_ids']
+    assert {c['retrieval_mode'] for c in calls} == {'semantic', 'keyword'}
+
+
+def test_local_query_cache_reuses_only_same_model_and_returns_independent_vectors(tmp_path, monkeypatch):
+    from knowledge_service.integrations.embeddings import LocalEncoder
+    from knowledge_service.services.retrieval import cached_query_vector
+    encoder = LocalEncoder(tmp_path)
+    encoder.dimension = 2
+    encoder.runtime_ready = True
+    calls = []
+    def encode(texts):
+        calls.extend(texts)
+        return [[1., 2.]]
+    monkeypatch.setattr(encoder, '_encode_locked', encode)
+    cached_query_vector(encoder, '电商')[0] = 7.
+    assert cached_query_vector(encoder, '电商') == [1., 2.]
+    assert calls == ['电商']
+    encoder.identity = 'other'
+    cached_query_vector(encoder, '电商')
+    assert calls == ['电商', '电商']
+
+
 def test_directory_filters_qualify_only_source_bound_versions(tmp_path, monkeypatch):
     """Keep tag indexes outside the per-document lookup even for a broad tag."""
     from psycopg import ServerCursor

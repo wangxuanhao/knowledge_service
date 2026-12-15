@@ -1,9 +1,29 @@
 """Full PG qualification with bounded Milvus ranking state, never local vectors."""
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from math import isfinite
 
 from ..domain.search_projection import SOURCE_CHUNK_VERSION_BATCH_SIZE
 from ..repository.material_contexts import MaterialContexts, context_key
 from ..repository.scoped_reads import ScopedReads
+
+
+_directory_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix='directory-lexical')
+
+
+def _channel_hits(search, modes, parallel):
+    if not parallel or len(modes) == 1:
+        return [(mode, search(mode)) for mode in modes]
+    # Only the two independent Milvus calls overlap. Keep all database reads,
+    # result checks and global fusion on the caller's snapshot and in order.
+    dense, lexical = modes
+    future = _directory_workers.submit(copy_context().run, search, lexical)
+    try:
+        dense_hits = search(dense)
+    except BaseException:
+        future.cancel()
+        raise
+    return [(dense, dense_hits), (lexical, future.result())]
 
 
 def _best(rows, limit):
@@ -75,8 +95,7 @@ def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
         search_options['lexical_outputs'] = {
             'record_id', 'version_id', 'kind', 'support_context_id', 'support_context_version',
         }
-        if not rerank:
-            batch_size = SOURCE_CHUNK_VERSION_BATCH_SIZE
+        batch_size = SOURCE_CHUNK_VERSION_BATCH_SIZE
     candidates = 0
     complete = True
     for ranked_kinds, exact in groups:
@@ -94,11 +113,12 @@ def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
                 batch = list(headers)
             eligible = set(batch)
             gate = {'eligible_source_contexts' if exact else 'eligible_version_ids': batch}
-            for backend in modes:
-                hits = engine.milvus.search(project, query, retrieval_mode=backend,
+            def search_channel(backend):
+                return engine.milvus.search(project, query, retrieval_mode=backend,
                     query_vector=vector if backend != 'keyword' else None, kinds=ranked_kinds,
                     k=depth, scope=native_scope, index_version=index['index_version'],
                     catalog=catalog, platform_match=platform_match, **gate, **search_options)
+            for backend, hits in _channel_hits(search_channel, modes, bool(search_options)):
                 if any((context_key(hit) if exact else hit.get('version_id')) not in eligible
                        or not hit.get('record_id') for hit in hits):
                     raise RuntimeError('Milvus 返回了资格门禁以外的记录版本或来源上下文')

@@ -1,5 +1,6 @@
 """Build review candidates incrementally from a project's delivered search index."""
 from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 from uuid import uuid4
 
 from ..core.logging import copy_log_context
@@ -89,6 +90,23 @@ class RegulatorySync:
         for project in self.store.projects_to_schedule():
             self.schedule(project)
 
+    def _commit_prefix(self, project, job_id, pairs, watermark, progress, **checkpoint):
+        # Do not sleep with an open transaction or retry embedding/search on
+        # contention. The progress callback rechecks the live task lease.
+        deadline = monotonic() + 60
+        delay = 0.25
+        while True:
+            with self.repo.unit_of_work():
+                if not pairs or self.store.try_project_write(project):
+                    count = self.comparison.store.add_synchronized(project, pairs, watermark=watermark)
+                    self.store.advance(project, job_id, count=count, **checkpoint)
+                    return count
+            if monotonic() >= deadline:
+                raise RuntimeError('法规同步等待项目写锁超时 (lock timeout)，可从上次检查点继续')
+            sleep(delay)
+            delay = min(2, delay * 2)
+            progress('等待项目写锁，保留已检索的候选')
+
     def run(self, project, payload, progress, job_id):
         watermark = payload['watermark']
         with self.repo.independent_read_view() as reader:
@@ -110,8 +128,7 @@ class RegulatorySync:
                 batch = rows[start:start + EMBEDDING_BATCH_SIZE]
                 progress(f'批量准备片段向量 {start + 1}–{start + len(batch)}/{len(rows)}',
                          5 + start * 90 // len(rows))
-                anchors = [self.comparison.synchronized_anchor(project, row['version_id'], row['side'])
-                           for row in batch]
+                anchors = self.comparison.synchronized_anchors(project, batch)
                 embeddings = self.comparison.synchronized_query_embeddings(project, anchors)
                 # Submit equivalent scopes next to each other to give Milvus
                 # a chance to receive several of their query vectors together.
@@ -120,20 +137,31 @@ class RegulatorySync:
                                           project, anchors[i], batch[i]['side'], documents, embeddings, native_batch,
                                           watermark=watermark)
                             for i in order}
-                # Later searches may finish first. Persist in checkpoint order so a
-                # failure leaves the cursor before the failed fragment.
-                for offset, row in enumerate(batch):
-                    pairs = searches[offset].result()
-                    index = start + offset
-                    progress(f'核对{"存量法规" if baseline else "新增及新版资料"}片段 {index + 1}/{len(rows)}',
+                # Commit only the contiguous successful prefix. Never wait
+                # for a search while holding the project write lock.
+                pairs = []
+                checked = 0
+                failure = None
+                for offset in range(len(batch)):
+                    try:
+                        pairs.extend(searches[offset].result())
+                    except Exception as exc:
+                        failure = exc
+                        break
+                    checked += 1
+                if checked:
+                    index = start + checked
+                    progress(f'核对{"存量法规" if baseline else "新增及新版资料"}片段 {index}/{len(rows)}',
                              5 + index * 90 // len(rows))
-                    next_position = row['version_id'] if baseline else row['event_seq']
-                    with self.repo.unit_of_work():
-                        count = self.comparison.store.add_synchronized(project, pairs, watermark=watermark)
-                        self.store.advance(project, job_id, expected=position, next_position=next_position,
-                                           baseline=baseline, count=count)
+                    last = batch[checked - 1]
+                    next_position = last['version_id'] if baseline else last['event_seq']
+                    count = self._commit_prefix(project, job_id, pairs, watermark, progress,
+                                                expected=position, next_position=next_position,
+                                                baseline=baseline, checked=checked)
                     position = next_position
                     created += count
+                if failure is not None:
+                    raise failure
         if len(rows) < PAGE_SIZE:
             self.store.advance(project, job_id, expected=position, next_position=position if baseline else watermark,
                                baseline=baseline, end=True)

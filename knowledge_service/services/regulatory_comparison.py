@@ -5,6 +5,7 @@ import logging
 from ..core.logging import failure_location
 from ..domain.applicability import comparison_scope_conflict, normalize_applicability
 from ..repository.regulatory_comparison import RegulatoryComparisonStore
+from ..repository.scoped_reads import ScopedReads
 from ..utils.filters import matches_filter
 from .regulatory_evidence import citation_queries, controls, match_basis
 
@@ -102,12 +103,16 @@ class RegulatoryComparison:
 
     def _chunk(self, project, version, side):
         row = self.repo.get_record_version(project, version)
-        if row['kind'] != 'chunk' or not row.get('source_id') or not matches_filter(row, MATERIALS[side]):
-            raise KeyError(version)
-        if row.get('superseded_at') or row.get('metadata', {}).get('_deleted'):
-            raise ComparisonConflict('原文片段已更新，请重新打开资料并选择当前版本。')
+        self._check_chunk(row, side)
         self._check_document(self.repo.get_record(project, row['source_id']), side)
         return row
+
+    @staticmethod
+    def _check_chunk(row, side):
+        if row['kind'] != 'chunk' or not row.get('source_id') or not matches_filter(row, MATERIALS[side]):
+            raise KeyError(row['version_id'])
+        if row.get('superseded_at') or row.get('metadata', {}).get('_deleted'):
+            raise ComparisonConflict('原文片段已更新，请重新打开资料并选择当前版本。')
 
     @staticmethod
     def evidence(row):
@@ -169,17 +174,37 @@ class RegulatoryComparison:
             complete = type(applied) is int and applied >= watermark
         return list(candidates.values()), complete
 
+    def synchronized_anchors(self, project, rows):
+        with self.repo.independent_read_view() as reader:
+            chunks = {c['version_id']: c for c in reader.records_by_version_ids(
+                project, [r['version_id'] for r in rows])}
+            sources = {c['source_id'] for c in chunks.values() if c.get('source_id')}
+            docs = {d['id']: d for d in ScopedReads(reader).by_ids(
+                project, {'_identity_read': True}, sources, kinds=['document'])}
+            store = RegulatoryComparisonStore(reader)
+            numbered = {}
+
+            def resolve(row):
+                version, side = row['version_id'], row['side']
+                try:
+                    anchor = chunks[version]
+                    self._check_chunk(anchor, side)
+                    source = anchor['source_id']
+                    self._check_document(docs[source], side)
+                except (KeyError, ComparisonConflict):
+                    return None
+                if not anchor['text'].strip():
+                    return None
+                if side == 'regulation' and not anchor.get('metadata', {}).get('article_number'):
+                    if source not in numbered:
+                        numbered[source] = store.has_numbered_articles(project, source)
+                    if numbered[source]:
+                        return None
+                return anchor
+            return [resolve(row) for row in rows]
+
     def synchronized_anchor(self, project, version, side):
-        try:
-            anchor = self._chunk(project, version, side)
-        except (KeyError, ComparisonConflict):
-            return None
-        if not anchor['text'].strip():
-            return None
-        if side == 'regulation' and not anchor.get('metadata', {}).get('article_number'):
-            if self.store.has_numbered_articles(project, anchor['source_id']):
-                return None
-        return anchor
+        return self.synchronized_anchors(project, [{'version_id': version, 'side': side}])[0]
 
     def synchronized_query_embeddings(self, project, anchors):
         queries = list(dict.fromkeys(anchor['text'][:QUERY_TEXT_LIMIT] for anchor in anchors

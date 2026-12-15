@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from ..core.time import utc_now
 from .document_scope_correction import COMPARISON_REVIEW_PREFIX
+from .source_directory_fields import source_directory_from, source_metadata
 
 
 class RegulatoryComparisonStore:
@@ -36,10 +37,11 @@ class RegulatoryComparisonStore:
             LIMIT 1""", (project, document)).fetchone() is not None
 
     def regulatory_document_ids(self, project, limit=1000):
-        rows = self.db.execute("""SELECT id FROM record_versions
-            WHERE project_id=? AND read_kind='document' AND read_visible AND superseded_at IS NULL
-              AND payload::jsonb#>>'{metadata,material_category}'='regulatory'
-            ORDER BY id LIMIT ?""", (project, limit + 1)).fetchall()
+        category = source_metadata('r', 'material_category', 'directory')
+        rows = self.db.execute(f"""SELECT r.id FROM {source_directory_from()}
+            WHERE r.project_id=? AND r.read_kind='document' AND r.read_visible AND r.superseded_at IS NULL
+              AND ({category})='"regulatory"'::jsonb
+            ORDER BY r.id LIMIT ?""", (project, limit + 1)).fetchall()
         return [row['id'] for row in rows] if len(rows) <= limit else None
 
     def add_synchronized(self, project, pairs, *, watermark=None):

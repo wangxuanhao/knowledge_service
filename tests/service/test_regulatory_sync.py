@@ -237,7 +237,24 @@ def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, 
     sync.schedule_delivered()
     assert sync.store.state(project)['job']['id'] == first['id']
     next_job = sync.schedule(project, manual=True)
+    updates = []
+    attempts = []
+    original_lock = sync.store.try_project_write
+    def contend(project_id):
+        attempts.append(project_id)
+        return len(attempts) > 1 and original_lock(project_id)
+    monkeypatch.setattr(sync.store, 'try_project_write', contend)
+    advance = sync.store.advance
+    def observed(*args, **kwargs):
+        if not kwargs.get('end'):
+            updates.append(kwargs.get('checked', 1))
+        return advance(*args, **kwargs)
+    monkeypatch.setattr(sync.store, 'advance', observed)
     sync.run(project, next_job['payload'], lambda *args: None, next_job['id'])
+    assert updates == [2]
+    assert attempts == [project, project]
+    monkeypatch.setattr(sync.store, 'try_project_write', original_lock)
+    assert sync.status(project)['checked_chunks'] == 3
     finish(next_job)
     assert sorted(calls[1:]) == sorted(['新增平台规则', '新增法规'])
     assert encoded == [('法规',), ('新增平台规则', '新增法规')]
@@ -271,6 +288,30 @@ def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, 
     assert any(row['rule_chunk_version'] == chunks['新增平台规则']['version_id']
                for row in queue.listing(project, status='pending')['items'])
     assert sync.status(project)['status'] == 'synced'
+
+
+def test_regulatory_batch_keeps_version_and_parent_checks_with_partial_directory(tmp_path):
+    repo = Repository(tmp_path / 'regulatory-directory')
+    project = repo.create_project('法规同步')['id']
+    sync = RegulatorySync(SimpleNamespace(repository=repo))
+    versions = []
+    for name, status in [('甲', 'ready'), ('乙', 'failed')]:
+        meta = {'status': status, 'material_category': 'regulatory'}
+        doc = repo.put_record(project, {'id': name, 'kind': 'document', 'text': name, 'metadata': meta})
+        chunk = repo.put_record(project, {'id': name + '条文', 'kind': 'chunk', 'source_id': name,
+                                         'text': '第一条', 'metadata': meta})
+        versions.append({'side': 'regulation', 'version_id': chunk['version_id']})
+    repo._db.execute('DELETE FROM source_directory_fields WHERE project_id=? AND version_id=?',
+                     (project, doc['version_id']))
+    store = sync.comparison.store
+    assert set(store.regulatory_document_ids(project)) == {'甲', '乙'}
+    assert store.regulatory_document_ids(project, limit=1) is None
+    rows = versions + [dict(versions[0], side='rule'), dict(versions[0], version_id='missing'), versions[0]]
+    anchors = sync.comparison.synchronized_anchors(project, rows)
+    assert [a and a['source_id'] for a in anchors] == ['甲', None, None, None, '甲']
+    repo.put_record(project, {'id': '甲条文', 'kind': 'chunk', 'source_id': '甲',
+                              'text': '新版', 'metadata': {'material_category': 'regulatory'}}, expected_version=1)
+    assert sync.comparison.synchronized_anchors(project, rows) == [None] * len(rows)
 
 
 def test_parallel_search_commits_only_through_the_first_failed_fragment(tmp_path, monkeypatch):
