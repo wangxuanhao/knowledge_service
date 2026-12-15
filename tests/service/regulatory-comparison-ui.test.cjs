@@ -109,6 +109,46 @@ test('pending pairs advance locally after review and can be narrowed to the same
   assert.match(reads.at(-1),/[?&]document_id=law(?:&|$)/);
 });
 
+test('article and date checks are advisory in both review modes',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;context.clearTimeout=()=>{};
+  const host=document.createElement('div');document.body.append(host);
+  const pairs=[
+    ['学校、幼儿园应当制定突发事件应急预案','禁止向未成年人出售烟酒'],
+    ['为实施义务教育而编写出版教科书','本协议已经构成著作权法所规定的书面协议'],
+    ['电信业务经营者应建立内部安全保障制度','禁止盗接他人电信线路'],
+    ['禁止向未成年人销售烟、酒。','禁止向未成年人出售烟酒'],
+    ['商品交易','平台规则'],
+  ].map(([law,rule],i)=>({id:String(i),status:'pending',
+    regulation:{document_title:i===4?'某市召开合规指导会':'相关法规',text:law},
+    rule:{document_title:i===2?'【已失效】禁发规则':'规则',text:rule}}));
+  const writes=[];
+  context.api=async(url,body)=>{
+    if(body){writes.push(body);return {confirmed_ids:body.ids,skipped_ids:[]};}
+    if(url.endsWith('/sync'))return {status:'running',created_candidates:43};
+    return {items:pairs,next_offset:null};
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  const rows=host.querySelectorAll('.regulatory-batch-row');
+  assert.equal(rows.length,5);
+  assert.match(rows[0].querySelector('summary').textContent,/核对条文/);
+  assert.match(rows[0].textContent,/校园应急/);
+  assert.match(rows[1].textContent,/教科书/);
+  assert.match(rows[2].textContent,/内部安全保障/);
+  assert.match(rows[2].textContent,/历史版本/);
+  assert.doesNotMatch(rows[3].textContent,/核对条文/);
+  assert.match(rows[4].textContent,/材料性质/);
+  assert.equal(writes.length,0);
+  const all=host.querySelector('.regulatory-select-page');
+  all.checked=true;await all.dispatch('change');
+  await host.querySelectorAll('button').find(b=>b.textContent==='一键关联已选').click();
+  assert.equal(JSON.stringify(writes),JSON.stringify([{ids:['0','1','2','3','4']}]));
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true,null,{mode:'quick'});
+  assert.match(host.textContent,/校园应急/);
+  assert.ok(host.querySelectorAll('button').find(b=>b.textContent==='确认关联'));
+});
+
 test('batch review sends only selected eligible IDs and reports skipped candidates',async()=>{
   const {context,document}=setup();await settle();
   context.setTimeout=()=>1;

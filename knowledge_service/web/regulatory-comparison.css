@@ -6,6 +6,7 @@
 .regulatory-materials button[aria-pressed=true]{border-color:#286955;background:#e7f3eb;color:#184b3b;font-weight:700}
 .regulatory-materials [hidden],.regulatory-workspace [hidden]{display:none!important}
 .regulatory-workspace{display:grid;gap:.8rem;min-width:0;white-space:normal}
+.regulatory-comparison .regulatory-review-hint{margin:.4rem 0;padding:.55rem .8rem;border-inline-start:3px solid #af681d;background:#fff5e5;color:#76400b;line-height:1.6;overflow-wrap:anywhere}
 .regulatory-review-filters,.regulatory-quick-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:.55rem .8rem}
 .regulatory-review-filters label{display:grid;gap:.3rem;flex:1 1 12rem;margin:0}
 .regulatory-review-filters select,.regulatory-quick-toolbar button{margin:0}

@@ -81,7 +81,28 @@
     return section;
   }
 
-  function comparisonCard(row,project,message,canDecide,after,compact,accepts){
+  // These hints are for the review surface only. They never filter candidates
+  // or change eligibility, selection, or the decision sent to the server.
+  function reviewHints(row){
+    const law=row.regulation,rule=row.rule;
+    if(row.status!=='pending'||!law||!rule)return [];
+    const left=(law.text||'').replace(/\s+/g,''),right=(rule.text||'').replace(/\s+/g,'');
+    const hints=[];
+    if(/教科书/.test(left)&&/书面协议|著作权转让/.test(right)&&!/教科书/.test(right)&&!/许可使用合同|权利转让合同/.test(left))
+      hints.push(['核对条文','条文涉及教科书，规则涉及书面约定。请区分许可使用与权利转让，并核对修法前后的条号。']);
+    if(/学校|幼儿园/.test(left)&&/突发事件|应急预案/.test(left)&&/未成年人.{0,12}(?:烟酒|烟、酒|售酒)/.test(right)&&!/烟酒|烟、酒|售酒/.test(left))
+      hints.push(['核对条文','条文涉及校园应急，规则涉及未成年人购酒。请核对禁售义务和引用版本。']);
+    if(left.includes('内部安全保障制度')&&right.includes('盗接他人电信线路')&&!left.includes('盗接'))
+      hints.push(['核对条文','条文涉及内部安全保障，规则涉及盗接线路。请核对引文所指的具体行为。']);
+    if([law,rule].some(item=>/已失效|已废止|已下线|已作废|已过期/.test(item.document_title||'')||
+        (item.valid_until&&Date.parse(item.valid_until)<=Date.now())))
+      hints.push(['历史版本','资料有失效标记或已到期。请按规则适用时点核对，保留历史引用。']);
+    if(/指导会|座谈会|新闻发布会|工作动态|答记者问|会议纪要/.test(law.document_title||''))
+      hints.push(['核对材料性质','请区分会议、新闻材料和正式规定，确认具体义务的原始依据。']);
+    return hints;
+  }
+
+  function comparisonCard(row,project,message,canDecide,after,compact,accepts,hints=canDecide?reviewHints(row):[]){
     const card=el('article',undefined,'regulatory-comparison');
     const header=el('header');
     const stale=row.regulation?.stale||row.rule?.stale;
@@ -90,6 +111,7 @@
     if(stale)header.append(label('来源版本已更新'));
     if(scopeReview)header.append(label(scopeReview.status==='needs_review'?'范围待复核':'范围已复核'));
     card.append(header);
+    for(const [title,detail] of hints)card.append(el('p',title+'　'+detail,'regulatory-review-hint'));
     if(row.requirement)card.append(el('p',row.requirement,'regulatory-requirement'));
     if(compact)card.append(compact==='rule'
       ?evidencePanel('法规原文',row.regulation,project,message)
@@ -236,12 +258,14 @@
       },message):null;
       if(selector)host.append(selector.panel);
       for(const row of rows){
+        const hints=canDecide?reviewHints(row):[];
         const card=comparisonCard(row,project,message,canDecide,async nextNotice=>{
           if(accepts())await Promise.all([load(offset,nextNotice),onDecision?.()]);
-        },compact,accepts);
+        },compact,accepts,hints);
         if(!foldRows&&!selector){host.append(card);continue;}
         const folded=el('details',undefined,'regulatory-result-row');
         const headline=[selector?row.regulation?.document_title:'',row.regulation?.article_number||'法规片段',row.rule?.document_title];
+        if(hints.length)headline.unshift(hints.map(([title])=>title).join(' / '));
         folded.append(el('summary',headline.filter(Boolean).join(' · ')),card);
         if(selector){
           const group=el('div',undefined,'regulatory-batch-row');
