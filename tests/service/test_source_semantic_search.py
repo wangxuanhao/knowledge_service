@@ -188,3 +188,42 @@ def test_hybrid_sources_fuses_both_milvus_channels_and_binds_cursor_to_mode(tmp_
     assert set(calls[0]['eligible_version_ids'])=={rows[x]['version_id'] for x in ('a1','a2','b1')}
     with pytest.raises(ValueError,match='游标'):
         explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1,cursor=result['next_cursor'])
+
+
+def test_directory_filters_qualify_only_source_bound_versions(tmp_path, monkeypatch):
+    """Keep tag indexes outside the per-document lookup even for a broad tag."""
+    from psycopg import ServerCursor
+
+    repo, p, rows, explorer, calls = setup(tmp_path, monkeypatch)
+    app = {'businesses': {'mode': 'specific', 'values': ['电商']},
+           'audiences': {'mode': 'specific', 'values': ['商家']}}
+    for key in ('a', 'b', 'a1', 'a2', 'b1', 'c1'):
+        current = rows[key]
+        scope = app if key != 'a2' else {'businesses': {'mode': 'specific', 'values': ['其他']}}
+        saved = repo.put_record(p, {'id': key, 'kind': current['kind'], 'text': '同一关键词',
+            **({'source_id': current['source_id']} if current['kind'] == 'chunk' else {}),
+            'metadata': {'applicability': scope}}, expected_version=1)
+        rows[key] = {**current, **saved}
+    queries = []
+    execute = ServerCursor.execute
+    def capture(cursor, statement, *args, **kwargs):
+        if 'eligible_documents' in statement:
+            queries.append(' '.join(statement.split()))
+        return execute(cursor, statement, *args, **kwargs)
+    monkeypatch.setattr(ServerCursor, 'execute', capture)
+    args = {'applicability': app, '_source_document_scope': {'applicability': app}}
+    reads = ScopedReads(repo)
+    for headers in (False, True):
+        batches = list(reads.version_id_batches(p, args, kinds=['chunk'], batch_size=1, source_headers=headers))
+        assert [len(page) for page in batches] == [1, 1]
+        assert [page[0]['version_id'] if headers else page[0] for page in batches] == [
+            rows[x]['version_id'] for x in ('a1', 'b1')]
+        if headers:
+            assert [page[0]['source_id'] for page in batches] == ['a', 'b']
+    assert queries
+    for query in queries:
+        # OFFSET 0 must fence the source index lookup before applying tag predicates.
+        lookup = query.split('FROM eligible_documents document')[-1].split('OFFSET 0')[0]
+        assert "->>'source_id'=document.id" in lookup
+        assert 'business_values' not in lookup and 'audience_values' not in lookup
+        assert 'NOT IN (SELECT id,version FROM excluded_chunks)' not in query

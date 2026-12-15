@@ -602,6 +602,7 @@ class PageReads:
         # Derived records retain their own public scope qualification.
         derivative_scope={key:value for key,value in scope.items()
             if key not in {'_source_keyword_queries','_source_document_ids','_source_file_type'}}
+        derivative_scope['_source_page_derivatives']=True
         sql,params=ScopedReads(self.repo)._qualified(project,derivative_scope,kinds=kinds,keyset=True)
         ids=[doc['id'] for doc in docs]
         known=normalize_time(scope.get('known_at'))
@@ -619,8 +620,8 @@ class PageReads:
                 ) event WHERE a.project_id=? AND a.document_id=ANY(?::text[])
                     AND event.to_status='accepted' AND event.canonical_record_id IS NOT NULL'''
             association_params=[known,project,ids]
-        # Resolve chunks by source for each document on the page. OFFSET 0
-        # keeps PostgreSQL from flattening the lookup into a project-wide scan.
+        # Resolve chunks by source, then qualify only the linked versions.
+        # Fence both lookups so a broad tag index is not rescanned per result.
         # LLVM compilation of the scoped predicates can dominate this bounded read.
         with self.repo.read_snapshot(disable_jit=True):
             rows=self.repo._db.execute('''WITH associations AS ('''+associations+'''), linked AS MATERIALIZED (
@@ -639,11 +640,15 @@ class PageReads:
                 SELECT l.document_id,r.read_kind AS kind,r.id,r.read_type AS type,r.read_text AS text,
                     count(*) OVER (PARTITION BY l.document_id,r.read_kind) AS total,
                     row_number() OVER (PARTITION BY l.document_id,r.read_kind ORDER BY r.id,r.version) AS position
-                FROM linked l JOIN record_versions r ON r.id=l.id AND r.version=l.version
+                FROM linked l CROSS JOIN LATERAL (
+                    SELECT v.* FROM record_versions v
+                    WHERE v.project_id=? AND v.id=l.id AND v.version=l.version
+                    OFFSET 0
+                ) r
                 WHERE '''+sql+'''
             ) SELECT document_id,kind,id,type,text,total FROM matches
               WHERE position<=CASE kind WHEN 'chunk' THEN 10 WHEN 'attribute' THEN 1 ELSE 20 END
-              ORDER BY document_id,kind,position''', [*association_params,project,ids,project,*params]).fetchall()
+              ORDER BY document_id,kind,position''', [*association_params,project,ids,project,project,*params]).fetchall()
         by_id={doc['id']:doc for doc in docs}
         for row in rows:
             doc=by_id[row['document_id']];kind=row['kind']

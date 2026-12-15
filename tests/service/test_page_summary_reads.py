@@ -309,6 +309,36 @@ def test_sources_count_shared_assertion_provenance_and_skip_unrelated_legacy_row
     assert [e['text'] for e in by_id['doc-a']['derived_entities']]==['body shared']
 
 
+def test_directory_derivatives_bound_current_support_without_narrowing_history(tmp_path, monkeypatch):
+    from knowledge_service.repository.page_reads import PageReads
+    from knowledge_service.repository.pg_engine import SqliteishConnection
+
+    repo = Repository(tmp_path / 'directory-support')
+    project = repo.create_project('目录')['id']
+    app = {'businesses': {'mode': 'specific', 'values': ['电商']}}
+    record(repo, project, 'doc', metadata={'applicability': app})
+    chunk = record(repo, project, 'chunk', 'chunk', source_id='doc', metadata={'applicability': app})
+    execute = SqliteishConnection.execute
+    queries = []
+
+    def capture(database, statement, *args, **kwargs):
+        if 'linked AS MATERIALIZED' in statement:
+            queries.append(statement)
+        return execute(database, statement, *args, **kwargs)
+
+    monkeypatch.setattr(SqliteishConnection, 'execute', capture)
+    for known in (None, chunk['recorded_at']):
+        docs = [{'id': 'doc'}]
+        PageReads(repo)._source_derivatives(project, {'applicability': app, 'known_at': known}, docs)
+        assert docs[0]['derived_breakdown']['chunk'] == 1
+    current, historical = queries
+    for key in ('subject_id', 'object_id'):
+        lookup = f"f.payload::jsonb->>'{key}'=r.id"
+        assert lookup in current and lookup not in historical
+    assert 'OFFSET 0) support_fact' in current
+    assert 'FROM record_versions support_fact' in historical
+
+
 def test_source_directory_jit_override_stays_local_to_expensive_statements(tmp_path, monkeypatch):
     from knowledge_service.repository.page_reads import PageReads
     from knowledge_service.repository.pg_engine import SqliteishConnection
@@ -469,7 +499,10 @@ def test_library_indexed_keywords_preserve_field_boundaries_versions_and_counts(
                                search_steps=[{'query': '宠物', 'retrieval_mode': 'keyword'}])
     assert {doc['id'] for doc in narrowed['documents']} == {'body', 'title'}
     assert narrowed['total'] == 2
+    pages.clear()
     assert [doc['id'] for doc in explorer.sources(project, {}, query='甲乙丙')['documents']] == ['exact']
+    assert pages and 'source_directory_name_bigrams' in pages[-1]
+    assert 'strpos(' in pages[-1]  # Non-adjacent bigrams must still fail the literal check.
     assert explorer.sources(project, {}, query='宠')['total'] == 6
 
     repo.put_record(project, {'id': 'body', 'kind': 'document', 'text': '其他商品'}, expected_version=1)

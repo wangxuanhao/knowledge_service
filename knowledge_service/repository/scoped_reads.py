@@ -376,7 +376,15 @@ class ScopedReads:
             fact_scope.pop('_type_iris',None)
             fact_sql, fact_params = self._qualified(project, fact_scope, kinds=['relation','attribute'])
             fact_sql = re.sub(r'\br\.', 'support_fact.', fact_sql)
-            endpoint = (f"EXISTS(SELECT 1 FROM record_versions support_fact WHERE {fact_sql} "
+            fact_from = 'record_versions'
+            if scope.get('_source_page_derivatives') and at is None and not scope.get('_source_artifact'):
+                # Match the current subject/object expression indexes before
+                # testing scope. Otherwise each page entity can scan every
+                # relation. Keep the exact kind and endpoint checks below.
+                fact_from = (f"(SELECT f.* FROM record_versions f WHERE f.project_id={alias}.project_id "
+                             f"AND f.superseded_at IS NULL AND (f.payload::jsonb->>'subject_id'={alias}.id "
+                             f"OR f.payload::jsonb->>'object_id'={alias}.id) OFFSET 0)")
+            endpoint = (f"EXISTS(SELECT 1 FROM {fact_from} support_fact WHERE {fact_sql} "
                         f"AND ((support_fact.read_kind='relation' AND ({alias}.id=support_fact.read_subject_id "
                         f"OR {alias}.id=support_fact.read_object_id)) OR (support_fact.read_kind='attribute' "
                         f"AND {alias}.id=support_fact.read_subject_id)))")
@@ -517,9 +525,12 @@ class ScopedReads:
             raise ValueError('无效的记录类型')
         if query and not isinstance(query, str):
             raise ValueError('搜索词必须是字符串')
+        # Keep ordered early-stop scans for a single common bigram. Longer
+        # directory searches can intersect multiple bigrams before reading bodies.
+        index_keywords = not keyset or (source_fields is not None and len(query or '') > 2)
         sql, params = self._base(project, {**scope, '_read_kinds': kinds}, source_fields=source_fields,
                                  chunk_run_predicate=chunk_run_predicate,
-                                 index_document_keywords=not keyset, keyword_query=query)
+                                 index_document_keywords=index_keywords, keyword_query=query)
         if kinds is not None and len(kinds) == 1:
             # Scalar equality lets the (project,kind,id,version) keyset index
             # supply ordering directly. ANY(singleton) caused a full sort of
@@ -697,7 +708,8 @@ class ScopedReads:
         if source_headers and not source_chunks:
             raise ValueError('切片摘要仅支持父资料限定的候选范围')
         candidate_scope = {key: value for key, value in scope.items() if key != '_source_document_scope'} if source_chunks else scope
-        run_predicate = '(r.id,r.version) NOT IN (SELECT id,version FROM excluded_chunks)' if source_chunks else None
+        # The directory excludes incomplete versions once, after qualification.
+        run_predicate = 'TRUE' if source_chunks else None
         sql, params = self._qualified(project, candidate_scope, kinds=kinds, keyset=True,
                                       chunk_run_predicate=run_predicate)
         if ids is not None:
@@ -711,19 +723,27 @@ class ScopedReads:
             if parents.get('kinds') is not None and 'document' not in parents['kinds']:
                 return
             parent_from, parent_sql, parent_params = self._chunk_parent_scope(project, parents)
-            # Evaluate the complete document scope once, then use the source
-            # index to read its chunks and stream their exact version IDs.
-            fields = ("chunk.version_id,chunk.id,document.id AS source_id,'chunk' AS kind"
+            # Fence the source lookup from the tag predicates. Otherwise PostgreSQL
+            # can repeat a project-wide GIN scan for every eligible document.
+            # Only narrow keys cross the materialization boundary, never text.
+            fields = ("chunk.version_id,chunk.id,chunk.source_id,'chunk' AS kind"
                       if source_headers else 'chunk.version_id')
             statement = f'''WITH {EXCLUDED_INGEST_CHUNKS}, eligible_documents AS MATERIALIZED (
                 SELECT DISTINCT source_document.id FROM {parent_from} WHERE {parent_sql}
-            ) SELECT {fields} FROM eligible_documents document
-              CROSS JOIN LATERAL (
-                SELECT r.version_id,r.id,r.version FROM record_versions r
-                WHERE r.payload::jsonb->>'source_id'=document.id AND {sql} OFFSET 0
-            ) chunk ORDER BY chunk.id,chunk.version'''
+            ), qualified_chunks AS MATERIALIZED (
+                SELECT r.version_id,r.id,r.version,document.id AS source_id
+                FROM eligible_documents document
+                CROSS JOIN LATERAL (
+                    SELECT c.* FROM record_versions c
+                    WHERE c.project_id=? AND c.payload::jsonb->>'source_id'=document.id
+                    OFFSET 0
+                ) r WHERE {sql}
+            ) SELECT {fields} FROM qualified_chunks chunk
+              WHERE NOT EXISTS (SELECT 1 FROM excluded_chunks e
+                                WHERE e.id=chunk.id AND e.version=chunk.version)
+              ORDER BY chunk.id,chunk.version'''
             with self.repo.read_snapshot(disable_jit=True), self.repo._db.raw.cursor(name=f'source_versions_{uuid4().hex}') as cursor:
-                cursor.execute(translate(statement), [project, *parent_params, *params])
+                cursor.execute(translate(statement), [project, *parent_params, project, *params])
                 while rows := cursor.fetchmany(batch_size):
                     yield rows if source_headers else [row['version_id'] for row in rows]
             return
