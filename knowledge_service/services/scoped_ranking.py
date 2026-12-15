@@ -96,6 +96,8 @@ def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
             'record_id', 'version_id', 'kind', 'support_context_id', 'support_context_version',
         }
         batch_size = SOURCE_CHUNK_VERSION_BATCH_SIZE
+    page = (getattr(engine, 'directory_ranking', None)
+            if source_headers and rerank and not index.get('index_pending') else None)
     candidates = 0
     complete = True
     for ranked_kinds, exact in groups:
@@ -112,8 +114,12 @@ def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
                 headers = {row['version_id']: row for row in batch}
                 batch = list(headers)
             eligible = set(batch)
+            if page is not None:
+                page.observe(batch)
             gate = {'eligible_source_contexts' if exact else 'eligible_version_ids': batch}
             def search_channel(backend):
+                if page is not None and page.previous is not None:
+                    return page.hits(eligible)
                 return engine.milvus.search(project, query, retrieval_mode=backend,
                     query_vector=vector if backend != 'keyword' else None, kinds=ranked_kinds,
                     k=depth, scope=native_scope, index_version=index['index_version'],
@@ -131,6 +137,9 @@ def rank_qualified(engine, project, query, mode, kinds, target, native_scope,
                 if source_headers:
                     hits = [{**hit, '_source_header': headers[hit['version_id']]} for hit in hits]
                 rankings[backend] = _best([*rankings[backend], *hits], depth)
+
+    if page is not None:
+        page.verify()
 
     def assemble(reader):
         nonlocal complete

@@ -190,6 +190,31 @@ def test_hybrid_sources_fuses_both_milvus_channels_and_binds_cursor_to_mode(tmp_
         explorer.sources(p,scope,query='meaning',retrieval_mode='semantic',limit=1,cursor=result['next_cursor'])
 
 
+def test_keyword_rerank_page_reuses_order_but_rechecks_authority(tmp_path, monkeypatch):
+    repo, project, rows, explorer, calls = setup(tmp_path, monkeypatch)
+    scope = {'hybrid_strategy': 'keyword_rerank'}
+    def page(cursor=None, query='meaning'):
+        return explorer.sources(project, scope, query=query, retrieval_mode='hybrid',
+                                limit=1, cursor=cursor)
+    first = page()
+    cursor = first['next_cursor']
+    assert first['documents'][0]['id'] == 'c' and first['complete']
+    rows['b1']['score'] = 1.
+    before = len(calls)
+    second = page(cursor)
+    assert second['documents'][0]['id'] == 'a' and second['complete']
+    assert page(second['next_cursor'])['documents'][0]['id'] == 'b'
+    assert len(calls) == before
+    assert page()['documents'][0]['id'] == 'b'
+    with pytest.raises(ValueError, match='游标'):
+        page(cursor, 'changed')
+    # A new eligible chunk changes the candidate set even with a fixed test
+    # index and no new hit. Replaying an earlier page must fail closed.
+    repo.put_record(project, {'id': 'extra', 'kind': 'chunk', 'text': 'extra', 'source_id': 'a'})
+    with pytest.raises(ValueError, match='游标'):
+        page(cursor)
+
+
 def test_directory_hybrid_overlaps_only_the_two_milvus_channels(tmp_path, monkeypatch):
     from threading import Barrier
     repo, project, rows, explorer, calls = setup(tmp_path, monkeypatch)

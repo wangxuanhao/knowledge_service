@@ -17,6 +17,9 @@ STOPPED = {'failed', 'cancelled', 'interrupted'}
 PAGE_SIZE = 64
 EMBEDDING_BATCH_SIZE = 16
 SEARCH_WORKERS = 4
+# A formal graph adoption can hold the project lock for several minutes.
+# Keep one already ranked prefix in memory, outside any database transaction.
+PREFIX_LOCK_BUDGET_SECONDS = 600
 
 
 def _has_requested_work(state):
@@ -93,7 +96,7 @@ class RegulatorySync:
     def _commit_prefix(self, project, job_id, pairs, watermark, progress, **checkpoint):
         # Do not sleep with an open transaction or retry embedding/search on
         # contention. The progress callback rechecks the live task lease.
-        deadline = monotonic() + 60
+        deadline = monotonic() + PREFIX_LOCK_BUDGET_SECONDS
         delay = 0.25
         while True:
             with self.repo.unit_of_work():
@@ -104,7 +107,7 @@ class RegulatorySync:
             if monotonic() >= deadline:
                 raise RuntimeError('法规同步等待项目写锁超时 (lock timeout)，可从上次检查点继续')
             sleep(delay)
-            delay = min(2, delay * 2)
+            delay = min(5, delay * 2)
             progress('等待项目写锁，保留已检索的候选')
 
     def run(self, project, payload, progress, job_id):

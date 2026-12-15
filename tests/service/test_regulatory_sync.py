@@ -15,6 +15,29 @@ from knowledge_service.services.regulatory_comparison import RegulatoryCompariso
 from knowledge_service.services.regulatory_sync import JOB_KIND, RegulatorySync
 
 
+def test_mapping_retains_prefix_during_long_graph_write(monkeypatch):
+    from contextlib import nullcontext
+    from knowledge_service.services import regulatory_sync as module
+
+    clock = [0.]
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    saved, checkpoints, heartbeats = [], [], []
+    sync = object.__new__(RegulatorySync)
+    sync.repo = SimpleNamespace(unit_of_work=nullcontext)
+    sync.store = SimpleNamespace(try_project_write=lambda project: clock[0] >= 110,
+        advance=lambda *args, **kw: checkpoints.append(kw))
+    sync.comparison = SimpleNamespace(store=SimpleNamespace(
+        add_synchronized=lambda project, pairs, **kw: saved.append(pairs) or 1))
+    assert sync._commit_prefix('p', 'j', ['candidate'], 45, heartbeats.append, expected=3) == 1
+    assert saved == [['candidate']] and checkpoints == [{'expected': 3, 'count': 1}]
+    assert heartbeats
+    sync.store.try_project_write = lambda project: False
+    with pytest.raises(RuntimeError, match='lock timeout'):
+        sync._commit_prefix('p', 'j', ['other'], 45, heartbeats.append, expected=4)
+    assert len(checkpoints) == len(saved) == 1
+
+
 @pytest.mark.parametrize('outcome', ['completed', 'failed', 'cancelled'])
 def test_durable_regulatory_sync_queues_next_page_after_success(tmp_path, outcome):
     repo = Repository(tmp_path / 'regulatory-sync-next-page')
@@ -104,6 +127,34 @@ def test_manual_request_waits_for_its_original_index_watermark(tmp_path, monkeyp
     result = sync.run(project, job['payload'], lambda *args: None, job['id'])
     assert result['checked_chunks'] == 1
     assert set(searched) == {'第一条'}
+
+
+def test_delivered_mapping_continues_during_later_incremental_delivery(tmp_path):
+    from knowledge_service.domain.search_projection import PROJECTION_SCHEMA_VERSIONS
+
+    repo = Repository(tmp_path / 'regulatory-incremental')
+    project = repo.create_project('法规同步')['id']
+    sync = RegulatorySync(SimpleNamespace(repository=repo))
+    repo.put_record(project, {'id': 'law', 'kind': 'document', 'text': '法规'})
+    requested = repo.projections.project_watermark(project)
+    assert sync.schedule(project, manual=True) is None
+    repo.put_record(project, {'id': 'later', 'kind': 'document', 'text': '后续操作'})
+    repo._db.execute("""INSERT INTO projection_cursors
+        (project_id,target,schema_version,applied_seq,status,active_destination,
+         rebuild_state,claim_token,claim_until,claimed_from_seq,claimed_to_seq)
+        VALUES (?,'milvus',?,?,'applying','test','{"phase":"ready","index_version":21}',
+                'owner',now()-interval '1 minute',?,?)""",
+        (project, PROJECTION_SCHEMA_VERSIONS['milvus'], requested, requested + 1, requested + 1))
+    sync.schedule_delivered()
+    assert sync.status(project)['status'] == 'waiting_index'
+    repo._db.execute("""UPDATE projection_cursors SET claim_until=now()+interval '5 minutes',
+                        applied_seq=? WHERE project_id=?""", (requested - 1, project))
+    sync.schedule_delivered()
+    assert sync.status(project)['status'] == 'waiting_index'
+    repo._db.execute('UPDATE projection_cursors SET applied_seq=? WHERE project_id=?', (requested, project))
+    sync.schedule_delivered()
+    job = sync.store.state(project)['job']
+    assert job and job['payload'] == {'watermark': requested}
 
 
 def test_sync_inserts_candidates_without_changing_manual_mapping_history(tmp_path):

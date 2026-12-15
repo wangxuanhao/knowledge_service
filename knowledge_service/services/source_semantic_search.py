@@ -9,6 +9,7 @@ from ..domain.search_match import explain_match
 from ..repository.page_reads import PageReads
 from ..repository.scoped_reads import _snapshot_read
 from ..utils.filters import encode_filter_json
+from .directory_ranking import DirectoryRanking
 from .project_embeddings import encoder_for
 from .retrieval import RetrievalEngine
 
@@ -43,6 +44,12 @@ class SourceSemanticSearch:
         chunk_scope.update(filters=None,_source_document_scope=scope)
         from ..domain.retrieval_policy import retrieval_policy
         chunk_scope.update(retrieval_policy(scope))
+        token_version, offset, cursor_fingerprint = _cursor(cursor)
+        ranking = None
+        if (retrieval_mode == 'hybrid' and chunk_scope['hybrid_strategy'] == 'keyword_rerank'
+                and token_version == 2 and _identity is None):
+            ranking = DirectoryRanking(cursor_fingerprint)
+            engine.directory_ranking = ranking
         # Even an empty recalled set must surface unavailable index/model errors.
         result=engine.search(project,query,retrieval_mode=retrieval_mode,scope=chunk_scope,
             content_channels=['chunk'],k=100)
@@ -65,18 +72,8 @@ class SourceSemanticSearch:
             counts[doc['state']]+=1
             counts['all']+=1
         selected=[doc for doc in docs if state=='all' or doc['state']==state]
-        offset=0
-        token_version=2
-        if cursor is not None:
-            try:
-                token=json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-                token_version=token.get('version',1)
-                offset=token['offset']
-                if token_version not in (1,2) or type(offset) is not int or not 0<offset<len(selected):
-                    raise ValueError()
-                cursor_fingerprint=token['fingerprint']
-            except (ValueError,KeyError,TypeError,AttributeError,UnicodeError):
-                raise ValueError('资料检索游标已失效，请重新搜索') from None
+        if cursor is not None and offset >= len(selected):
+            raise ValueError('资料检索游标已失效，请重新搜索')
         strategy=(result.get('retrieval_policy') or {}).get('hybrid_strategy')
         identity=[project,scope,query,retrieval_mode,engine._index,state]
         chunk_ranks=[(c['id'],c['version_id'],c['score']) for c in chunks]
@@ -108,6 +105,8 @@ class SourceSemanticSearch:
         following=offset+len(page_headers)
         next_cursor=(base64.urlsafe_b64encode(json.dumps({'version':2,'fingerprint':fingerprint,'offset':following}).encode()).decode()
                      if following<len(selected) else None)
+        if ranking is not None and complete and next_cursor:
+            ranking.remember(fingerprint, chunks)
         return {'documents':page,'total':len(selected),'counts':counts,'next_cursor':next_cursor,
             'search_mode':retrieval_mode,'result_limit':100,'matched_chunk_count':len(chunks),
             'total_is_exact':False,'complete':complete,
@@ -132,6 +131,22 @@ class SourceSemanticSearch:
                 'score':float(chunk['score']),'chunk_id':chunk['id'],'chunk_version_id':chunk['version_id']}
             documents.append(doc)
         return documents,len(documents)==len(headers)
+
+
+def _cursor(cursor):
+    if cursor is None:
+        return 2, 0, None
+    try:
+        token = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+        version = token.get('version', 1)
+        offset = token['offset']
+        fingerprint = token['fingerprint']
+        if (version not in (1, 2) or type(offset) is not int or offset <= 0
+                or not isinstance(fingerprint, str)):
+            raise ValueError()
+        return version, offset, fingerprint
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
+        raise ValueError('资料检索游标已失效，请重新搜索') from None
 
 
 def _channels(chunk, mode):

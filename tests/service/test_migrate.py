@@ -10,6 +10,20 @@ import pg_support
 from knowledge_service.repository import migrate
 
 
+def test_lease_and_directory_indexes_are_online_and_partial():
+    changes = [m for m in migrate.discover_migrations() if m.name == 'lease_and_directory_indexes']
+    assert len(changes) == 1
+    execution = changes[0].execution()
+    assert not execution.transactional
+    leases, documents = (' '.join(sql.split()) for sql in execution.statements)
+    assert "ON artifacts (kind, id)" in leases
+    assert "IN ('pending', 'queued', 'retry_wait', 'running')" in leases
+    assert 'USING gin (business_values, audience_values)' in documents
+    assert "read_kind = 'document'" in documents and 'superseded_at IS NULL' in documents
+    for statement in (leases, documents):
+        assert 'CREATE INDEX CONCURRENTLY IF NOT EXISTS' in statement
+
+
 class _FakeCursor:
     def __init__(self, connection):
         self.connection = connection

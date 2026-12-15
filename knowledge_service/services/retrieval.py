@@ -208,6 +208,7 @@ class RetrievalEngine:
         self.repository, self.encoder, self.milvus = repository, encoder, milvus_store
         self.schema_version = {**PROJECTION_SCHEMA_VERSIONS, **(projection_schema_versions or {})}['milvus']
         self.allow_pending_search = allow_pending_search
+        self.directory_ranking = None
         self._index = None
         self._index_lock = threading.Lock()
 

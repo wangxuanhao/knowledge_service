@@ -1,6 +1,9 @@
 """Project sync checkpoints and index-delivered anchors."""
 import json
 
+from ..domain.search_projection import PROJECTION_SCHEMA_VERSIONS
+from .projection_store import milvus_delivery_state
+
 
 class RegulatorySyncStore:
     def __init__(self, repository):
@@ -24,7 +27,7 @@ class RegulatorySyncStore:
             WHERE project.id=? ON CONFLICT (project_id) DO NOTHING""", (project,))
 
     def state(self, project, *, lock=False):
-        row = self.db.execute("""SELECT sync.*, job.payload AS job_payload,
+        row = self.db.execute("""SELECT sync.*, job.payload AS job_payload, cursor.status AS index_status,
                 COALESCE(sequence.projection_seq, 0) AS project_seq,
                 CASE WHEN cursor.status='ready' AND cursor.active_destination IS NOT NULL
                      THEN cursor.applied_seq END AS index_seq
@@ -36,6 +39,15 @@ class RegulatorySyncStore:
         if row is None:
             return None
         result = dict(row)
+        # A later incremental lease need not stall a delivered request. Never
+        # count a claimed range, an expired lease or a generation under build.
+        if result.pop('index_status') in ('applying', 'pending'):
+            cursor = self.repo.projections.cursor(project, 'milvus')
+            delivery = milvus_delivery_state(cursor, PROJECTION_SCHEMA_VERSIONS['milvus'])
+            if (delivery in ('available', 'leased')
+                    and cursor['status'] in ('ready', 'pending', 'applying')
+                    and (cursor.get('rebuild_state') or {}).get('phase') == 'ready'):
+                result['index_seq'] = cursor['applied_seq']
         result['job'] = json.loads(result.pop('job_payload') or 'null')
         return result
 
@@ -49,7 +61,7 @@ class RegulatorySyncStore:
     def projects_to_schedule(self):
         return [row['project_id'] for row in self.db.execute("""SELECT sync.project_id FROM regulatory_sync sync
             JOIN projection_cursors cursor ON cursor.project_id=sync.project_id AND cursor.target='milvus'
-            WHERE cursor.status='ready' AND cursor.active_destination IS NOT NULL
+            WHERE cursor.status IN ('ready','pending','applying') AND cursor.active_destination IS NOT NULL
               AND cursor.applied_seq >= sync.requested_seq
               AND (NOT sync.baseline_done OR sync.processed_seq < sync.requested_seq)
             ORDER BY sync.project_id""").fetchall()]
