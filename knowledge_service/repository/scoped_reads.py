@@ -197,6 +197,10 @@ def _filter_sql(filters, alias, source_fields=None):
     if op == 'in':
         if not target:
             return 'FALSE', []
+        if field == 'source_id':
+            # Extract once even for hundreds of regulation IDs. JSON null
+            # remains distinct from a missing field and from the string "null".
+            return f'({expr} = ANY(?::jsonb[]))', [[_json(value) for value in target]]
         return '(' + ' OR '.join(f'{expr} = ?::jsonb' for _ in target) + ')', [_json(value) for value in target]
     if op == 'contains':
         sql = (f"(CASE jsonb_typeof({expr}) WHEN 'array' THEN EXISTS ("

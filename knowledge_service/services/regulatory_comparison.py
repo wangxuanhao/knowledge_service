@@ -224,7 +224,8 @@ class RegulatoryComparison:
             return {}
 
     def synchronized_pairs(self, project, anchor, side, documents, embeddings, native_batch=None, *,
-                           cited_rows=None, watermark=None):
+                           cited_rows=None, watermark=None, phase='both'):
+        """A keyword pass returns None only where the original search needs semantics."""
         if anchor is None:
             return []
         forward = side == 'regulation'
@@ -254,17 +255,22 @@ class RegulatoryComparison:
                 raise RuntimeError('当前片段检索尚未完成，请在索引可用后重试。')
             return rows
 
-        if cited_rows is not None:
-            add_rows(cited_rows, minimum_basis=2)
-        else:
-            for query in citation_queries(anchor, forward):
-                add_rows(search('keyword', query), minimum_basis=2)
+        needs_semantic = phase == 'semantic'
+        if not needs_semantic:
+            if cited_rows is not None:
+                add_rows(cited_rows, minimum_basis=2)
+            else:
+                for query in citation_queries(anchor, forward):
+                    add_rows(search('keyword', query), minimum_basis=2)
 
-        if len(eligible) < AUTOMATIC_CANDIDATE_LIMIT and controls(anchor['text']):
-            add_rows(search('keyword'))
-            if not eligible:
-                query_embedding = embeddings.get(anchor['text'][:QUERY_TEXT_LIMIT])
-                add_rows(search('semantic', embedding=query_embedding))
+            if len(eligible) < AUTOMATIC_CANDIDATE_LIMIT and controls(anchor['text']):
+                add_rows(search('keyword'))
+                needs_semantic = not eligible
+                if needs_semantic and phase == 'keyword':
+                    return None
+        if needs_semantic:
+            query_embedding = embeddings.get(anchor['text'][:QUERY_TEXT_LIMIT])
+            add_rows(search('semantic', embedding=query_embedding))
 
         ordered = sorted(eligible.values(), key=lambda item: -item[0])
         return [(law, rule, _pair_platform(rule)) for _, law, rule in ordered[:AUTOMATIC_CANDIDATE_LIMIT]]

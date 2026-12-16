@@ -1,5 +1,7 @@
 """Build review candidates incrementally from a project's delivered search index."""
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
+import logging
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ from ..repository.regulatory_sync import RegulatorySyncStore
 from .regulatory_comparison import RegulatoryComparison, synchronized_scope_key
 
 
+LOG = logging.getLogger(__name__)
 JOB_KIND = 'regulatory_sync'
 ACTIVE = {'queued', 'running', 'retry_wait'}
 STOPPED = {'failed', 'cancelled', 'interrupted'}
@@ -110,7 +113,54 @@ class RegulatorySync:
             delay = min(5, delay * 2)
             progress('等待项目写锁，保留已检索的候选')
 
+    def _match_batch(self, project, batch, anchors, documents, watermark, pool, stats):
+        # Only an empty *qualified* keyword result can request the semantic pass.
+        # Gather in input order so a failure never advances over a missing match.
+        results = {}
+        failure = None
+        for phase in ('keyword', 'semantic'):
+            indices = ([i for i, result in results.items() if result is None] if phase == 'semantic'
+                       else list(range(len(batch))))
+            if not indices:
+                break
+            embeddings = {}
+            if phase == 'semantic':
+                start = monotonic()
+                embeddings = self.comparison.synchronized_query_embeddings(project, [anchors[i] for i in indices])
+                stats.update(semantic_fragments=len(indices), encoded_queries=len(embeddings),
+                             encode_ms=round((monotonic() - start) * 1000))
+            start = monotonic()
+            active = min(self.search_workers, len(indices))
+            native = MilvusSearchBatch(max_queries=active, wait_seconds=.025)
+            order = sorted(indices, key=lambda i: synchronized_scope_key(anchors[i], batch[i]['side']))
+            searches = {i: pool.submit(copy_log_context().run, self.comparison.synchronized_pairs,
+                                       project, anchors[i], batch[i]['side'], documents, embeddings, native,
+                                       watermark=watermark, phase=phase) for i in order}
+            for i in indices:
+                try:
+                    results[i] = searches[i].result()
+                except Exception as exc:
+                    failure = exc
+                    # A finished prefix may still require a semantic pass. Drain
+                    # only this pass before taking the counters and reusing the pool.
+                    for future in searches.values():
+                        future.cancel()
+                    wait(searches.values())
+                    break
+            stats[phase + '_ms'] += round((monotonic() - start) * 1000)
+            stats.update(native.stats)
+        pairs = []
+        checked = 0
+        for i in range(len(results)):
+            result = results[i]
+            if result is None:
+                break
+            pairs.extend(result)
+            checked += 1
+        return pairs, checked, failure
+
     def run(self, project, payload, progress, job_id):
+        started = monotonic()
         watermark = payload['watermark']
         with self.repo.independent_read_view() as reader:
             store = RegulatorySyncStore(reader)
@@ -124,43 +174,29 @@ class RegulatorySync:
             else:
                 rows = store.changes(project, position, watermark, PAGE_SIZE)
             documents = RegulatoryComparisonStore(reader).regulatory_document_ids(project) if rows else []
-        native_batch = MilvusSearchBatch()
+        stats = Counter(page_read_ms=round((monotonic() - started) * 1000))
         created = 0
         with ThreadPoolExecutor(max_workers=self.search_workers) as pool:
             for start in range(0, len(rows), EMBEDDING_BATCH_SIZE):
                 batch = rows[start:start + EMBEDDING_BATCH_SIZE]
-                progress(f'批量准备片段向量 {start + 1}–{start + len(batch)}/{len(rows)}',
+                progress(f'核对条文与关键词，按需语义检索 {start + 1}–{start + len(batch)}/{len(rows)}',
                          5 + start * 90 // len(rows))
+                read_start = monotonic()
                 anchors = self.comparison.synchronized_anchors(project, batch)
-                embeddings = self.comparison.synchronized_query_embeddings(project, anchors)
-                # Submit equivalent scopes next to each other to give Milvus
-                # a chance to receive several of their query vectors together.
-                order = sorted(range(len(batch)), key=lambda i: synchronized_scope_key(anchors[i], batch[i]['side']))
-                searches = {i: pool.submit(copy_log_context().run, self.comparison.synchronized_pairs,
-                                          project, anchors[i], batch[i]['side'], documents, embeddings, native_batch,
-                                          watermark=watermark)
-                            for i in order}
-                # Commit only the contiguous successful prefix. Never wait
-                # for a search while holding the project write lock.
-                pairs = []
-                checked = 0
-                failure = None
-                for offset in range(len(batch)):
-                    try:
-                        pairs.extend(searches[offset].result())
-                    except Exception as exc:
-                        failure = exc
-                        break
-                    checked += 1
+                stats['anchor_ms'] += round((monotonic() - read_start) * 1000)
+                pairs, checked, failure = self._match_batch(
+                    project, batch, anchors, documents, watermark, pool, stats)
                 if checked:
                     index = start + checked
                     progress(f'核对{"存量法规" if baseline else "新增及新版资料"}片段 {index}/{len(rows)}',
                              5 + index * 90 // len(rows))
                     last = batch[checked - 1]
                     next_position = last['version_id'] if baseline else last['event_seq']
+                    commit_start = monotonic()
                     count = self._commit_prefix(project, job_id, pairs, watermark, progress,
                                                 expected=position, next_position=next_position,
                                                 baseline=baseline, checked=checked)
+                    stats['commit_ms'] += round((monotonic() - commit_start) * 1000)
                     position = next_position
                     created += count
                 if failure is not None:
@@ -168,4 +204,6 @@ class RegulatorySync:
         if len(rows) < PAGE_SIZE:
             self.store.advance(project, job_id, expected=position, next_position=position if baseline else watermark,
                                baseline=baseline, end=True)
-        return {'checked_chunks': len(rows), 'created_candidates': created}
+        stats['elapsed_ms'] = round((monotonic() - started) * 1000)
+        LOG.info('法规映射完成 · 片段=%s 候选=%s 分阶段统计=%s', len(rows), created, dict(stats))
+        return {'checked_chunks': len(rows), 'created_candidates': created, 'metrics': dict(stats)}

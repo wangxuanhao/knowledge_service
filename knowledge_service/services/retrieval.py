@@ -264,8 +264,20 @@ class RetrievalEngine:
             fresh = [hit for hit in hits if hit.get('vector_id',hit.get('version_id')) not in seen]
             ids = list(dict.fromkeys(hit['record_id'] for hit in fresh if hit.get('record_id')))
             if ids:
-                rows = ScopedReads(self.repository).by_ids(project,
-                    {**pg_scope, '_platform_match': platform_match}, ids, kinds=kinds)
+                from ..integrations.milvus_search_batch import MilvusSearchBatch
+                from ..utils.filters import encode_filter_json
+                batch = MilvusSearchBatch.current()
+                selected = {**pg_scope, '_platform_match': platform_match}
+
+                def load(requested):
+                    return ScopedReads(self.repository).by_ids(project, selected, requested, kinds=kinds)
+
+                if batch is not None and kinds == ['chunk']:
+                    key = (id(self.repository), project, index['index_version'], index.get('watermark'),
+                           index.get('applied_seq'), encode_filter_json(selected))
+                    rows = batch.read_rows(key, ids, load)
+                else:
+                    rows = load(ids)
                 rows_by_version.update((row['version_id'], row) for row in rows)
             seen.update(hit.get('vector_id',hit.get('version_id')) for hit in fresh)
             # 按命中的版本号回到 PostgreSQL 取正文和证据。旧索引行即便分数很高，也只能在版本、事实和来源符合本次范围后进入结果。

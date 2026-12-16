@@ -308,7 +308,8 @@ def test_project_sync_checkpoints_and_matches_updates_from_both_sides(tmp_path, 
     assert sync.status(project)['checked_chunks'] == 3
     finish(next_job)
     assert sorted(calls[1:]) == sorted(['新增平台规则', '新增法规'])
-    assert encoded == [('法规',), ('新增平台规则', '新增法规')]
+    # Qualified keyword evidence already determined the same candidates.
+    assert encoded == []
     assert len(queue.listing(project, status='pending')['items']) == 3
     assert len(queue.listing(project, status='confirmed')['items']) == 1
     assert sync.schedule(project, manual=True) is None

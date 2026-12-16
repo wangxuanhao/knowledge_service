@@ -1,4 +1,5 @@
 """Group compatible Milvus queries without changing their result boundaries."""
+from collections import Counter
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -6,6 +7,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 from threading import Event, Lock
+from time import monotonic
 
 import numpy as np
 
@@ -21,11 +23,17 @@ class _PendingSearches:
 
 
 class MilvusSearchBatch:
-    def __init__(self, *, wait_seconds=.1, max_queries=16):
+    def __init__(self, *, wait_seconds=.1, max_queries=16, read_wait_seconds=.006):
         self.wait_seconds = wait_seconds
+        self.read_wait_seconds = read_wait_seconds
         self.max_queries = max_queries
         self._lock = Lock()
         self._pending = {}
+        self.stats = Counter()
+
+    @staticmethod
+    def current():
+        return _active_batch.get()
 
     @contextmanager
     def activate(self):
@@ -39,45 +47,86 @@ class MilvusSearchBatch:
         # Every option other than the input must match, including the index
         # generation, channel, authorization filters, and candidate limit.
         options = {key: value for key, value in request.items() if key != 'data'}
-        key = (store, json.dumps(options, sort_keys=True))
+        key = ('search', store, json.dumps(options, sort_keys=True))
+        return self._group(key, request['data'], self.wait_seconds,
+                           lambda requests: self._flush(store, options, requests))
+
+    def _group(self, key, value, timeout, flush):
         future = Future()
         with self._lock:
             group = self._pending.get(key)
             leader = group is None
             if leader:
                 group = self._pending[key] = _PendingSearches()
-            group.requests.append((request['data'], future))
+            group.requests.append((value, future))
             if len(group.requests) == self.max_queries:
                 del self._pending[key]
                 group.ready.set()
 
         if leader:
-            group.ready.wait(self.wait_seconds)
+            group.ready.wait(timeout)
             with self._lock:
                 if self._pending.get(key) is group:
                     del self._pending[key]
-            self._flush(store, options, group.requests)
+            try:
+                flush(group.requests)
+            except BaseException as exc:
+                for _, waiting in group.requests:
+                    if not waiting.done():
+                        waiting.set_exception(exc)
+                raise
         return future.result()
 
-    @staticmethod
-    def _flush(store, options, requests):
+    def read_rows(self, key, ids, load):
+        """Share only concurrent reads. Never cache authority rows across calls."""
+        def flush(requests):
+            unique = list(dict.fromkeys(i for requested, _ in requests for i in requested))
+            started = monotonic()
+            rows = load(unique)
+            with self._lock:
+                self.stats.update(read_calls=1, read_requests=len(requests), read_ids=len(unique),
+                                  read_ms=round((monotonic() - started) * 1000))
+            for requested, waiting in requests:
+                wanted = set(requested)
+                waiting.set_result([row for row in rows if row['id'] in wanted])
+
+        # A single qualified ID lookup accepts at most 5000 IDs.
+        if len(ids) * self.max_queries > 5000:
+            return load(ids)
+        return self._group(('read', key), ids, self.read_wait_seconds, flush)
+
+    def _flush(self, store, options, requests):
         def execute(data):
-            return store._search_rpc(store._client.search, **options, data=data)
+            started = monotonic()
+            try:
+                return store._search_rpc(store._client.search, **options, data=data)
+            finally:
+                with self._lock:
+                    self.stats.update(search_calls=1, search_inputs=len(data),
+                                      search_ms=round((monotonic() - started) * 1000))
 
         if len(requests) > 1:
             try:
-                inputs = [data for data, _ in requests]
-                data = (np.concatenate(inputs, axis=0) if options['anns_field'] == 'embedding'
-                        else [query for group in inputs for query in group])
+                # Each search supplies one normalized float32 row or one text.
+                # Reuse exact duplicates only within this single RPC.
+                dense = options['anns_field'] == 'embedding'
+                inputs, positions, seen = [], [], {}
+                for data, _ in requests:
+                    token = data.tobytes() if dense else data[0]
+                    if token not in seen:
+                        seen[token] = len(inputs)
+                        inputs.append(data)
+                    positions.append(seen[token])
+                data = np.concatenate(inputs, axis=0) if dense else [item[0] for item in inputs]
                 results = list(execute(data))
-                if len(results) != len(requests):
+                if len(results) != len(inputs):
                     raise RuntimeError('Milvus returned a different number of query results')
             except Exception:
                 LOG.debug('Milvus 批量检索失败，改为逐条重试 · 查询数=%d', len(requests))
             else:
                 LOG.debug('Milvus 批量检索完成 · 通道=%s 查询数=%d', options['anns_field'], len(requests))
-                for (_, future), result in zip(requests, results):
-                    future.set_result([result])
+                for (_, future), position in zip(requests, positions):
+                    future.set_result([results[position]])
                 return
 
         for data, future in requests:
