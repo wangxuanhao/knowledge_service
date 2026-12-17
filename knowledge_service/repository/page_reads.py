@@ -248,13 +248,28 @@ class PageReads:
         return {'values': [row['issuer'] for row in rows[:50]], 'has_more': len(rows) > 50}
 
     @_snapshot_read
-    def discovery_inputs(self, project, *, include_assertion_payload=True):
+    def discovery_inputs(self, project, *, include_assertion_payload=True,
+                         document_id=None, run_id=None, batch_id=None):
         """Read candidate-bearing documents and only their materialized facts."""
         self.repo.get_project(project)
+        filters, params = [], [project]
+        if document_id is not None:
+            filters.append('id=?')
+            params.append(document_id)
+        elif run_id is not None:
+            filters.append('id IN (SELECT document_id FROM ingest_runs WHERE project_id=? AND id=?)')
+            params.extend((project, run_id))
+        elif batch_id is not None:
+            filters.append("""id IN (SELECT COALESCE(result_document_id,document_id)
+                FROM ingest_batch_items WHERE project_id=? AND batch_id=? AND status='succeeded')""")
+            params.extend((project, batch_id))
+        scope = ' AND '.join(filters) or 'TRUE'
         rows = self.repo._db.execute('''WITH documents AS MATERIALIZED (
             SELECT project_id,id,version,version_id,recorded_at,superseded_at,payload::jsonb AS body
             FROM record_versions WHERE project_id=? AND superseded_at IS NULL
               AND read_kind='document' AND read_visible
+              AND ''' + scope + '''
+              AND strpos(payload::text, '"discovery_candidates"')>0
         ) SELECT project_id,id,version,version_id,
             recorded_at,superseded_at,
             jsonb_build_object('id',id,'kind','document',
@@ -264,7 +279,7 @@ class PageReads:
                     'effective_time_source',body#>'{metadata,effective_time_source}',
                     'discovery_candidates',body#>'{metadata,discovery_candidates}'))::text AS payload
             FROM documents WHERE jsonb_typeof(body#>'{metadata,discovery_candidates}')='array'
-            ORDER BY id''', (project,)).fetchall()
+            ORDER BY id''', params).fetchall()
         return self._discovery_candidate_inputs(
             project, rows, include_assertion_payload=include_assertion_payload)
 
@@ -384,16 +399,23 @@ class PageReads:
              AND c.payload::jsonb#>>'{metadata,source_version_id}'=a.document_version_id
             WHERE a.project_id=? AND a.id=ANY(?::text[])
         ) SELECT a.id FROM anchored a
-          JOIN ingest_runs r ON r.project_id=? AND r.id=a.chunk#>>'{metadata,run_id}'
+          JOIN record_versions current_doc ON current_doc.project_id=?
+            AND current_doc.id=a.document_id AND current_doc.superseded_at IS NULL
+            AND current_doc.read_kind='document' AND current_doc.read_visible
+          JOIN ingest_runs r ON r.project_id=current_doc.project_id
+            AND r.id=current_doc.payload::jsonb#>>'{metadata,run_id}'
             AND r.document_id=a.document_id AND r.document_version_id=a.document_version_id
           JOIN record_versions receipt ON receipt.project_id=r.project_id
             AND receipt.id=r.document_id AND receipt.version_id=r.document_version_id
             AND receipt.read_kind='document'
-          JOIN record_versions current_doc ON current_doc.project_id=r.project_id
-            AND current_doc.id=r.document_id AND current_doc.superseded_at IS NULL
-            AND current_doc.read_kind='document' AND current_doc.read_visible
-            AND current_doc.payload::jsonb#>>'{metadata,run_id}'=r.id
           WHERE a.chunk_versions=1 AND a.chunk->>'source_id'=a.document_id
+            AND (r.id=a.chunk#>>'{metadata,run_id}' OR (
+                r.status='completed'
+                AND current_doc.payload::jsonb#>>'{metadata,discovery_import,source_version_id}'=receipt.version_id
+                AND receipt.payload::jsonb#>>'{metadata,run_id}'=a.chunk#>>'{metadata,run_id}'
+                AND EXISTS (SELECT 1 FROM ingest_runs original WHERE original.project_id=r.project_id
+                    AND original.document_id=r.document_id AND original.id=a.chunk#>>'{metadata,run_id}')
+            ))
             AND (?::text IS NULL OR r.id=?)
             AND (?::text IS NULL OR EXISTS (
                 SELECT 1 FROM ingest_batch_items i JOIN ingest_batches b

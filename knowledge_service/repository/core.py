@@ -2041,6 +2041,11 @@ class Repository:
                                   ' AND (NOT valid_until_known OR valid_until_epoch_ms>?)')
                 if not _reference_mode and valid_at is not None:
                     params.extend((valid_at_epoch_ms, valid_at_epoch_ms))
+                    from .business_status import status_clause
+                    status, extra = status_clause('record_versions', known_at if historical else None,
+                                                  valid_at, direct=True, kinds=kinds)
+                    statement += ' AND ' + status
+                    params.extend(extra)
                 for clause in scope_clauses:
                     statement += ' AND ' + clause
                 params.extend(scope_params)

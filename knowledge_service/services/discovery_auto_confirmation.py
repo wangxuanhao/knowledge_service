@@ -291,10 +291,64 @@ def _explicit_regulatory_obligation(row, subject, obj, quote):
     return bool(clause and _document_name(obj['text']) in _QUOTED_TITLE.findall(clause[1]))
 
 
+def _scoped_platform_actor(proof, quote, predicate):
+    """Keep the literal actor in one reviewed rule scope, never infer a brand."""
+    scope = (proof.get('adjudicated_applicability') or {}).get('platforms') or {}
+    values = scope.get('values')
+    if (scope.get('mode') != 'specific' or not isinstance(values, list) or len(values) != 1
+            or not isinstance(values[0], str) or not values[0].strip()
+            or not proof.get('reviewed_against_document_version_id')
+            or proof.get('scope_basis') != quote or not predicate
+            or re.search(r'其他平台|第三方平台|各平台|跨平台|多平台|外部平台', quote)):
+        return False
+    for match in re.finditer(r'(?:^|[，,。；;：:\s])平台(?:有权|可|将|应当|应|须)?', quote):
+        start = match.end()
+        pos = quote.find(predicate, start)
+        if pos < start or pos - start > 36:
+            continue
+        # The action must belong to the platform, not to another actor it directs.
+        if re.fullmatch(r'(?:提前|直接|依法|视违规具体情况[，,]|依据《[^》\r\n]+》对[^，。；\r\n]{1,16})?',
+                        quote[start:pos]):
+            return True
+    return False
+
+
+def _reviewed_roles(by_id, verified, reviewed_relations):
+    """Only historical, separately reviewed evidence may authorize a generic role."""
+    roles = set()
+    for cid, decision in (reviewed_relations or {}).items():
+        proof = decision.get('source_proof') or {}
+        ids = proof.get('reviewed_role_ids')
+        if not ids or cid not in by_id:
+            continue
+        relation = by_id[cid]
+        version = decision.get('document_version_id')
+        quote = verified.get(cid, '')
+        predicate = proof.get('predicate_quote')
+        if (relation.get('kind') != 'relation' or not version
+                or relation.get('assertion_document_version_id') != version
+                or not predicate or predicate not in quote
+                or any(decision.get(k) != relation.get(k) for k in ('subject_id', 'object_id'))):
+            continue
+        for key in ('subject_id', 'object_id'):
+            eid = relation[key]
+            endpoint = by_id.get(eid, {})
+            name = endpoint.get('text')
+            if (eid in ids and endpoint.get('assertion_document_version_id') == version
+                    and name and name in quote and name in verified.get(eid, '')
+                    and (name in {'直播间运营者', '直播营销人员', '直播营销人员服务机构', '直播电商平台经营者',
+                                  '电商创作者', '平台内经营者', '网络交易平台经营者', '消费者', '服务商', '监管机构'}
+                         or (key == 'subject_id' and name == endpoint.get('proposed_type') == '平台'
+                             and _scoped_platform_actor(proof, quote, predicate)))):
+                roles.add(eid)
+    return roles
+
+
 def select_confirmable(candidates, verified, terms, *, source_document=None, accepted_types=None,
                        reviewed_relations=None):
     """Require an unambiguous published mapping and a verbatim source span."""
     by_id = {row['id']: row for row in candidates}
+    reviewed_roles = _reviewed_roles(by_id, verified, reviewed_relations)
     selected, held = {}, {}
     metadata = (source_document or {}).get('metadata') or {}
     regulatory_title = (_document_name(metadata.get('title'))
@@ -321,7 +375,7 @@ def select_confirmable(candidates, verified, terms, *, source_document=None, acc
         elif not term:
             held[cid] = 'unmapped_term'
         elif row['assertion_status'] != 'accepted' and (
-                not name or name not in verified[cid] or name == row.get('proposed_type')
+                not name or name not in verified[cid] or (name == row.get('proposed_type') and cid not in reviewed_roles)
                 or name in {'本平台', '该平台', '本规范', '本办法', '有关部门'}):
             held[cid] = 'ambiguous_entity'
         else:

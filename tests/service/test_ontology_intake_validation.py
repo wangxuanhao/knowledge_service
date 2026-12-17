@@ -98,6 +98,10 @@ class Repository:
                 for candidate in CANDIDATES]
         return [row for row in rows if status is None or row['status'] == status]
 
+    def discovery_write_snapshot(self, project, record_ids):
+        assert record_ids
+        return self.formal_write_snapshot(project)
+
     def formal_write_snapshot(self, project):
         snapshot = {'project_id': project, 'storage_namespace': 'test',
             'ontology_id': 'ontology', 'ontology': {'turtle': self.turtle},
@@ -145,6 +149,12 @@ class Repository:
 
     def save_artifact(self, kind, artifact):
         self.artifacts.append((kind, deepcopy(artifact)))
+
+    def get_artifact(self, kind, key):
+        for stored_kind, artifact in reversed(self.artifacts):
+            if stored_kind == kind and artifact.get('id') == key:
+                return deepcopy(artifact)
+        raise KeyError(key)
 
     def create_discovery_run(self, project, run):
         self.runs.append(deepcopy(run))

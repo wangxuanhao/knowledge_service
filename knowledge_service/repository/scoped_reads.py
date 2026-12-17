@@ -21,6 +21,7 @@ from ..domain.applicability import (
 from ..utils.filters import encode_filter_json, source_id_exclusions, validate_filter
 from .pg_engine import translate
 from .source_directory_fields import source_directory_from, source_metadata
+from .business_status import source_status, status_clause
 
 
 KINDS = {'document', 'entity', 'relation', 'attribute', 'chunk'}
@@ -272,6 +273,8 @@ class ScopedReads:
         document, document_params = self._material_document_filter(
             scope['source_material'], 'material_document', 'material_fields')
         known, known_params = self._support_known(scope, support)
+        if scope.get('valid_at') and not scope.get('_reference_mode'):
+            known += ' AND ' + source_status(support, alias, scope['valid_at'], scope.get('known_at'))
         business, business_params = self._scope_predicates(scope, support)
         return (f"""{support}.project_id={alias}.project_id AND {support}.record_id={alias}.id
             AND {support}.invalid_reason IS NULL AND {known} AND {business}
@@ -358,6 +361,8 @@ class ScopedReads:
                   f"AND accepted_origin.canonical_record_id={alias}.id AND accepted_origin.to_status='accepted'{event_cutoff})")
         legacy = '(' + legacy + ')'
         known, known_params = self._support_known(scope)
+        if scope.get('valid_at') and not scope.get('_reference_mode'):
+            known += ' AND ' + source_status('support', alias, scope['valid_at'], at)
         supported_scope, scope_params = self._scope_predicates(scope, 'support')
         reference = (f"({alias}.read_kind='entity' AND ({alias}.payload::jsonb#>>'{{metadata,identity_policy}}'='reference' "
                      f"OR {alias}.payload::jsonb#>'{{metadata,identity_source_qualified}}'='true'::jsonb))")
@@ -394,8 +399,10 @@ class ScopedReads:
                         f"AND {alias}.id=support_fact.read_subject_id)))")
             entity_scope = f'({qualified} OR ({accepted} AND {endpoint}))'
             entity_params.extend([*known_params, *fact_params])
-        return (f'(({reference} AND {entity_scope}) OR (NOT coalesce({reference},false) AND {own} '
-                f'AND ({legacy} OR {accepted})))'), [*entity_params, *own_params, *legacy_params, *known_params]
+        # Missing identity metadata yields SQL NULL. CASE keeps the correlated
+        # incident-fact search exclusive to declared reference entities.
+        return (f'(CASE WHEN {reference} THEN {entity_scope} ELSE ({own} '
+                f'AND ({legacy} OR {accepted})) END)'), [*entity_params, *own_params, *legacy_params, *known_params]
 
     def _chunk_parent_scope(self, project, scope):
         scoped_fields = (scope.get('source_material') or scope.get('filters') or scope.get('_source_file_type')
@@ -443,6 +450,10 @@ class ScopedReads:
             clauses.extend([f'{alias}.recorded_at<=?', f'({alias}.superseded_at IS NULL OR {alias}.superseded_at>?)'])
             params.extend([known, known])
         qualification, qualification_params = self._source_qualification(project, scope, alias, source_fields)
+        if scope.get('valid_at') and not scope.get('_reference_mode'):
+            status, extra = status_clause(alias, known, scope['valid_at'], direct=scope.get('_identity_read'), kinds=kinds)
+            clauses.append(status)
+            params.extend(extra)
         clauses.append(qualification)
         params.extend(qualification_params)
         if not scope.get('_identity_read'):

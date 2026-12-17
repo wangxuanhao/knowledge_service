@@ -11,6 +11,29 @@ _ARTICLE_HEADING = re.compile(_HEADING_PREFIX + rf'(第{_NUMBER}条(?:之{_NUMBE
 _REGULATORY_DIVISION = re.compile(_HEADING_PREFIX + rf'第{_NUMBER}[编章节]')
 
 
+def verified_chunk_body(text, chunk):
+    """Return only the frozen document span, excluding a verified retrieval header."""
+    meta = chunk.get('metadata') or {}
+    start, end = meta.get('start_char'), meta.get('end_char')
+    if not (type(start) is int and type(end) is int and 0 <= start < end <= len(text)):
+        return None
+    body = text[start:end]
+    stored = chunk.get('text')
+    if stored == body:
+        return body
+    if not (meta.get('source_kind') == 'markdown' and meta.get('repeated_header') is True
+            and isinstance(stored, str) and stored.endswith(body)):
+        return None
+    # split_source_blocks separates blocks with a blank line. Only the first
+    # line of this same table can be copied into its retrieval chunks.
+    separator = text.rfind('\n\n', 0, start)
+    table_start = 0 if separator < 0 else separator + 2
+    header_end = text.find('\n', table_start, start)
+    if header_end > table_start and stored[:-len(body)] == text[table_start:header_end + 1]:
+        return body
+    return None
+
+
 def structural_boundaries(text):
     numeral = r'[一二三四五六七八九十百千万零〇两\d]+'
     prefix = r'(?m)^[ \t]*(?:\*\*|__)?'

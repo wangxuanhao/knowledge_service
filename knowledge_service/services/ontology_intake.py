@@ -441,7 +441,10 @@ class OntologyIntake:
             terms = published_terms(turtle)
             term_index = PublishedTermIndex(turtle, read_term_bindings(self.repository, p, parent['id'] if parent else None))
             runs = self.repository.list_intake_runs(p)
-            inputs = PageReads(self.repository).discovery_inputs(p)
+            scope = {key: value for key, value in (
+                ('document_id', document_id), ('run_id', run_id), ('batch_id', batch_id))
+                if value is not None}
+            inputs = PageReads(self.repository).discovery_inputs(p, **scope)
             processed = _materialized_candidate_ids(inputs['materialized'])
             candidates = [x for x in _candidates(inputs['documents'], inputs['assertions']) if x.get('kind') in KINDS]
             scope_note = None

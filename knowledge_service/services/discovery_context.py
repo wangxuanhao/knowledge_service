@@ -8,6 +8,7 @@ import re
 from ..core.net import external_client
 from ..domain.applicability import PLATFORM_ALIASES
 from ..domain.ontology_names import canonical_name
+from .chunking import verified_chunk_body
 
 
 _SECTION = re.compile(r'(?m)^[ \t]*(?:#{1,6}[ \t]+|第[一二三四五六七八九十百零〇0-9]+[编章节]|[一二三四五六七八九十]+、)')
@@ -172,7 +173,7 @@ class EvidenceIndex:
     def __init__(self, text, chunks):
         self.text = text
         self.ranges = sorted((row['metadata']['start_char'], row['metadata']['end_char'], row['id'])
-                             for row in chunks if text[row['metadata']['start_char']:row['metadata']['end_char']] == row['text'])
+                             for row in chunks if verified_chunk_body(text, row) is not None)
         self.starts = [start for start, _, _ in self.ranges]
         self.furthest_end = list(accumulate((end for _, end, _ in self.ranges), max))
 

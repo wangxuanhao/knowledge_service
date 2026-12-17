@@ -4,6 +4,7 @@ import hashlib
 
 from ..core.time import normalize_time
 from ..repository.scoped_reads import ScopedReads, business_scope_snapshot
+from .chunking import verified_chunk_body
 from .source_scope import document_effective_time_source
 
 
@@ -145,7 +146,10 @@ def _clip_source_location(resolution):
     if location['mode'] != 'exact' or source.get('status') != 'available':
         return
     chunk_start = resolution['chunk']['start_char']
-    start, end = location['start_char'] - chunk_start, location['end_char'] - chunk_start
+    # Source spans use retrieval coordinates, including any copied table header.
+    prefix = len(resolution['chunk_version']['text']) - len(resolution['chunk']['text'])
+    start = location['start_char'] - chunk_start + prefix
+    end = location['end_char'] - chunk_start + prefix
     spans = []
     for span in source.get('spans', []):
         a, b = span.get('chunk_start_char'), span.get('chunk_end_char')
@@ -244,7 +248,8 @@ def _resolve_assertion_evidence(reads, assertion):
         if not hash_complete:
             resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
-    if chunk.get('text') != document['text'][start:end]:
+    body = verified_chunk_body(document['text'], chunk)
+    if body is None:
         warnings.append(_warning('chunk_text_mismatch'))
         resolution['location'] = _unlocated('chunk_text_mismatch')
         hash_complete = _apply_hash_integrity(resolution, document, False, reads)
@@ -255,6 +260,7 @@ def _resolve_assertion_evidence(reads, assertion):
         resolution['location'] = _unlocated('source_hash_mismatch')
         return resolution
 
+    resolution['chunk']['text'] = body
     quote = assertion.get('quote')
     assertion_start = assertion.get('start_char')
     assertion_end = assertion.get('end_char')
@@ -266,7 +272,7 @@ def _resolve_assertion_evidence(reads, assertion):
     chunk_coordinates = (
         type(assertion_start) is int and type(assertion_end) is int
         and assertion_start == start and assertion_end == end)
-    whole_slice_quote = isinstance(quote, str) and quote == chunk['text']
+    whole_slice_quote = isinstance(quote, str) and quote == body
     payload = _payload(assertion)
     evidence_status = (payload.get('evidence_status')
                        or _payload_metadata(assertion).get('evidence_status'))
@@ -278,7 +284,7 @@ def _resolve_assertion_evidence(reads, assertion):
 
     if coordinates_match and not unverified_chunk_anchor:
         resolution['location'] = _located(
-            'stored_quote_verified', chunk['text'], start,
+            'stored_quote_verified', body, start,
             assertion_start - start, assertion_end - start)
     else:
         resolution['location'] = _chunk_location()

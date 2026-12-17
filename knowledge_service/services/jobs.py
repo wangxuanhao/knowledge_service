@@ -25,6 +25,10 @@ LOG = logging.getLogger(__name__)
 TASK_LEASE_SECONDS = 180
 
 
+class _SyncShutdown(RuntimeError):
+    """An incremental regulatory sync stopped at a progress checkpoint."""
+
+
 def concise(value,limit=1200):
     text=redact(value)
     return text if len(text)<=limit else text[:limit]+'…（详细信息已保存在文档收据）'
@@ -142,6 +146,8 @@ class Jobs:
             stage = redact(stage)
             percent = percent if percent is not None else task['progress']
             with progress_lock:
+                if task['kind'] == 'regulatory_sync' and self.stopped.is_set() and not lost.is_set():
+                    raise _SyncShutdown('执行器关闭，法规对照将从检查点继续')
                 if lost.is_set() or self.stopped.is_set():
                     raise RuntimeError('任务已取消或执行器已关闭')
                 if is_index and (stage, percent) != last_progress:
@@ -303,6 +309,14 @@ class Jobs:
                     # The result is already committed. A dispatch failure must
                     # not turn it into a failed job.
                     LOG.warning('后续任务排队失败 · %s', failure_location(exc))
+        except _SyncShutdown:
+            # Only release after the handler stopped. A still-running handler
+            # keeps its lease until expiry. The store also fences user cancellation.
+            heartbeat_stop.set()
+            if not lost.is_set():
+                self.repo.update_task('job', task, {
+                    'status': 'queued', 'owner': None, 'lease_token': None, 'lease_until': None,
+                    'stage': '等待从法规对照检查点继续'})
         except Exception as exc:
             LOG.warning('后台任务失败 · 耗时=%.1f ms · %s',
                         (time.monotonic() - started) * 1000, failure_location(exc))

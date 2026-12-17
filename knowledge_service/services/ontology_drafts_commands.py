@@ -36,6 +36,13 @@ _TURTLE_ACTIONS = {'turtle', 'replace_turtle', 'diff_turtle', 'import_turtle'}
 class _TurtleRecordImpacts:
     """Index the request's one records snapshot, preserving direct/linked order."""
 
+    @classmethod
+    def for_operations(cls, repository, project_id, operations):
+        targets = sorted({op["target_iri"] for op in operations})
+        names = sorted({name for iri in targets for name in (iri, local_name(iri))
+                        if "\x00" not in name})
+        return cls(repository.ontology_impact_records(project_id, targets, names) if targets else [])
+
     def __init__(self, records):
         self._records = records
         self._direct = defaultdict(list)
@@ -398,8 +405,11 @@ class DraftCommandMixin:
         replay = _strict_replay
         if replay is None and turtle_command and operations:
             replay = _TurtleOperationReplay(initial, rebuild=True)
-        record_impacts = (_TurtleRecordImpacts(self.repository.current_records(project_id))
-                          if replay is not None else None)
+        if replay is not None:
+            operations = list(operations)
+            record_impacts = _TurtleRecordImpacts.for_operations(self.repository, project_id, operations)
+        else:
+            record_impacts = None
         working = (replay.ontology if replay is not None else
                    ontology if _intake_replay is not None else Ontology(initial))
         for raw in operations:
