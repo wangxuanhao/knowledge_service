@@ -44,7 +44,7 @@ class RegulatoryComparisonStore:
             ORDER BY r.id LIMIT ?""", (project, limit + 1)).fetchall()
         return [row['id'] for row in rows] if len(rows) <= limit else None
 
-    def add_synchronized(self, project, pairs, *, watermark=None):
+    def add_synchronized(self, project, pairs, *, watermark=None, inserted=None):
         if not pairs:
             return 0
         with self.repository._project_write_transaction(project):
@@ -69,6 +69,8 @@ class RegulatoryComparisonStore:
                     (project, str(uuid4()), law['source_id'], law_version, rule['source_id'], rule_version,
                      platform, project, law_version, rule_version, platform)).fetchone()
                 count += int(saved is not None)
+                if saved is not None and inserted is not None:
+                    inserted.append((saved['id'], law_version, rule_version))
             return count
 
     def add(self, project, regulation, platform, requirement, rules, complete):
@@ -168,6 +170,21 @@ class RegulatoryComparisonStore:
             ).fetchone()
         return row is not None
 
+    def _unready_documents(self, project, comparisons):
+        # Check each distinct parent once. Legacy chunk-only records have no
+        # directory entry and keep their original review behaviour.
+        documents = {row[field] for row in comparisons
+                     for field in ('regulation_document_id', 'rule_document_id') if row[field]}
+        if not documents:
+            return set()
+        status = source_metadata('r', 'status', 'directory')
+        rows = self.db.execute(f"""SELECT r.id FROM {source_directory_from()}
+            WHERE r.project_id=? AND r.id=ANY(?::text[]) AND r.read_kind='document'
+              AND r.superseded_at IS NULL AND (NOT r.read_visible OR r.read_quarantined
+                  OR ({status}) IS DISTINCT FROM '"ready"'::jsonb)""",
+            (project, sorted(documents))).fetchall()
+        return {row['id'] for row in rows}
+
     def listing(self, project, *, document=None, status=None, source_version=None, offset=0, limit=50,
                 regulation_chunk_version=None, rule_chunk_version=None, platform=None, requirement=None):
         filters = ['comparison.project_id=?']
@@ -218,8 +235,15 @@ class RegulatoryComparisonStore:
             + ' ORDER BY comparison.created_at DESC, comparison.id DESC LIMIT ? OFFSET ?',
             (COMPARISON_REVIEW_PREFIX, *params, limit, offset),
         ).fetchall()
-        return [{**dict(row), 'scope_review': json.loads(row['scope_review']) if row['scope_review'] else None}
-                for row in rows]
+        result = [{**dict(row), 'scope_review': json.loads(row['scope_review']) if row['scope_review'] else None}
+                  for row in rows]
+        pending = [row for row in result if row['status'] == 'pending']
+        unavailable = self._unready_documents(project, pending)
+        for row in pending:
+            blocked = [side for side in ('regulation', 'rule') if row[side + '_document_id'] in unavailable]
+            if blocked:
+                row['unready_sources'] = blocked
+        return result
 
     def finish_scope_review(self, project, identifier, expected_document_version_id, reason, actor):
         review_id = COMPARISON_REVIEW_PREFIX + project + ':' + identifier
@@ -235,6 +259,12 @@ class RegulatoryComparisonStore:
 
     def decide(self, project, identifier, status, reason, actor):
         with self.repository._project_write_transaction(project):
+            if status == 'confirmed':
+                pair = self.db.execute("""SELECT regulation_document_id, rule_document_id
+                    FROM regulatory_comparisons WHERE project_id=? AND id=? AND status='pending'
+                    FOR UPDATE""", (project, identifier)).fetchone()
+                if not pair or self._unready_documents(project, [pair]):
+                    return False
             row = self.db.execute(
                 """UPDATE regulatory_comparisons comparison
                    SET status=?, reason=?, reviewed_by=?, reviewed_at=now()
@@ -255,7 +285,7 @@ class RegulatoryComparisonStore:
     def confirm_selected(self, project, identifiers, actor):
         with self.repository._project_write_transaction(project):
             rows = self.db.execute("""SELECT comparison.id, comparison.regulation_chunk_version,
-                    comparison.rule_chunk_version
+                    comparison.rule_chunk_version, comparison.regulation_document_id, comparison.rule_document_id
                 FROM regulatory_comparisons comparison
                 JOIN record_versions law ON law.project_id=comparison.project_id
                     AND law.version_id=comparison.regulation_chunk_version AND law.read_visible
@@ -271,7 +301,10 @@ class RegulatoryComparisonStore:
                 return set()
             fields = ('regulation_chunk_version', 'rule_chunk_version')
             current = self._current_ids(project, {row[field] for row in rows for field in fields})
-            eligible = [row['id'] for row in rows if all(row[field] in current for field in fields)]
+            unavailable = self._unready_documents(project, rows)
+            eligible = [row['id'] for row in rows if all(row[field] in current for field in fields)
+                        and row['regulation_document_id'] not in unavailable
+                        and row['rule_document_id'] not in unavailable]
             if not eligible:
                 return set()
             confirmed = self.db.execute("""UPDATE regulatory_comparisons

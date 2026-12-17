@@ -126,3 +126,28 @@ def test_same_keywords_do_not_match_when_triggers_or_objects_differ():
     consent_rule = chunk('minor-rule', '未成年人使用本平台服务前，请事先取得法定监护人同意。')
     assert match_basis(ad_penalty, ad_review) == 0
     assert match_basis(consent_law, consent_rule) == 0
+
+
+def test_flattened_regulation_recovers_only_standalone_article_starts():
+    from knowledge_service.services.chunking import split_document
+
+    text = ('　　第三十三条　参照本法第三十四条执行。 第三十四条 禁止生产经营。'
+            ' 第三节 标签、说明书和广告 第六十七条 预包装食品的包装上应当有标签。'
+            ' 第九章 法律责任 第一百二十二条 违反本法规定的，依法处罚。'
+            ' 第一百二十三条第一款所称违法行为。')
+    chunks = split_document(text, {'chunk_strategy': 'regulatory'})
+    assert [c['metadata']['article_number'] for c in chunks if c.get('metadata')] == [
+        '第三十三条', '第三十四条', '第六十七条', '第一百二十二条']
+    assert ''.join(c['text'] for c in chunks) == text
+    assert '第三节' not in chunks[1]['text']
+    assert all(c['text'] == text[c['start_char']:c['end_char']] for c in chunks)
+    assert all(not c.get('metadata') for c in split_document(text, {'chunk_strategy': 'structural'}))
+
+
+def test_heading_after_law_title_is_not_an_external_citation():
+    from knowledge_service.services.regulatory_evidence import citations
+
+    assert not citations('适用标准：《中华人民共和国产品质量法》\n\n第二条【检验项目】')
+    assert not citations('适用标准：《产品质量法》第二条【检验项目】')
+    assert citations('依据《产品质量法》\n第二十七条规定')[0][0] == ('产品质量法', 27, None)
+    assert citations('《民法典》第四百九十六条【格式条款】')[0][0] == ('民法典', 496, None)

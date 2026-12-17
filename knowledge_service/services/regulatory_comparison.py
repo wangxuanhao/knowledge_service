@@ -1,6 +1,7 @@
 """Retrieve platform evidence for a regulation and preserve reviewed decisions."""
 # 先从平台资料中查找与监管要求相关的证据，再保留审核人的确认与未找到裁决。
 import logging
+from dataclasses import dataclass
 
 from ..core.logging import failure_location
 from ..domain.applicability import comparison_scope_conflict, normalize_applicability
@@ -8,6 +9,7 @@ from ..repository.regulatory_comparison import RegulatoryComparisonStore
 from ..repository.scoped_reads import ScopedReads
 from ..utils.filters import matches_filter
 from .regulatory_evidence import citation_queries, controls, match_basis
+from .regulatory_obligations import specific_duties
 
 
 LOG = logging.getLogger(__name__)
@@ -72,6 +74,11 @@ def synchronized_scope_key(anchor, side):
 
 class ComparisonConflict(ValueError):
     pass
+
+
+@dataclass
+class SemanticSupplement:
+    rows: list
 
 
 class RegulatoryComparison:
@@ -224,11 +231,14 @@ class RegulatoryComparison:
             return {}
 
     def synchronized_pairs(self, project, anchor, side, documents, embeddings, native_batch=None, *,
-                           cited_rows=None, watermark=None, phase='both'):
-        """A keyword pass returns None only where the original search needs semantics."""
+                           cited_rows=None, watermark=None, phase='both', seed_rows=()):
+        """Carry partial evidence into the semantic pass without repeating keyword I/O."""
         if anchor is None:
             return []
         forward = side == 'regulation'
+        duties = specific_duties(anchor['text'])
+        targeted = bool(duties)
+        limit = 2 * AUTOMATIC_CANDIDATE_LIMIT if targeted else AUTOMATIC_CANDIDATE_LIMIT
         eligible = {}
 
         def add_rows(rows, minimum_basis=1):
@@ -239,12 +249,16 @@ class RegulatoryComparison:
                     continue
                 basis = match_basis(law, rule)
                 if basis >= minimum_basis:
+                    # Reserve extra slots for a shared specific duty or a verified citation.
+                    # Broad matches cannot crowd out a more relevant semantic hit.
+                    priority = 3 if basis == 2 else (2 if duties and duties.intersection(
+                        specific_duties(row.get('text', ''))) else 1)
                     meta = row.get('metadata', {})
                     # Several overlapping fragments of the same article should not fill the queue.
                     key = row['source_id'], meta.get('article_number') or ''
                     existing = eligible.get(key)
-                    if existing is None or basis > existing[0]:
-                        eligible[key] = (basis, law, rule)
+                    if existing is None or priority > existing[0]:
+                        eligible[key] = (priority, law, rule)
 
         def search(mode, query='', embedding=None):
             rows, complete = self.find_candidates(project, anchor, '', query, side, documents,
@@ -263,17 +277,24 @@ class RegulatoryComparison:
                 for query in citation_queries(anchor, forward):
                     add_rows(search('keyword', query), minimum_basis=2)
 
-            if len(eligible) < AUTOMATIC_CANDIDATE_LIMIT and controls(anchor['text']):
+            if len(eligible) < limit and controls(anchor['text']):
                 add_rows(search('keyword'))
-                needs_semantic = not eligible
+                priorities = [item[0] for item in eligible.values()]
+                needs_semantic = not eligible or (targeted and 3 not in priorities
+                                                   and priorities.count(2) < limit)
                 if needs_semantic and phase == 'keyword':
-                    return None
+                    return SemanticSupplement([rule if forward else law for _, law, rule in eligible.values()])
         if needs_semantic:
+            add_rows(seed_rows)
             query_embedding = embeddings.get(anchor['text'][:QUERY_TEXT_LIMIT])
             add_rows(search('semantic', embedding=query_embedding))
 
         ordered = sorted(eligible.values(), key=lambda item: -item[0])
-        return [(law, rule, _pair_platform(rule)) for _, law, rule in ordered[:AUTOMATIC_CANDIDATE_LIMIT]]
+        if targeted:
+            focused = [item for item in ordered if item[0] > 1]
+            broad = [item for item in ordered if item[0] == 1]
+            ordered = focused + broad[:AUTOMATIC_CANDIDATE_LIMIT]
+        return [(law, rule, _pair_platform(rule)) for _, law, rule in ordered[:limit]]
 
     def link(self, project, regulation_version, rule_version, platform, reason, actor):
         regulation = self._regulation(project, regulation_version)
@@ -309,6 +330,9 @@ class RegulatoryComparison:
             versions = list(dict.fromkeys(version for row in items
                         for version in (row['regulation_chunk_version'], row['rule_chunk_version']) if version))
             records = reader.records_by_version_ids(project, versions) if versions else []
+            if status == 'pending' and items:
+                from ..repository.regulatory_llm import RegulatoryReviewStore
+                RegulatoryReviewStore(reader).attach(project, items)
         evidence = {row['version_id']: self.evidence(row) for row in records}
         for row in items:
             row['regulation'] = evidence.get(row['regulation_chunk_version'])

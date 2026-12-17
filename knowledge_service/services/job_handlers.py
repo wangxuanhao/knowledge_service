@@ -87,6 +87,10 @@ def job_handlers(service, uploads):
         from .regulatory_sync import RegulatorySync
         return RegulatorySync(service).run(project_id, payload, progress, task_id)
 
+    def regulatory_llm_review(payload, project_id, progress, task_id):
+        from .regulatory_llm import review_increment
+        return review_increment(service, project_id, payload['ids'], progress, task_id)
+
     def legacy_discovery_confirmation(payload, _project_id, progress, _task_id):
         # Tasks queued before the switch to manual review retain a readable receipt.
         progress('旧版自动确认任务已转交人工审核，候选保留在原批次', 98)
@@ -94,4 +98,5 @@ def job_handlers(service, uploads):
 
     return {'ingest': ingest, 'ingest_upload': upload,
             'semantic_index': semantic_index, 'index_reconciliation': index_reconciliation,
-            'regulatory_sync': regulatory_sync, 'discovery_confirmation': legacy_discovery_confirmation}
+            'regulatory_sync': regulatory_sync, 'regulatory_llm_review': regulatory_llm_review,
+            'discovery_confirmation': legacy_discovery_confirmation}

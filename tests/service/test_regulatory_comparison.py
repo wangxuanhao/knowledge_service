@@ -322,3 +322,27 @@ def test_uploaded_regulation_keeps_article_numbers_and_source_locations(tmp_path
         original = client.get(root + '/source-documents/' + article['source_version_id'] +
                               '/locate', params={'chunk_version_id': article['chunk_version_id']})
         assert original.status_code == 200, original.text
+
+
+def test_failed_document_stays_reviewable_but_cannot_be_confirmed(tmp_path):
+    from knowledge_service.repository.core import Repository
+    from knowledge_service.repository.regulatory_comparison import RegulatoryComparisonStore
+    from knowledge_service.services.regulatory_comparison import ComparisonConflict, RegulatoryComparison
+
+    repo = Repository(tmp_path / 'failed-source')
+    project = repo.create_project('资料状态')['id']
+    for name, status in [('law-doc', 'failed'), ('rule-doc', 'ready')]:
+        repo.put_record(project, {'id': name, 'kind': 'document', 'text': name, 'metadata': {'status': status}})
+    law, rule = [repo.put_record(project, {'id': name, 'kind': 'chunk', 'text': name, 'source_id': name + '-doc'})
+                 for name in ('law', 'rule')]
+    store = RegulatoryComparisonStore(repo)
+    store.add(project, law, '', '', [rule], True)
+    comp = RegulatoryComparison(SimpleNamespace(repository=repo))
+    item, = comp.listing(project, status='pending')['items']
+    assert item['unready_sources'] == ['regulation']
+    uid = item['id']
+    assert not store.confirm_selected(project, [uid], 'reviewer')
+    with pytest.raises(ComparisonConflict):
+        comp.decide(project, uid, 'confirmed', '不得通过', 'reviewer')
+    comp.decide(project, uid, 'rejected', '保留原文', 'reviewer')
+    assert not comp.listing(project, status='pending')['items']

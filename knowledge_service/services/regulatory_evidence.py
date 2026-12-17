@@ -3,6 +3,8 @@ from functools import lru_cache
 import re
 import unicodedata
 
+from .regulatory_obligations import specific_duties
+
 
 _NUMBER = r'[〇零一二两三四五六七八九十百千万\d]{1,12}'
 _ARTICLE = rf'第\s*({_NUMBER})\s*条(?:\s*之\s*({_NUMBER}))?'
@@ -44,6 +46,8 @@ def citations(text):
     return tuple(dict.fromkeys(
         ((_title_key(match[1]), _number(match[2]), _number(match[3])), match[0])
         for match in _CITATION.finditer(text)
+        # Inspection specifications list statutes immediately before their own section.
+        if not re.match(r'\s*【检验项目】', text[match.end():match.end() + 32])
     ))
 
 
@@ -125,7 +129,7 @@ _COMPLAINT_CONTEXTS = tuple((name, re.compile(pattern)) for name, pattern in (
 
 @lru_cache(maxsize=8192)
 def controls(text):
-    matched = set()
+    matched = {(name, False, None) for name in specific_duties(text)}
     for clause in re.split(r'(?:[。；;！？]|\n\s*\n)+', text):
         clause = re.sub(r'\s+', '', clause)
         if not _CONTROL_TERMS.search(clause):
@@ -174,6 +178,13 @@ def match_basis(law, rule):
     if key is not None and any(reference == key for reference, _ in citations(rule['text'])):
         return 2
     left, right = (controls(row['text']) for row in (law, rule))
+    # Campaign recaps list common abuses across unrelated industries. Keep
+    # explicit references and any other shared, concrete control.
+    meta = law.get('metadata', {})
+    title = (meta.get('title') or '').strip()
+    if (meta.get('regulatory_type') == 'other' and '召开' in title
+            and title.endswith('行政指导会') and title not in rule['text']):
+        left = {control for control in left if control[0] not in ('fake_orders', 'fake_pricing')}
     return int(any(name == other and negative == other_negative
                    and (role is None or other_role is None or role == other_role)
                    for name, negative, role in left for other, other_negative, other_role in right))

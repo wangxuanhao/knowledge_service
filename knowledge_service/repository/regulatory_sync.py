@@ -28,10 +28,13 @@ class RegulatorySyncStore:
 
     def state(self, project, *, lock=False):
         row = self.db.execute("""SELECT sync.*, job.payload AS job_payload, cursor.status AS index_status,
+                opt.id IS NOT NULL AS llm_review_enabled,
                 COALESCE(sequence.projection_seq, 0) AS project_seq,
                 CASE WHEN cursor.status='ready' AND cursor.active_destination IS NOT NULL
                      THEN cursor.applied_seq END AS index_seq
             FROM regulatory_sync sync
+            LEFT JOIN artifacts opt ON opt.project_id=sync.project_id AND opt.kind='regulatory_llm_request'
+                AND opt.id='regulatory-llm-request:' || sync.project_id || ':' || sync.requested_seq::text
             LEFT JOIN artifacts job ON job.id=sync.job_id AND job.kind='job' AND job.project_id=sync.project_id
             LEFT JOIN project_projection_sequences sequence ON sequence.project_id=sync.project_id
             LEFT JOIN projection_cursors cursor ON cursor.project_id=sync.project_id AND cursor.target='milvus'
@@ -54,7 +57,12 @@ class RegulatorySyncStore:
     def bind_job(self, project, job_id):
         self.db.execute('UPDATE regulatory_sync SET job_id=? WHERE project_id=?', (job_id, project))
 
-    def request(self, project, watermark):
+    def request(self, project, watermark, *, llm_review=False):
+        # The opt-in belongs to the frozen request, including its index wait and all later pages.
+        if llm_review:
+            self.repo.save_artifact('regulatory_llm_request', {
+                'id': f'regulatory-llm-request:{project}:{watermark}', 'project_id': project,
+                'watermark': watermark})
         self.db.execute('UPDATE regulatory_sync SET requested_seq=?,job_id=NULL WHERE project_id=?',
                         (watermark, project))
 

@@ -73,6 +73,8 @@ class TaskStore:
                     (a.kind='job' AND a.payload::jsonb->>'kind'='semantic_index'
                      AND (b.kind='ontology_sync_job' OR
                           (b.kind='job' AND b.payload::jsonb->>'kind'='semantic_index')))
+                    OR (a.kind='job' AND a.payload::jsonb->>'kind'='regulatory_llm_review'
+                        AND b.kind='job' AND b.payload::jsonb->>'kind'='regulatory_llm_review')
                     OR (a.kind='ontology_sync_job' AND b.kind='job'
                         AND b.payload::jsonb->>'kind'='semantic_index')))
                 ORDER BY a.id FOR UPDATE OF a SKIP LOCKED LIMIT 1''',

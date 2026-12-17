@@ -49,6 +49,95 @@ test('the library opens project sync and confirmed links can be revoked with a r
   assert.match(host.textContent,/此状态下暂无对照记录/);
 });
 
+test('incremental LLM review is opt-in for one discovery and survives a list refresh',async()=>{
+  const {context,document}=setup();await settle();
+  const host=document.createElement('div'),state={},writes=[];
+  document.body.append(host);
+  let sync={status:'synced',llm_review_enabled:false},poll,fail=false;
+  context.setTimeout=callback=>{poll=callback;return 1;};
+  context.clearTimeout=()=>{};
+  context.api=async(url,body)=>{
+    if(url.endsWith('/sync')){
+      if(body)writes.push(JSON.parse(JSON.stringify(body)));
+      if(fail)throw Error('连接中断');
+      return sync;
+    }
+    if(url.includes('/reviews?'))return {items:[],next_offset:null};
+    throw Error(url);
+  };
+  loadComparison(context);
+  const render=()=>context.RegulatoryComparison.renderReviews(host,'project-one',()=>true,null,state);
+  const panel=()=>host.querySelector('.regulatory-sync');
+  const option=()=>panel().querySelector('input');
+  await render();
+  assert.equal(option()?.type,'checkbox');
+  assert.equal(option().checked,false);
+  assert.match(panel().textContent,/仅对新增和换版候选用 LLM 复核/);
+  assert.match(panel().textContent,/首次.*历史.*人工/);
+  await panel().querySelector('button').click();
+  assert.deepEqual(writes,[{}]);
+  option().checked=true;await option().dispatch('change');
+  await poll();await render();
+  assert.equal(option().checked,true);
+  sync={status:'waiting_index',llm_review_enabled:true};
+  await panel().querySelector('button').click();
+  assert.deepEqual(writes,[{},{llm_review:true}]);
+  await render();
+  assert.equal(option().disabled,true);
+  assert.equal(option().checked,true);
+  assert.match(panel().textContent,/本轮已开启 LLM 复核/);
+  sync.status='interrupted';await poll();
+  assert.equal(option().disabled,true);
+  fail=true;await panel().querySelector('button').click();
+  assert.match(panel().textContent,/连接中断/);
+  assert.equal(option().disabled,true);
+  assert.equal(option().checked,true);
+  fail=false;
+  sync.status='synced';await panel().querySelector('button').click();
+  assert.match(panel().textContent,/上一轮已开启 LLM 复核/);
+  assert.equal(option().disabled,false);
+  assert.equal(option().checked,false);
+  await panel().querySelector('button').click();
+  assert.deepEqual(writes.at(-1),{});
+});
+
+test('pending LLM advice stays read-only and shows both quotes, progress or manual fallback',async()=>{
+  const {context,document}=setup();await settle();
+  const host=document.createElement('div'),writes=[];
+  document.body.append(host);
+  context.setTimeout=()=>1;context.clearTimeout=()=>{};
+  const reviews=['direct','partial','unrelated','uncertain'].map(verdict=>({
+    status:'completed',verdict,reason:'<img src=x>核对提醒时间',law_quote:'五日前告知',rule_quote:'提前五天提醒',
+    model:'review-model',reviewed_at:'2026-12-17T00:00:00Z',
+  }));
+  reviews.push({status:'queued'},{status:'running'},{status:'unavailable',reason:'内部异常'},null);
+  context.api=async(url,body)=>{
+    if(body)writes.push(body);
+    if(url.endsWith('/sync'))return {status:'synced'};
+    const status=new URL(url,'http://test').searchParams.get('status');
+    return {items:reviews.map((llm_review,i)=>({id:String(i),status,llm_review,
+      regulation:{document_title:'监管办法',text:'法规原文'},rule:{document_title:'平台规则',text:'规则原文'}})),next_offset:null};
+  };
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  const rows=host.querySelectorAll('.regulatory-batch-row');
+  for(const [i,title] of ['对应','部分对应','不对应','需核对'].entries())
+    assert.match(rows[i].querySelector('summary').textContent,new RegExp('LLM 建议.*'+title));
+  assert.match(rows[0].textContent,/仅供参考.*<img src=x>核对提醒时间.*法规引文.*五日前告知.*规则引文.*提前五天提醒.*review-model.*2026/);
+  assert.equal(host.querySelector('img'),null);
+  assert.match(rows[4].textContent,/排队.*刷新列表/);
+  assert.match(rows[5].textContent,/复核中.*刷新列表/);
+  assert.match(rows[6].textContent,/不可用.*人工审核/);
+  assert.doesNotMatch(rows[6].textContent,/内部异常/);
+  assert.doesNotMatch(rows[7].textContent,/LLM/);
+  assert.ok(rows.every(row=>!row.querySelector('input').checked));
+  assert.equal(writes.length,0);
+  const mode=host.querySelectorAll('select')[1];mode.value='quick';await mode.dispatch('change');
+  assert.match(host.querySelector('.regulatory-comparison').textContent,/LLM 建议.*五日前告知/);
+  const status=host.querySelector('select');status.value='confirmed';await status.dispatch('change');
+  assert.doesNotMatch(host.querySelector('.regulatory-comparison').textContent,/LLM/);
+});
+
 test('new material waits for the discovery button to be clicked again',async()=>{
   const {context,document}=setup();await settle();
   const host=document.createElement('div');document.body.append(host);
@@ -409,4 +498,36 @@ test('automatic matching selects all numbered articles and resumes at the first 
   assert.ok(calls.every(x=>x.platform==='京东'));
   assert.match(host.querySelector('.regulatory-auto-status').textContent,/3 \/ 3/);
   await host.querySelector('.regulatory-auto-review').click();
+});
+
+
+test('review distinguishes cumulative hits, cross-border scope, permits and standards',async()=>{
+  const {context,document}=setup();await settle();
+  context.setTimeout=()=>1;context.clearTimeout=()=>{};
+  const host=document.createElement('div');document.body.append(host);
+  const pairs=[
+    ['跨境电子商务零售进口监管通知','防止虚假交易','服务商不得虚假交易'],
+    ['跨境电子商务零售进口监管通知','防止虚假交易','跨境商家不得虚假交易'],
+    ['GB/T 35409-2017 商家入驻审核规范','食品类许可','食品经营许可证'],
+    ['食品经营许可和备案管理办法','申请食品经营许可，应当提交下列材料','商家入驻需提供食品经营许可证'],
+    ['某市民生访谈','核实登记信息','登记'],
+    ['食品安全法','第六十条 相关事项。 第六十一条 管理要求。','销售要求'],
+  ].map(([title,law,rule],i)=>({id:String(i),status:'pending',
+    regulation:{document_title:title,text:law},rule:{document_title:'平台规则',text:rule}}));
+  pairs[4].unready_sources=['regulation'];
+  context.api=async url=>url.endsWith('/sync')?{status:'synced',checked_chunks:12,created_candidates:7}:{items:pairs,next_offset:null};
+  loadComparison(context);
+  await context.RegulatoryComparison.renderReviews(host,'project-one',()=>true);
+  const rows=host.querySelectorAll('.regulatory-batch-row');
+  assert.match(host.textContent,/累计生成.*待审核/);
+  assert.match(rows[0].textContent,/核对跨境/);
+  assert.doesNotMatch(rows[1].textContent,/核对跨境/);
+  assert.match(rows[2].textContent,/推荐性标准/);
+  assert.match(rows[3].textContent,/申请许可/);
+  assert.match(rows[4].textContent,/材料性质/);
+  assert.match(rows[5].textContent,/跨条/);
+  assert.match(rows[4].textContent,/法规资料未就绪/);
+  assert.ok(!rows[4].querySelectorAll('button').some(b=>b.textContent==='确认关联'));
+  assert.equal(Array.from(rows).filter(row=>row.querySelector('input')).length,5);
+  assert.equal(rows.length,6);
 });

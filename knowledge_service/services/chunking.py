@@ -5,10 +5,20 @@ import re
 from ..models import Ingest
 
 LOG = logging.getLogger('knowledge_service.chunking')
-_HEADING_PREFIX = r'(?m)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?'
+_HEADING_PREFIX = r'(?m)^[ \t\u3000]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?'
 _NUMBER = r'[一二三四五六七八九十百千万零〇两\d]+'
 _ARTICLE_HEADING = re.compile(_HEADING_PREFIX + rf'(第{_NUMBER}条(?:之{_NUMBER})?)')
 _REGULATORY_DIVISION = re.compile(_HEADING_PREFIX + rf'第{_NUMBER}[编章节]')
+
+
+# Some imported statutes have lost all paragraph breaks. Require a sentence
+# boundary (or a short chapter heading) and whitespace after the article number.
+# A cross-reference such as “本法第三十四条第一款” must stay in its paragraph.
+_INLINE_DIVISION = rf'第{_NUMBER}[编章节][ \t\u3000]*[\u4e00-\u9fff、]{{1,32}}[ \t\u3000]+'
+_INLINE_ARTICLE = re.compile(
+    rf'(?<=[。！？])[ \t\u3000]+(?P<division>{_INLINE_DIVISION})?'
+    rf'(?P<number>第{_NUMBER}条(?:之{_NUMBER})?)[ \t\u3000]+(?=[\u4e00-\u9fff（(])'
+)
 
 
 def verified_chunk_body(text, chunk):
@@ -52,8 +62,12 @@ def split_document(text, options):
         articles = {}
         if strategy == 'regulatory':
             articles = {match.start(): match[1] for match in _ARTICLE_HEADING.finditer(text)}
+            divisions = {heading.start() for heading in _REGULATORY_DIVISION.finditer(text)}
+            for match in _INLINE_ARTICLE.finditer(text):
+                if match['division']:
+                    divisions.add(match.start('division'))
+                articles[match.start('number')] = match['number']
         if articles:
-            divisions = (heading.start() for heading in _REGULATORY_DIVISION.finditer(text))
             boundaries = sorted({0, *articles, *divisions, len(text)})
         else:
             boundaries = structural_boundaries(text)

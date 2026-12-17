@@ -146,7 +146,7 @@ class Jobs:
             stage = redact(stage)
             percent = percent if percent is not None else task['progress']
             with progress_lock:
-                if task['kind'] == 'regulatory_sync' and self.stopped.is_set() and not lost.is_set():
+                if task['kind'] in ('regulatory_sync', 'regulatory_llm_review') and self.stopped.is_set() and not lost.is_set():
                     raise _SyncShutdown('执行器关闭，法规对照将从检查点继续')
                 if lost.is_set() or self.stopped.is_set():
                     raise RuntimeError('任务已取消或执行器已关闭')

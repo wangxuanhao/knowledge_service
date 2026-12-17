@@ -81,6 +81,20 @@
     return section;
   }
 
+  const verdicts=new Map([['direct','对应'],['partial','部分对应'],['unrelated','不对应'],['uncertain','需核对']]);
+  function llmReviewHint(review){
+    if(review.status==='queued'||review.status==='running')
+      return [review.status==='queued'?'LLM 复核排队中':'LLM 复核中','稍后在审核页点击「刷新列表」查看建议，也可直接人工审核。'];
+    const verdict=verdicts.get(review.verdict);
+    if(review.status!=='completed'||!verdict)
+      return ['LLM 复核不可用','候选仍待审核，请根据两侧原文进行人工审核。'];
+    const time=review.reviewed_at&&(window.DisplayTime?.format(review.reviewed_at)||review.reviewed_at);
+    return ['LLM 建议 · '+verdict,'仅供参考，请人工核对。'+(review.reason||''),
+      review.law_quote&&'法规引文　「'+review.law_quote+'」',
+      review.rule_quote&&'规则引文　「'+review.rule_quote+'」',
+      [review.model,time].filter(Boolean).join(' · ')];
+  }
+
   // These hints are for the review surface only. They never filter candidates
   // or change eligibility, selection, or the decision sent to the server.
   function reviewHints(row){
@@ -88,6 +102,10 @@
     if(row.status!=='pending'||!law||!rule)return [];
     const left=(law.text||'').replace(/\s+/g,''),right=(rule.text||'').replace(/\s+/g,'');
     const hints=[];
+    for(const side of row.unready_sources||[]){
+      const source=side==='regulation'?'法规':'规则';
+      hints.push([source+'资料未就绪','请核实原资料的入库和抽取状态，恢复后再确认关联。']);
+    }
     if(/教科书/.test(left)&&/书面协议|著作权转让/.test(right)&&!/教科书/.test(right)&&!/许可使用合同|权利转让合同/.test(left))
       hints.push(['核对条文','条文涉及教科书，规则涉及书面约定。请区分许可使用与权利转让，并核对修法前后的条号。']);
     if(/学校|幼儿园/.test(left)&&/突发事件|应急预案/.test(left)&&/未成年人.{0,12}(?:烟酒|烟、酒|售酒)/.test(right)&&!/烟酒|烟、酒|售酒/.test(left))
@@ -97,8 +115,18 @@
     if([law,rule].some(item=>/已失效|已废止|已下线|已作废|已过期/.test(item.document_title||'')||
         (item.valid_until&&Date.parse(item.valid_until)<=Date.now())))
       hints.push(['历史版本','资料有失效标记或已到期。请按规则适用时点核对，保留历史引用。']);
-    if(/指导会|座谈会|新闻发布会|工作动态|答记者问|会议纪要/.test(law.document_title||''))
+    if(/指导会|座谈会|新闻发布会|工作动态|答记者问|会议纪要|民生访谈/.test(law.document_title||''))
       hints.push(['核对材料性质','请区分会议、新闻材料和正式规定，确认具体义务的原始依据。']);
+    const title=(law.document_title||'').replace(/\s+/g,'');
+    if(/^GB\/T\d/i.test(title))
+      hints.push(['推荐性标准','请核对适用产品、业务和平台采用情况，区分标准建议和法定义务。']);
+    if(/跨境|海关总署/.test(title)&&!/跨境|保税|海关|进口|出口|境外|全球购/.test((rule.document_title||'')+right))
+      hints.push(['核对跨境场景','当前规则片段和标题未见跨境业务信息。请核对交易范围和责任主体。']);
+    if(/申请食品经营许可.{0,12}提交/.test(left)&&/食品经营许可证|预包装食品备案/.test(right))
+      hints.push(['核对许可环节','申请许可所需的材料和商家入驻时提交的证照属于不同环节。']);
+    if(/。[\s　]+第[零〇一二三四五六七八九十百千万两\d]+条(?:之[零〇一二三四五六七八九十百千万两\d]+)?\s+/.test(law.text||''))
+      hints.push(['可能跨条','此片段中出现其他条文开头。请核对具体条号及引用内容。']);
+    if(row.llm_review)hints.push(llmReviewHint(row.llm_review));
     return hints;
   }
 
@@ -111,7 +139,11 @@
     if(stale)header.append(label('来源版本已更新'));
     if(scopeReview)header.append(label(scopeReview.status==='needs_review'?'范围待复核':'范围已复核'));
     card.append(header);
-    for(const [title,detail] of hints)card.append(el('p',title+'　'+detail,'regulatory-review-hint'));
+    for(const [title,detail,...lines] of hints){
+      const hint=el('p',title+'　'+detail,'regulatory-review-hint');
+      for(const line of lines)if(line)hint.append(el('br'),el('span',line));
+      card.append(hint);
+    }
     if(row.requirement)card.append(el('p',row.requirement,'regulatory-requirement'));
     if(compact)card.append(compact==='rule'
       ?evidencePanel('法规原文',row.regulation,project,message)
@@ -151,7 +183,7 @@
           await after();
         }finally{controls.forEach(control=>{control.disabled=false;});}
       }
-      if(!stale)actions.append(button('确认关联',()=>decide({status:'confirmed'}),message,true));
+      if(!stale&&!row.unready_sources?.length)actions.append(button('确认关联',()=>decide({status:'confirmed'}),message,true));
       const reject=button('拒绝候选',()=>{
         rejection.hidden=!rejection.hidden;
         reject.setAttribute('aria-expanded',String(!rejection.hidden));
@@ -226,7 +258,7 @@
     };
     panel.append(field('全选本页可关联项',selectPage),count,confirm);
     for(const row of rows){
-      if(row.status!=='pending'||row.scope_review||!row.regulation||!row.rule||row.regulation.stale||row.rule.stale)continue;
+      if(row.status!=='pending'||row.scope_review||row.unready_sources?.length||!row.regulation||!row.rule||row.regulation.stale||row.rule.stale)continue;
       const box=el('input');box.type='checkbox';
       box.setAttribute('aria-label',['勾选关联',row.regulation.document_title,row.regulation.article_number,
         row.rule.document_title].filter(Boolean).join(' · '));
@@ -799,7 +831,7 @@
     await renderList(results,{...resultOptions,fetchPage:loadInitial});
   }
 
-  function syncPanel(project,accepts,updateCandidates){
+  function syncPanel(project,accepts,state,updateCandidates){
     const panel=el('section',undefined,'regulatory-sync');
     const message=el('p','','subtle');message.setAttribute('role','status');
     const labels={not_started:'点击后处理本次资料，生成待审核候选。',
@@ -808,6 +840,12 @@
       awaiting_request:'有新增或换版资料，需再次点击「一键发现映射候选」。',
       failed:'候选生成失败，可从断点继续。',cancelled:'候选生成已取消，可从断点继续。',interrupted:'候选生成已中断，可从断点继续。'};
     const active=new Set(['waiting_index','queued','running','retry_wait','pending']);
+    const resumable=new Set(['failed','interrupted','cancelled']);
+    const review=el('input',undefined,'regulatory-llm-review');review.type='checkbox';
+    review.checked=state.llmReviewProject===project;
+    review.onchange=()=>{state.llmReviewProject=review.checked?project:null;};
+    const choice=el('label',undefined,'regulatory-attestation');
+    choice.append(review,el('span','仅对新增和换版候选用 LLM 复核'));
     let timer,shownCandidates;
     const discover='一键发现映射候选';
     const start=el('button',discover);start.type='button';
@@ -815,16 +853,23 @@
     async function refresh(submit=false){
       window.clearTimeout?.(timer);
       if(!accepts())return;
+      const wasLocked=review.disabled;
       start.disabled=true;
+      if(submit)review.disabled=true;
       try{
-        const sync=await (submit?write(project,'/sync',{}):read(project,'/sync'));
+        const sync=await (submit?write(project,'/sync',review.checked?{llm_review:true}:{}):read(project,'/sync'));
         if(!accepts())return;
+        const frozen=active.has(sync.status)||resumable.has(sync.status);
+        if(submit||frozen)state.llmReviewProject=null;
+        review.disabled=frozen;
+        review.checked=frozen?sync.llm_review_enabled===true:state.llmReviewProject===project;
         const statusText=submit&&sync.status==='synced'?'已检查资料更新，当前映射候选已是最新。':labels[sync.status];
         const parts=[statusText||'发现状态未知'];
-        if(sync.checked_chunks!==undefined)parts.push(`累计扫描 ${sync.checked_chunks.toLocaleString('zh-CN')} 个片段，生成 ${(sync.created_candidates||0).toLocaleString('zh-CN')} 条候选。`);
+        if(sync.llm_review_enabled)parts.push(frozen?'本轮已开启 LLM 复核。':'上一轮已开启 LLM 复核。');
+        if(sync.checked_chunks!==undefined)parts.push(`累计扫描 ${sync.checked_chunks.toLocaleString('zh-CN')} 个片段，累计生成 ${(sync.created_candidates||0).toLocaleString('zh-CN')} 条候选。累计数包含历次生成记录，当前待审核数量另计。`);
         if(sync.error)parts.push(sync.error);
         message.textContent=parts.join(' ');
-        start.textContent=['failed','interrupted','cancelled'].includes(sync.status)?'继续发现映射候选':active.has(sync.status)?'发现映射候选中':discover;
+        start.textContent=resumable.has(sync.status)?'继续发现映射候选':active.has(sync.status)?'发现映射候选中':discover;
         start.disabled=active.has(sync.status);
         const count=sync.created_candidates||0;
         shownCandidates ??= count;
@@ -833,10 +878,15 @@
         if(accepts()&&(start.disabled||finished))
           timer=window.setTimeout?.(()=>refresh(),start.disabled?2500:15000);
       }catch(error){
-        if(accepts()){message.textContent='读取同步状态失败　'+error.message;start.disabled=false;}
+        if(accepts()){
+          message.textContent='读取同步状态失败　'+error.message;
+          start.disabled=false;review.disabled=wasLocked;
+        }
       }
     }
-    panel.append(el('div','映射候选'),start,message);
+    const controls=el('div','映射候选');
+    controls.append(choice);
+    panel.append(controls,start,label('仅对本次新增或换版资料产生的新候选提供建议。首次扫描不复核，不影响历史候选和人工结论。'),message);
     return {panel,refresh};
   }
 
@@ -927,7 +977,7 @@
         canDecide:true,empty:'此状态下暂无对照记录。'});
     };
     filter.onchange=mode.onchange=load;
-    const sync=window.Auth?.isAdmin?.()?syncPanel(project,accepts,async()=>{
+    const sync=window.Auth?.isAdmin?.()?syncPanel(project,accepts,state,async()=>{
       if(filter.value!=='pending')return true;
       if([...list.querySelectorAll('textarea')].some(input=>input.value.trim()))return false;
       if([...list.querySelectorAll('.regulatory-batch-row input')].some(input=>input.checked))return false;

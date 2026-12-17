@@ -3,7 +3,7 @@
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StrictBool, StringConstraints, model_validator
 
 from .audit_identity import audit_actor
 from ..models import Request as Model
@@ -28,6 +28,10 @@ class NotFound(MatchScope):
     match_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     attested: Literal[True]
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class SyncOptions(Model):
+    llm_review: StrictBool = False
 
 
 # 确认候选直接记录裁决，拒绝候选时保留拒绝理由。
@@ -82,8 +86,8 @@ def install(app, service):
         return invoke(sync.status, p)
 
     @router.post('/sync', status_code=202)
-    def start_sync(p: str):
-        job = invoke(lambda: sync.schedule(p, manual=True))
+    def start_sync(p: str, body: SyncOptions | None = None):
+        job = invoke(lambda: sync.schedule(p, manual=True, llm_review=bool(body and body.llm_review)))
         if job is not None:
             app.state.jobs.start()
         return invoke(sync.status, p)
