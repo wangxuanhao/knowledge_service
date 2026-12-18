@@ -200,7 +200,7 @@
         ...(path?{opacity:selected.has(node.id)?1:state.focus?.nodeIds.has(node.id)?1:.25,...(selected.has(node.id)?{borderColor:'#167d79',borderWidth:3}:{})}:{})}};
     });
     const links=state.styles.links.map(edge=>({...edge,lineStyle:{...edge.lineStyle,
-      ...(state.focus?{opacity:state.focus.edgeIds.has(edge.id)?.85:.06,...(state.focus.edgeIds.has(edge.id)?{color:'#1689e9',width:1.5}:{})}:{}),
+      ...(state.focus?{opacity:state.focus.edgeIds.has(edge.id)?1:.06,...(state.focus.edgeIds.has(edge.id)?{color:window.GraphAppearance?.tokens.selected??'#1689e9',width:window.GraphAppearance?.tokens.selectedEdgeWidth??3}:{})}:{}),
       ...(path?{opacity:edges.has(edge.id)?1:.12,...(edges.has(edge.id)?{color:'#167d79',width:3}:{})}:{})}}));
     state.chart.setOption({series:[{data,links,emphasis:{focus:path?'none':'adjacency'}}]});
     state.highlighted=Boolean(path||state.focus);

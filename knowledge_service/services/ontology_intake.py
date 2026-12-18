@@ -434,19 +434,25 @@ class OntologyIntake:
         return prepared if current == state else None
 
     def inventory(self, p, *, document_id=None, batch_id=None, run_id=None, offset=0, limit=100):
-        with self.repository.read_snapshot():
-            versions = self.repository.list_ontologies(p)
+        with self.repository.independent_read_view() as repository:
+            versions = repository.list_ontologies(p)
             parent = versions[-1] if versions else None
             turtle = parent['turtle'] if parent else ''
             terms = published_terms(turtle)
-            term_index = PublishedTermIndex(turtle, read_term_bindings(self.repository, p, parent['id'] if parent else None))
-            runs = self.repository.list_intake_runs(p)
+            term_index = PublishedTermIndex(turtle, read_term_bindings(repository, p, parent['id'] if parent else None))
+            runs = repository.list_intake_runs(p)
             scope = {key: value for key, value in (
                 ('document_id', document_id), ('run_id', run_id), ('batch_id', batch_id))
                 if value is not None}
-            inputs = PageReads(self.repository).discovery_inputs(p, **scope)
-            processed = _materialized_candidate_ids(inputs['materialized'])
-            candidates = [x for x in _candidates(inputs['documents'], inputs['assertions']) if x.get('kind') in KINDS]
+            reads = PageReads(repository)
+            if scope:
+                inputs = reads.discovery_inputs(p, **scope)
+                candidates = [x for x in _candidates(inputs['documents'], inputs['assertions']) if x.get('kind') in KINDS]
+                processed = _materialized_candidate_ids(inputs['materialized'])
+            else:
+                candidates, materialized = reads.discovery_directory(p, dependencies=True)
+                candidates = [x for x in candidates if x.get('kind') in KINDS]
+                processed = _materialized_candidate_ids(materialized)
             scope_note = None
             if batch_id is not None or run_id is not None:
                 # Scope precedes dependency expansion: an unrelated run cannot
@@ -454,7 +460,7 @@ class OntologyIntake:
                 candidates = [x for x in candidates
                     if x.get('document_id') == x.get('assertion_document_id')
                     and (document_id is None or x.get('document_id') == document_id)]
-                verified = PageReads(self.repository).discovery_candidate_ids(p,
+                verified = reads.discovery_candidate_ids(p,
                     [x['id'] for x in candidates], batch_id=batch_id, run_id=run_id)
                 candidates = [x for x in candidates if x['id'] in verified]
                 scope_note = ('仅展示来源可核实的当前候选；缺少完整来源记录的候选未展示。'
@@ -492,12 +498,7 @@ class OntologyIntake:
                     continue
                 if document_id and candidate.get('document_id') != document_id:
                     continue
-                suggested = term_index.match(candidate)
-                links = linked.get(candidate['id'], [])
-                items.append({**candidate, 'suggested_mapping': suggested,
-                              'linked_drafts': links, 'materialized': candidate['id'] in processed,
-                              'dependency_candidate': dependency,
-                              'required_by': sorted(set(required_by.get(candidate['id'], [])))})
+                items.append(candidate)
             items.sort(key=lambda x: (x.get('document_id') or '', x['id']))
             documents = {}
             for item in items:
@@ -506,14 +507,25 @@ class OntologyIntake:
                     'document_id': key, 'document_title': item.get('document_title') or key,
                     'total': 0, 'pending_count': 0, 'draft_count': 0, 'dependency_count': 0})
                 group['total'] += 1
-                awaiting_draft = not item['materialized'] and any(
-                    link['status'] == 'draft_created' for link in item['linked_drafts'])
+                materialized = item['id'] in processed
+                awaiting_draft = not materialized and any(
+                    link['status'] == 'draft_created' for link in linked.get(item['id'], ()))
                 group['draft_count' if awaiting_draft else 'pending_count'] += 1
-                group['dependency_count'] += int(item['materialized'])
+                group['dependency_count'] += int(materialized)
             directory = list(documents.values())
             summary = {'document_count': len(directory), **{key: sum(group[key] for group in directory)
                 for key in ('total', 'pending_count', 'draft_count', 'dependency_count')}}
-            return {'items': items[offset:offset + limit], 'total': len(items),
+            page = items[offset:offset + limit]
+            if page and not scope:
+                details = reads.discovery_inputs(p, document_ids={x['document_id'] for x in page})
+                index = {(x['document_id'], x['id']): x for x in
+                         _candidates(details['documents'], details['assertions'])}
+                page = [index[x['document_id'], x['id']] for x in page]
+            page = [{**x, 'suggested_mapping': term_index.match(x),
+                     'linked_drafts': linked.get(x['id'], []), 'materialized': x['id'] in processed,
+                     'dependency_candidate': x['kind'] == 'entity' and x['id'] in required_by,
+                     'required_by': sorted(set(required_by.get(x['id'], [])))} for x in page]
+            return {'items': page, 'total': len(items),
                     'documents': directory, 'summary': summary,
                     'offset': offset, 'limit': limit, 'published_terms': terms,
                     'expected_ontology_id': parent['id'] if parent else None,

@@ -13,9 +13,13 @@ from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rdflib import RDFS
 import argparse
+from scripts import history_isolated as isolated
 from scripts.history_joint import joint_ids, choose_definitions, used_definitions, vocabulary, confirm_joint, resolvable_classes
 from scripts.history_semantic import risk, audit_outcome, AUDIT, AUDIT_REVIEW, REVIEW_PROMPT
+from scripts.history_semantic import ReviewPins, only_relation_constraints_removed
 from scripts.history_semantic import ranked_choices, arrow_roles, review_target
+from scripts.history_semantic import REUSE_PROMPT, evidence_choices
+from knowledge_service.services.ontology_vocabulary import alternative_labels
 from scripts.history_semantic import retry_primary, retry_secondary, partition_reviews
 from scripts.history_semantic import role_choices, wrong_role
 from scripts.history_semantic import matches_reviewed_entity
@@ -33,8 +37,8 @@ from scripts.history_semantic import (
 from scripts.history_review import save, read, exclusive
 from scripts.history_reuse import collect, choose, decisions, conflicts, reconcile
 from scripts.history_reuse import source_decision, validate_actions, existing_targets
-from scripts.history_semantic import scope_budget, request_groups, approved_lineage
-from scripts.history_semantic import audit_case, isolate_failed
+from scripts.history_semantic import preflight_snapshot, scope_budget, request_groups, approved_lineage
+from scripts.history_semantic import audit_case, isolate_failed, bounded_scope_plan
 from scripts.history_semantic import MINIMUM_NEW_EDGES, publication_progress
 from scripts.history_semantic import compatible_scope, expansion_rows, needs_preflight, shrinking_batches
 from knowledge_service.domain.applicability import DIMENSIONS
@@ -58,6 +62,7 @@ pub = h.pub
 lineage_file = folder / "published.json"
 lineage = approved_lineage(p, baseline, json.loads(read(lineage_file)) if lineage_file.exists() else [])
 release = lineage[-1]
+_inherited = {}  # In-memory read aliases only. New receipts use the current version.
 
 
 def frozen():
@@ -89,6 +94,13 @@ def frozen():
         if hashlib.sha256(raw).hexdigest() != "d9a640958b764d4849d5dd44185995c88dc8a3d09a5df31d932256add4f0f08a":
             raise RuntimeError("扩展历史清单发生变化")
         scope.update(expansion_rows(json.loads(gzip.decompress(raw)), p, lineage, scope))
+    priority = isolated.priority_scope(folder, p, lineage)
+    with closing(h.repo()) as reader:
+        additional = isolated.supplement_scope(reader, p)
+    if scope.keys() & priority.keys() or additional.keys() & (scope.keys() | priority.keys()):
+        raise RuntimeError("补充队列与历史清单重复")
+    scope.update(priority)
+    scope.update(additional)
     return scope
 
 
@@ -186,6 +198,12 @@ def inventory(r, scope=None, *, legacy=False):
     guard(r)
     v = r.get_ontology(p)
     o = pub.Ontology(v["turtle"])
+    parent = None
+    if not legacy and len(lineage) > 1 and lineage[-1] == v["id"]:
+        previous = r.get_ontology(p, lineage[-2])
+        if previous and only_relation_constraints_removed(pub.Ontology(previous["turtle"]).graph, o.graph):
+            parent = lineage[-2]
+    reused = 0
     terms = {
         str(k): (
             str(o.graph.value(k, RDFS.label) or ""),
@@ -194,6 +212,17 @@ def inventory(r, scope=None, *, legacy=False):
         for k in o.relations
     }
     roles = relation_roles(o)
+    aliases = {str(k): alternative_labels(o.graph, k) for k in o.relations if o.is_active_term(k)}
+    by_roles = collections.defaultdict(set)
+    by_name = collections.defaultdict(set)
+    for iri, names in aliases.items():
+        for name in (terms[iri][0], *names):
+            if name:
+                by_name[name].add(iri)
+        left, right = roles[iri]
+        for source in left:
+            for target in right:
+                by_roles[source, target].add(iri)
     queues = list(h.queues().values())
     votes, held = collect(queues)
     if scope is None:
@@ -243,7 +272,10 @@ def inventory(r, scope=None, *, legacy=False):
     full = {}
     choices_cache = {}
     ranked_cache = {}
-    for g, x in history_rows(r, scope, pairs):
+    from itertools import chain
+    archived = {i:ends for i,ends in pairs.items() if not scope[i].get("direct")}
+    for g, x in chain(isolated.direct_rows(r, p, scope, pairs, claims),
+                      history_rows(r, scope, archived) if archived else ()):
         i = x["id"]
         d = g["doc"]
         if g["mode"] not in ("expired dated", "dated", "undated") or (
@@ -337,24 +369,12 @@ def inventory(r, scope=None, *, legacy=False):
             initial=initial,
             origin=scope[i]["reason"],
         )
-        pin = digest(
-            [
-                "direct-evidence-v2",
-                p,
-                release,
-                profile,
-                PROMPT,
-                i,
-                case,
-                initial,
-                x["document_version_id"],
-                g["current"],
-                pairs[i],
-            ]
-        )
+        pins = ReviewPins(digest, p, release, parent, [
+            profile, PROMPT, i, case, initial, x["document_version_id"], g["current"], pairs[i],
+        ])
         # Keep successful v2 reviews, including their original choice codes.
         # A retry is a new immutable request, never an edit to the old receipt.
-        old = result(pin) if not legacy else None
+        old = result(pins.current) if not legacy else None
         if not legacy and retry_primary(old, case, {}):
             hint = label
             key = (x["proposed_type"], hint, initial, x["subject_type"], x["object_type"])
@@ -362,16 +382,31 @@ def inventory(r, scope=None, *, legacy=False):
                 ranked_cache[key] = ranked_choices(dict(case, relation=hint), terms, roles)
             ranked = ranked_cache[key]
             case = dict(case, choices=ranked)
-            pin = digest(["direct-evidence-v3", pin, REVIEW_PROMPT, ranked])
+            pins.advance("direct-evidence-v3", REVIEW_PROMPT, ranked)
         if not legacy:
-            current = result(pin)
+            current = result(pins.current)
             target = audit_case(case, current)
             if not current or (target and wrong_role(case, target["relation"])):
                 options = role_choices(case, case["choices"], terms)
                 if options and options != case["choices"]:
                     case = dict(case, choices=options)
-                    pin = digest(["endpoint-roles-v1", pin, REVIEW_PROMPT, options])
-        cases[i] = (case, pin)
+                    pins.advance("endpoint-roles-v1", REVIEW_PROMPT, options)
+            # Prior receipts retain their own immutable prompt and choice codes.
+            if not result(pins.current):
+                candidates = (by_roles[x["subject_type"], x["object_type"]]
+                              | by_name[x["proposed_type"]])
+                options = evidence_choices(case, case["choices"], terms, roles, aliases, candidates)
+                case = dict(case, choices=options)
+                pins.advance("predicate-reuse-v4", REUSE_PROMPT, options)
+                # Only the current prompt format is eligible. Keep all publication
+                # checks, source binding and plan fingerprints on the new release.
+                prior = pins.inherit(_stored_result)
+                if prior:
+                    _inherited[pins.current] = prior
+                    for prompt in (AUDIT, AUDIT_REVIEW):
+                        _inherited[digest([pins.current, prompt])] = digest([prior, prompt])
+                    reused += 1
+        cases[i] = (case, pins.current)
         full[i] = (g, x, initial)
     for i in pairs.keys() - cases.keys():
         held.setdefault(i, "missing_snapshot")
@@ -395,12 +430,22 @@ def inventory(r, scope=None, *, legacy=False):
         for i in group
         if i is not None
     ]
-    order.sort(key=lambda i: (not scope[i].get("isolated"), not scope[i].get("exact")))
+    order.sort(key=lambda i: (not scope[i].get("supplement"), not scope[i].get("direct"),
+                              not scope[i].get("isolated"), not scope[i].get("exact")))
+    if parent:
+        print("unchanged model receipts", reused, "from", parent, flush=True)
     print("inventory", len(cases), collections.Counter(held.values()), flush=True)
     return v, o, cases, full, order, held
 
 
 def result(pin):
+    item = _stored_result(pin)
+    if item is None and pin in _inherited:
+        return _stored_result(_inherited[pin])
+    return item
+
+
+def _stored_result(pin):
     f = folder / "results" / (pin + ".json")
     if f.exists():
         data = json.loads(read(f))
@@ -431,7 +476,7 @@ def model(cfg, cases, ids):
         "max_tokens": min(cfg.max_tokens, 4600),
         "response_format": {"type": "json_object"},
         "messages": [
-            dict(role="system", content=REVIEW_PROMPT),
+            dict(role="system", content=REUSE_PROMPT),
             dict(role="user", content=json.dumps(items, ensure_ascii=False)),
         ],
     }
@@ -551,20 +596,14 @@ def review(limit, apply=False, *, workers=REVIEW_WORKERS, batch_size=192):
                 if eligible and settle(True, eligible=eligible):
                     raise ReleaseAdvanced
         limit -= review_page(limit, group, workers, batch_size, checkpoint, totals,
-                             len(scope), page, len(pages))
+                             len(scope), page, len(pages), live_scope=scope if apply else None)
 
 
 def review_pages(scope):
-    # Keep previously reviewed rows together. Bound the working set of evidence
-    # and entity assertions for the rest of the historical archive.
-    first = {i:g for i,g in scope.items() if not g.get("current") or g.get("isolated")}
-    remaining = sorted((i for i in scope if i not in first),
-                       key=lambda i: (not scope[i]["exact"], scope[i]["version"], i))
-    return [first] + [{i:scope[i] for i in remaining[j:j+4000]}
-                      for j in range(0, len(remaining), 4000)]
+    return isolated.pages(scope)
 
 
-def review_page(limit, scope, workers, batch_size, checkpoint, totals, queue_total, page, pages):
+def review_page(limit, scope, workers, batch_size, checkpoint, totals, queue_total, page, pages, *, live_scope=None):
     with closing(h.repo()) as r:
         profiles = h.review["ModelProfiles"](r)
         config(profiles)
@@ -574,6 +613,8 @@ def review_page(limit, scope, workers, batch_size, checkpoint, totals, queue_tot
 
         ids = [i for i in order if not edition_hold(cases[i][0], full[i][1])]
         cache = {i: result(cases[i][1]) for i in ids}
+        print("priority eligible", sum(bool(scope[i].get("direct")) for i in ids),
+              "supplements", sum(bool(scope[i].get("supplement")) for i in ids), flush=True)
         todo = [i for i in ids if not cache[i]][:limit]
         counts = collections.Counter(held.values())
         counts["edition_review"] += len(order) - len(ids)
@@ -629,6 +670,8 @@ def review_page(limit, scope, workers, batch_size, checkpoint, totals, queue_tot
                 workers=workers, batch_size=batch_size,
                 page_eligible=len(ids), minimum_edges=MINIMUM_NEW_EDGES,
                 returned=sum(decisions.values()), decisions=dict(decisions),
+                priority_returned=sum(bool(z and scope[i].get("direct")) for i,z in cache.items()),
+                supplement_returned=sum(bool(z and scope[i].get("supplement")) for i,z in cache.items()),
                 page_passed_audit=len(passed),
                 page_proposed_evidence=dict(collections.Counter(x["evidence"] for x in proposals.values())),
                 precheck=dict(counts),
@@ -639,7 +682,34 @@ def review_page(limit, scope, workers, batch_size, checkpoint, totals, queue_tot
 
         report()
 
+        def top_up():
+            # Pull a bounded slice of newly committed supplements between model
+            # batches. Their source pins and formal checks are identical to a restart.
+            nonlocal queue_total
+            if live_scope is None or paused() or limit < batch_size:
+                return
+            fresh = isolated.supplement_scope(r, p)
+            keys = [i for i in fresh if i not in live_scope][:workers*4]
+            if not keys:
+                return
+            new = {i:fresh[i] for i in keys}
+            _, _, extra, sources, ranked, reasons = inventory(r, new)
+            live_scope.update(new)
+            scope.update(new)
+            queue_total = len(live_scope)
+            counts.update(reasons.values())
+            cases.update(extra)
+            full.update(sources)
+            take = [i for i in ranked if not edition_hold(cases[i][0], full[i][1])]
+            ids.extend(take)
+            cache.update({i:result(cases[i][1]) for i in take})
+            missing = [i for i in take if not cache[i]]
+            if missing:
+                drain(missing, lambda i: bool(cache[i]), process, lambda: None,
+                      request_size=workers*4, pause=paused, backoff=lambda n: time.sleep(10*n))
+
         def finish():
+            top_up()
             checks = []
             for i, z in cache.items():
                 if not z or i in receipts:
@@ -822,7 +892,7 @@ def plan_batch(r, v, o, full, entries, held, *, in_transaction=False):
         group = list(m["table"]["load_groups"](r, dict(groups=batch)))
         if len(group) != len(batch):
             raise RuntimeError("missing_source")
-        with (nullcontext() if in_transaction else r.read_snapshot(disable_jit=True)):
+        with (nullcontext() if in_transaction else preflight_snapshot(r)):
             if not in_transaction:
                 guard(r)
             elif paused() or r.current_ontology_id(p) != v["id"]:
@@ -1111,10 +1181,37 @@ def settle(apply, *, eligible=None, one_time=False):
 
 def checked_batch(r, v, o, full, entries, held):
     """Retry read-only planning on smaller sets. Never split a write transaction."""
+    ids = [i for entry in entries.values() for i in entry["relations"]]
+    previous = folder / "screen.json"
+    if previous.exists():
+        last = json.loads(read(previous))
+        if last.get("project") == p and last.get("release") == release:
+            prior = set(last.get("ready", ()))
+            docs = {full[i][1]["document_version_id"] for i in ids if i in prior}
+            ids.sort(key=lambda i: (i not in prior, full[i][1]["document_version_id"] not in docs))
+
+    def attempt(keys):
+        chosen = set(keys)
+        subset = {k: {**e, "relations": selected} for k, e in entries.items()
+                  if (selected := {i:d for i,d in e["relations"].items() if i in chosen})}
+        reasons = {}
+        print("preflight candidates", len(keys), "of", len(ids), flush=True)
+        plan = identity_checked_batch(r, v, o, full, subset, reasons)
+        return plan, chosen, reasons
+
+    result = bounded_scope_plan(ids, attempt)
+    plan, chosen, reasons = result or (None, set(), {})
+    held.update(reasons)
+    for cid in set(ids) - chosen:
+        held[cid] = "scope_deferred"
+    return plan
+
+
+def identity_checked_batch(r, v, o, full, entries, held):
     try:
         return plan_batch(r, v, o, full, entries, held)
     except ValueError as exc:
-        if str(exc) != "identity_changed" and not str(exc).startswith("适用范围校验需要"):
+        if str(exc) != "identity_changed":
             raise
     ids = [i for entry in entries.values() for i in entry["relations"]]
 
@@ -1133,7 +1230,7 @@ def checked_batch(r, v, o, full, entries, held):
     try:
         return plan_batch(r, v, o, full, subset(keep), held)
     except ValueError as exc:
-        if str(exc) != "identity_changed" and not str(exc).startswith("适用范围校验需要"):
+        if str(exc) != "identity_changed":
             raise
         for cid in keep:
             held[cid] = "joint_conflict"
@@ -1170,6 +1267,7 @@ def recover_joint(r):
     lineage = approved_lineage(p, baseline, prior)
     save(lineage_file, prior)
     release = actual
+    _inherited.clear()
     print("joint release verified", version, prior[-1]["distinct_edges"], flush=True)
     return True
 
@@ -1300,7 +1398,10 @@ def main():
         return
     if ROOT != Path.cwd():
         raise SystemExit("请在服务仓库目录运行")
-    with exclusive(folder / "worker"):
+    # A second group of eight slots is shared with the isolated-entity job.
+    extra_slots = (exclusive(folder / "shared-extra-eight")
+                   if args.mode in ("review", "run") and args.workers > 8 else nullcontext())
+    with exclusive(folder / "worker"), extra_slots:
         if args.mode in ("run", "apply"):
             with exclusive(h.wave / "writer"), closing(h.repo()) as r:
                 recover_joint(r)

@@ -202,6 +202,69 @@ def test_timeline_proves_shape_free_facts_in_one_validation(monkeypatch):
     assert result['errors'][0]['record_id'] == 'edge'
 
 
+@pytest.mark.parametrize('overlap', [False, True])
+def test_shape_free_scope_limit_counts_only_simultaneous_values(monkeypatch, overlap):
+    from knowledge_service.domain import validation_scope as scopes
+    monkeypatch.setattr(scopes, 'MAX_SCOPE_CONTEXTS', 16384)
+    monkeypatch.setattr(scopes, 'validation_contexts',
+                        lambda rows: pytest.fail('should not enumerate the scope product'))
+    def row(key, dim, n, **dates):
+        return dict(id=key, kind='entity', type='Rule', **dates, metadata={'applicability': {
+            dim: {'mode': 'specific', 'values': [f'{key}{j}' for j in range(n)]}}})
+    rows = [row('p', 'platforms', 10), row('a', 'audiences', 36),
+            row('start', 'businesses', 45, valid_until='2026-01-01'),
+            row('end', 'businesses', 1, valid_from='2025-12-31' if overlap else '2026-01-01')]
+    if overlap:
+        with pytest.raises(ValueError, match='适用范围校验需要16560个上下文'):
+            Ontology(TTL).validate_timeline(rows)
+    else:
+        assert Ontology(TTL).validate_timeline(rows)['segments_checked'] == 2
+
+
+def test_formal_history_proof_does_not_expand_or_reject_a_large_valid_snapshot(monkeypatch):
+    from knowledge_service.domain import validation_scope as scopes
+    monkeypatch.setattr(scopes, 'MAX_SCOPE_CONTEXTS', 1)
+    rows = [dict(id=str(i), kind='entity', type='Rule', metadata={'applicability': {
+        'platforms': {'mode': 'specific', 'values': [str(i)]}}}) for i in range(3)]
+    with pytest.raises(ValueError, match='需要3个上下文'):
+        Ontology(TTL).validate_timeline(rows)
+    assert Ontology(TTL).validate_timeline(rows, historical_snapshot=True)['conforms']
+    shaped = Ontology(TTL + '@prefix sh: <http://www.w3.org/ns/shacl#> . ex:S a sh:NodeShape .')
+    with pytest.raises(ValueError, match='需要3个上下文'):
+        shaped.validate_timeline(rows, historical_snapshot=True)
+
+
+def test_timeline_scope_budget_includes_inactive_reference_and_shared_values(monkeypatch):
+    from knowledge_service.domain import validation_scope as scopes
+    monkeypatch.setattr(scopes, 'MAX_SCOPE_CONTEXTS', 1)
+    rows = [dict(id='r', kind='entity', valid_from=None, valid_until='1'),
+            dict(id='m', kind='entity', valid_from='1', valid_until=None),
+            dict(id='e', kind='relation', subject_id='r', object_id='m', valid_from='1', valid_until='2')]
+    normalized = {row['id']:{d:{'values': [row['id']] if d == 'platforms' else []}
+                            for d in scopes.DIMENSIONS} for row in rows}
+    normalized['e'] = normalized['m']
+    scopes.check_timeline_budget(rows, normalized, set(), ['0','1','2'])
+    with pytest.raises(ValueError, match='需要2个上下文'):
+        scopes.check_timeline_budget(rows, normalized, {'r'}, ['0','1','2'])
+
+
+@pytest.mark.parametrize('rebuild', [False, True])
+def test_replay_removing_named_relation_constraints_with_unrelated_retired_term(monkeypatch, rebuild):
+    from knowledge_service.services import ontology_operations as ops
+    from rdflib import RDFS
+    replay = ops._TurtleOperationReplay(TTL + 'ex:Old a owl:Class ; owl:deprecated true .', rebuild=rebuild)
+    monkeypatch.setattr(ops, 'apply_operations', lambda *_: pytest.fail('should not reparse the graph'))
+    iri = 'https://example.org/'
+    for part, cls in [('domain','Rule'), ('range','Actor')]:
+        op = dict(action='remove_'+part, target_iri=iri+'appliesTo', before={'value':iri+cls})
+        replay.apply(op)
+        with pytest.raises(ValueError, match='before'):
+            replay.apply(op)
+    replay.finish()
+    assert not list(replay.ontology.graph.objects(URIRef(iri+'appliesTo'), RDFS.domain))
+    assert not list(replay.ontology.graph.objects(URIRef(iri+'appliesTo'), RDFS.range))
+
+
 def test_default_extraction_ontology_does_not_require_relations_from_every_mention():
     turtle=(Path(__file__).resolve().parents[2]/'knowledge_service'/'resources'/'default_ontology.ttl').read_text(encoding='utf-8')
     ontology=Ontology(turtle)

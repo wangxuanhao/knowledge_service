@@ -21,10 +21,14 @@
         columns = candidate;
       }
     }
+    // A balanced grid keeps the busiest type near the middle, leaving
+    // short routes to the other types and a fixed place for the directory.
+    if(count===9)columns=3;
     const rows = Math.ceil(count / columns);
     const stepX = 2 * width / columns;
     const stepY = 2 * height / rows;
-    return types.map((type, i) => {
+    return types.map((type, rank) => {
+      const i=count===9?[4,3,5,1,7,0,2,6,8][rank]:rank;
       const row = Math.floor(i / columns);
       const usedColumns = Math.min(columns, count - row * columns);
       return {
@@ -72,6 +76,30 @@
       this.sourceTypes = source.types.keys();
       this.syncedTypeCount = 0;
       this.positions = new WeakMap();
+      this.links = new WeakMap();
+    }
+
+    // A single undirected overview line represents all links between two
+    // displayed areas. Preserve individual directed edges in the source.
+    connections(dataset) {
+      let state = this.links.get(dataset);
+      if (!state) {
+        const areas = [...this.main.values(), this.overflow];
+        const slots = new Map(areas.map((area, i) => [area.type, i]));
+        state = {areas, slots, pairs: new Map(), scanned: 0};
+        this.links.set(dataset, state);
+      }
+      const {areas, slots, pairs} = state;
+      const slot = id => slots.get(String(dataset.records[dataset.nodeIndex.get(id)].type || '')) ?? areas.length - 1;
+      for (; state.scanned < dataset.edgeCount; state.scanned++) {
+        const edge = dataset.edges[state.scanned];
+        const a = slot(edge.subject_id), b = slot(edge.object_id);
+        if (a === b) continue;
+        const key = Math.min(a,b) * areas.length + Math.max(a,b);
+        if (!pairs.has(key)) pairs.set(key, {from: areas[a], to: areas[b], count: 0});
+        pairs.get(key).count++;
+      }
+      return [...pairs.values()];
     }
 
     assignSubregion(type) {
@@ -125,6 +153,20 @@
       if (!count) return null;
       this.syncTypes();
       return {...(this.main.get(type) || this.subregions.get(type)), count, typeCount: 1};
+    }
+
+    directory({label,query='',more=false,page=0,size=12}) {
+      const needle=query.trim().toLowerCase(),rows=[];
+      for(const [type,bucket] of this.source.types){
+        if(more&&this.main.has(type))continue;
+        const name=label(type);
+        if(needle&&!name.toLowerCase().includes(needle)&&!type.toLowerCase().includes(needle))continue;
+        rows.push({type,name,count:bucket.nodes.length});
+      }
+      rows.sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name,'zh-CN'));
+      const pages=Math.max(1,Math.ceil(rows.length/size));
+      page=Math.max(0,Math.min(page,pages-1));
+      return {items:rows.slice(page*size,(page+1)*size),page,pages,total:rows.length};
     }
 
     positionsFor(dataset) {

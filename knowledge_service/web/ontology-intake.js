@@ -338,7 +338,7 @@
       const route=path==='/add-selection'?path+'?view=receipt':path;
       return bounded(api('/api/projects/'+encodeURIComponent(project)+'/ontology-discovery'+route,body,method),
         method==='GET'||path==='/selection-preview'?'读取或预览超时，请重试；尚未确认保存。':'请求超时；确认动作可能已完成，请用原请求重试核对。',
-        path==='/selection-preview'?90000:path.startsWith('/term-groups?')?60000:25000);
+        path==='/selection-preview'?90000:path.startsWith('/term-groups?')||path.startsWith('/candidates?')?180000:25000);
     }
     const run=action=>{const serial=openSerial;return Promise.resolve().then(action).catch(error=>{if(serial!==openSerial||!controller.state.open)return;if(!controller.state.error)controller.state.error=error.message;render();});};
     let storage;try{storage=root.sessionStorage;}catch{storage=null;}

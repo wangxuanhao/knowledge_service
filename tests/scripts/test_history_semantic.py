@@ -81,6 +81,19 @@ class SemanticTests(unittest.TestCase):
         self.assertFalse(audit_outcome(dict(case,quote="平台不得对普通防护口罩进行抽检。"),
                                      dict(item,predicate="不得对普通防护口罩进行抽检"))["ok"])
 
+    def test_recall_surfaces_alias_and_exact_predicate_without_binding_by_name(self):
+        from scripts.history_semantic import evidence_choices
+        case = dict(subject_type='平台', object_type='店铺', original='处罚', initial='old',
+                    quote='平台有权暂停店铺服务。')
+        terms = {'a':('限制经营','平台对店铺限制经营'), 'b':('暂停店铺服务','可暂停店铺服务'),
+                 'c':('暂停店铺服务','反向角色'), 'old':('处罚','旧建议')}
+        roles = {'a':({'平台'},{'店铺'}), 'b':({'平台'},{'店铺'}), 'c':({'店铺'},{'平台'})}
+        previous = {'A':dict(iri='old',label='处罚',definition='旧建议')}
+        choices = evidence_choices(case, previous, terms, roles, {'a':['处罚']}, ['a','b','c'])
+        self.assertEqual({x['iri'] for x in choices.values()}, {'a','b','old'})
+        self.assertEqual(previous['A']['iri'], 'old')
+        self.assertEqual(len(previous), 1)
+
     def test_shortlist_uses_directed_types_and_keeps_previous_choice(self):
         from scripts.history_semantic import ranked_choices
         terms = {"a":("材料提交","向平台提交材料"), "b":("提交资质","接收方向商家提供资质"),

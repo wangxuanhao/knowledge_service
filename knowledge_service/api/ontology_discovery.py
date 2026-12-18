@@ -111,8 +111,8 @@ def install(app, service):
     # 读取发现工作台的总览，包括候选状态数量、质量提示、当前正式本体以及最近一次接收结果。
     # 汇总来自一次独立读取，帮助用户判断当前是否有待核对的资料或已进入草案的候选。
     @router.get('')
-    def overview(p:str):
-        return workflow.overview(p)
+    def overview(p:str, compact:bool=False):
+        return workflow.overview(p, compact=compact)
 
     @router.get('/term-groups')
     def term_groups(p: str, state: Literal['published', 'review'] | None = None,

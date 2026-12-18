@@ -1102,7 +1102,7 @@ class OntologyDrafts(
         formal = [row for row in self.repository.current_records(project_id, kinds=kinds)
                   if row.get('kind') in kinds]
         if formal:
-            result = ontology.validate_timeline(formal)
+            result = ontology.validate_timeline(formal, historical_snapshot=True)
             if not result.get('conforms'):
                 return len(formal), result.get('errors') or []
         # A concurrent change between the two reads prevents caching the result.

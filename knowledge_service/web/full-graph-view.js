@@ -9,6 +9,7 @@
     section.innerHTML=`<div class="full-graph-controls full-graph-toolbar">
       <div class="full-graph-view-tools" role="group" aria-label="图谱视图"><button type="button" data-fg="zoom-out" aria-label="缩小图谱" title="缩小图谱">−</button><button type="button" data-fg="zoom-in" aria-label="放大图谱" title="放大图谱">＋</button><button type="button" data-fg="reset">适应画布</button></div>
       <div class="full-graph-locate"><input type="search" data-fg="query" aria-label="在已加载图中定位实体、关系或类型分区" placeholder="实体、关系或类型"><button type="button" data-fg="locate">定位</button></div>
+      <span class="fg-navigation-hint" data-fg="hint" hidden>点类型查看实体，点实体看直连，拖动画布平移</span>
       <details class="full-graph-options">
         <summary class="graph-tool-button">图谱设置</summary>
         <div class="full-graph-settings-panel">
@@ -16,6 +17,7 @@
           <label class="full-graph-tone">画布主题<select data-fg="tone"><option value="light">浅色</option><option value="dark">深色</option></select></label>
           <label class="full-graph-tone">画布布局<select data-fg="layout"><option value="regions">按类型分区</option><option value="original">原始布局</option></select></label>
           <label class="check"><input type="checkbox" data-fg="edges" checked>显示关系线</label>
+          <label class="check"><input type="checkbox" data-fg="smart" checked>大图按分区合并连线，选中后显示直连</label>
           <label class="check"><input type="checkbox" data-fg="labels" checked>显示实体名称</label>
           <div class="full-graph-controls"><button type="button" data-fg="reflow" disabled>重新分区</button></div>
         </div>
@@ -52,11 +54,62 @@
     const updateReflowControl=()=>{reflowButton.disabled=layoutSelect.value!=='regions'||!renderer?.dataset.nodeCount;};
     layoutSelect.addEventListener('change',()=>{
       renderer?.setLayoutMode(layoutSelect.value);
+      showNavigation();
       updateReflowControl();
     });
     const typeList=section.querySelector('.full-graph-type-controls'),typeButtons=new Map(),typePageSize=40;
     let typePage=0;
     const typeLabel=type=>type?String((typeof labelOf==='function'?labelOf(type):null)||type.split(/[\/#]/).pop()||type):'未知类型';
+    const directoryButton=document.createElement('button');
+    directoryButton.type='button';directoryButton.textContent='类型目录';
+    directoryButton.setAttribute('aria-haspopup','dialog');
+    directoryButton.addEventListener('click',()=>openDirectory(false));
+    let directory=null;
+    function openDirectory(more){
+      const layout=renderer?.activeRegions;
+      if(!layout||directory||renderer.typeFilter!=null)return;
+      const dialog=document.createElement('dialog');
+      dialog.className='fg-directory';dialog.setAttribute('aria-label','类型目录');
+      dialog.innerHTML=`<header><strong>类型目录</strong><button type="button" class="secondary" aria-label="关闭类型目录">×</button></header>
+        <input type="search" autofocus aria-label="搜索类型名称或 ID" placeholder="搜索类型名称或 ID">
+        <div class="fg-directory-options"><label><input type="checkbox"> 仅看总览中未单列的类型</label><span aria-live="polite"></span></div>
+        <div class="fg-directory-items"></div>
+        <footer><button type="button" class="secondary">上一页</button><span></span><button type="button" class="secondary">下一页</button></footer>`;
+      const search=dialog.querySelector('input[type=search]'),other=dialog.querySelector('input[type=checkbox]');
+      const list=dialog.querySelector('.fg-directory-items'),[prev,next]=dialog.querySelectorAll('footer button');
+      other.checked=more;
+      let page=0;
+      function render(){
+        const result=layout.directory({label:typeLabel,query:search.value,more:other.checked,page});
+        page=result.page;prev.disabled=!page;next.disabled=page+1>=result.pages;
+        dialog.querySelector('.fg-directory-options span').textContent=result.total.toLocaleString()+' 类';
+        dialog.querySelector('footer span').textContent=(page+1)+' / '+result.pages;
+        dialog.querySelector('footer').hidden=result.pages===1;
+        list.replaceChildren();list.scrollTop=0;
+        if(!result.total)list.textContent='未找到匹配类型，可更换关键词或查看全部类型。';
+        for(const {type,name,count} of result.items){
+          const button=document.createElement('button');button.type='button';button.className='secondary';button.title=type||name;
+          const title=document.createElement('span'),amount=document.createElement('small');
+          title.textContent=name;amount.textContent=count.toLocaleString()+' 个实体';
+          button.style.setProperty('--fg-type-color',window.GraphAppearance?.colorFor({type})||'#0e7c7b');
+          button.append(title,amount);list.append(button);
+          button.addEventListener('click',()=>{
+            if(renderer.activeRegions!==layout||!renderer.focusTypeRegion(type))return;
+            dialog.close();bindExplorer(null);message('已定位类型分区 · '+name+' · 点击实体查看直连关系');
+          });
+        }
+      }
+      directory={dialog,layout,render};
+      dialog.querySelector('header button').onclick=()=>dialog.close();
+      dialog.addEventListener('close',()=>{dialog.remove();directory=null;},{once:true});
+      search.oninput=other.onchange=()=>{page=0;render();};
+      prev.onclick=()=>{page--;render();};next.onclick=()=>{page++;render();};
+      document.body.append(dialog);render();dialog.showModal();
+    }
+    function showNavigation(){
+      control('hint').hidden=!renderer?.smartScene;
+      directoryButton.hidden=!renderer?.smartScene||renderer.typeFilter!=null;
+    }
     function renderTypes(data=renderer?.dataset,selected=renderer?.typeFilter??null){
       const types=data?.types,total=types?.size||0,loaded=data?.records.length||0;
       typePage=Math.min(typePage,Math.max(0,Math.ceil(total/typePageSize)-1));
@@ -84,6 +137,12 @@
         description:section.querySelector('.full-graph-type-heading'),pagination:section.querySelector('.full-graph-type-pagination'),
         total,selectedLabel:selected===null?'':typeLabel(selected)
       });
+      if(!directoryButton.parentElement)section.querySelector('.full-graph-type-row').append(directoryButton);
+      showNavigation();
+      if(directory){
+        if(!data||directory.layout!==renderer?.activeRegions)directory.dialog.close();
+        else if(lastProgress?.stage!=='loading')directory.render();
+      }
     }
     typeList.addEventListener('click',event=>{
       const button=event.target.closest('[data-fg-type]');if(!button||!renderer)return;
@@ -100,8 +159,9 @@
     };
     const select=record=>{
       if(loadedProject!==project())return null;
+      if(renderer?.smartScene)bindExplorer(record);
       if(window.NeighborhoodSearch?.pickFromGraph(record,fixed))return null;
-      bindExplorer(record);
+      if(!renderer?.smartScene)bindExplorer(record);
       return Promise.resolve(window.inspectKnowledgeRecord?.(record,{scope:fixed,qualify:record.kind==='entity'?'entity':'record'})).catch(error=>{if(error.name!=='AbortError')message(error.message,true);});
     };
     function bindExplorer(selected){
@@ -142,6 +202,7 @@
       if(pathTools){pathTools.hidden=mode==='full';document.querySelector('.search-graph-workspace .inspector-rail')?.classList.toggle('is-path-open',mode==='local'&&pathTools.open);}
       for(const button of modes.querySelectorAll('[data-fg-mode]'))button.setAttribute('aria-pressed',String(button.dataset.fgMode===mode));
       if(mode==='local'){
+        directory?.dialog.close();
         if(loader&&loader.state!=='complete'){stop();message('加载已取消，当前图不完整；可重新开始。');}
         if(window.GraphWorkbench?.reveal)window.GraphWorkbench.reveal();else window.wb?.chart?.resize();window.refreshLocalGraphExplorer?.();
         window.GraphWorkspaceLayout?.setState('partial',{message:'局部图谱 · '+(document.getElementById('graph-summary')?.textContent||'选择实体后展开邻域。')});
@@ -177,8 +238,8 @@
       const epoch=run,selected=options.projectId||project();if(!selected){message('请先选择项目。',true);return;}
       try{
         if(!renderer)renderer=new window.FullGraph.Renderer(host,{
-          canvasTone:toneSelect.value,layoutMode:layoutSelect.value,regionTypeLabel:typeLabel,
-          onSelect:select,onError:text=>message(text,true),
+          canvasTone:toneSelect.value,layoutMode:layoutSelect.value,regionTypeLabel:typeLabel,smartEdges:control('smart').checked,
+          onSelect:select,onDirectory:openDirectory,onError:text=>message(text,true),
           onHover:row=>window.EntityAttributePanel?.hoverHtml(row,{projectId:loadedProject||project(),scope:fixed||scope()})
         });
         // Explicit global navigation stages its first validated batch while the
@@ -299,6 +360,9 @@
     });
     control('query').addEventListener('keydown',event=>{if(event.key==='Enter')locate();});
     control('edges').addEventListener('change',event=>{if(renderer){renderer.showEdges=event.target.checked;renderer.requestDraw();}});
+    control('smart').addEventListener('change',event=>{
+      renderer?.setSmartEdges(event.target.checked);showNavigation();
+    });
     control('labels')?.addEventListener('change',event=>{if(renderer){renderer.showLabels=event.target.checked;renderer.requestDraw();}});
     const invalidate=()=>{
       emptyNotice.hidden=true;targetNotice.hidden=true;

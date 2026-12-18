@@ -195,7 +195,7 @@ test('publication reconciles modeling and graph terms with one fresh ontology re
   let graphSync;
   const context={document:{getElementById:()=>null,addEventListener(name,handler){listeners[name]=handler;},
     dispatchEvent(event){if(event.type==='ontology-model:published')graphSync=listeners[event.type](event);}},
-    api:async url=>{calls.push(url);return url==='/ontology'?formal.promise:url==='/ontology-drafts'?{items:[]}:{};},
+    api:async url=>{calls.push(url);return url==='/ontology'?formal.promise:url==='/ontology-drafts?status=pending'?{items:[{id:'other',status:'pending'}]}:{};},
     endpoint:suffix=>suffix,window:{clearGraphWorkspace(){}},ui:{request:0,options:[],ontology:null},ontologyLoadGeneration:0,
     options:async()=>{},discoverMetadata:async()=>{},resetTimeline(){},autoLoadGraph(){},status(){},console,
     versionLabel:value=>`v${value}`,fmtTime:()=>''};
@@ -217,6 +217,7 @@ test('publication reconciles modeling and graph terms with one fresh ontology re
     await Promise.all([syncing,graphSync]);
   }
   assert.equal(model.S.publication.refreshState,'complete');
+  assert.equal(model.S.draftChoices[0].id,'other');
   assert.equal(model.S.summary.classes[0].id,'type');
   assert.equal(context.ui.ontology.id,'saved');
   assert.equal(vm.runInContext("labelOf('type')",context),'New label');

@@ -424,6 +424,52 @@ def test_full_graph_all_types_button_fits_large_counts(overview_page):
     assert errors == []
 
 
+def test_type_directory_finds_late_types_without_filtering_cross_type_links(overview_page):
+    page, errors, _, state = overview_page
+    _loaded(page)
+    state.update(
+        nodes=[dict(id=f'n{i}', kind='entity', type=f'类别{i:03}', text=f'实体{i}', version=1)
+               for i in range(401)],
+        edges=[dict(id=f'edge-{i}', kind='relation', type='knows', subject_id=f'n{i}',
+                    object_id=f'n{i + 1}', version=1) for i in range(400)],
+        entity_count=401, relation_count=400,
+    )
+    _restart(page)
+    page.wait_for_function("() => FullGraphView.loader?.state === 'paused'")
+    page.locator('[data-fg="auto"]').click()
+    _loaded(page)
+    page.wait_for_function("() => FullGraphView.renderer.labelTargets?.length === 9")
+    overview = page.locator('.fg-gl')
+    main, more = page.evaluate("""() => {
+        const targets=FullGraphView.renderer.labelTargets;
+        return [targets[0],targets.find(t=>t.area.type===null)].map(t=>({x:(t.left+t.right)/2,y:(t.top+t.bottom)/2}));
+    }""")
+    overview.hover(position=main)
+    page.wait_for_function("() => FullGraphView.renderer.hoverType !== undefined")
+    overview.click(position=more)
+    dialog = page.get_by_role('dialog', name='类型目录')
+    dialog.wait_for()
+    items = dialog.locator('.fg-directory-items button')
+    assert items.count() == 12
+    dialog.get_by_text('下一页').click()
+    assert dialog.locator('footer span').inner_text().startswith('2 /')
+    dialog.get_by_role('searchbox').fill('类别400')
+    assert items.count() == 1
+    items.first.click()
+    dialog.wait_for(state='hidden')
+    assert page.evaluate("""() => {
+        const r=FullGraphView.renderer, area=r.activeRegions.areaForType('类别400');
+        return r.typeFilter===null && r.displayDataset.edgeCount===400 && !r.groupOverview &&
+          r.camera.x===area.x && r.camera.y===area.y;
+    }""")
+    page.locator('[data-fg="reset"]').click()
+    page.get_by_role('button', name='类型目录', exact=True).click()
+    assert dialog.locator('.fg-directory-options span').inner_text() == '401 类'
+    page.keyboard.press('Escape')
+    dialog.wait_for(state='hidden')
+    assert errors == []
+
+
 def test_full_graph_regions_stay_in_place_while_dense_batches_continue(overview_page):
     page, errors, _, state = overview_page
     _loaded(page)

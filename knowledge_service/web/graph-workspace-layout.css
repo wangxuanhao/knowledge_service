@@ -132,7 +132,7 @@ body main #tab-search #graph-workspace-surface.is-graph-fullscreen-workspace #gr
 }
 @media(max-width:580px){
  body main #tab-search #graph-workspace-state{padding:6px 10px}
- body main #tab-search #graph-workspace-surface:has(>#graph-stage)[data-panel="results"],body main #tab-search #graph-workspace-surface:has(>#graph-stage)[data-panel="detail"]{grid-template-rows:minmax(0,1fr) minmax(150px,28%)}
+ body main #tab-search #graph-workspace-surface:has(>#graph-stage)[data-panel="results"],body main #tab-search #graph-workspace-surface:has(>#graph-stage)[data-panel="detail"]{grid-template-rows:minmax(0,1fr) minmax(132px,25%)}
  body:has(#tab-search:not(.hidden)){display:flex;flex-direction:column}
  body:has(#tab-search:not(.hidden))>main{flex:1 1 0;min-height:0;height:auto}
  body main #tab-search #graph-workspace-header{gap:6px;min-height:0;padding:4px 0}

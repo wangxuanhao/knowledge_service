@@ -16,6 +16,7 @@ function fixture(options = {}) {
   if(options.navigation)window.KnowledgeNavigation={open:options.navigation};
   window.OntologyWorkspace={mount(){},render(){},close(){},open:tab=>workspaceCalls.push(tab)};
   const api = async (url, body, method = 'POST', deadline) => {
+    if(url.endsWith('/ontology-discovery?compact=true'))options.captureOverviewDeadline?.(deadline);
     if(deadline && options.gateTimers)return window.RequestDeadline.run(signal=>{options.captureSignal?.(url,signal);return api(url,body,method);},deadline);
     calls.push({ url, method, body });
     if(options.readinessError && url.includes('/publish-readiness'))throw options.readinessError;
@@ -23,6 +24,7 @@ function fixture(options = {}) {
     if(url.endsWith('/review-plan')){if(options.waitForPlan)await options.waitForPlan;if(options.failPlan)throw Error('unavailable');return options.reviewPlan||{revision:2,items:[]};}
     if (options.manualDraft && method === 'POST' && url === '/p/ontology-drafts') return {id:'manual',status:'pending',revision:1};
     if (url === '/p/ontology-drafts/manual') return {id:'manual',status:'pending',revision:1,ontology:summary('manual')};
+    url = url.replace('?status=pending','');
     if (options.waitForDraftList && url.endsWith('/ontology-drafts') && method === 'GET') await options.waitForDraftList;
     if (options.waitForGeneration && url.endsWith('/ontology-discovery/drafts')) await options.waitForGeneration;
     if (options.waitForFinalization && url.endsWith('/finalize')) await options.waitForFinalization;
@@ -43,6 +45,7 @@ function fixture(options = {}) {
       : { id: 'new', unified_draft_id: 'new', result_kind: 'draft' };
     if (url === '/p/ontology-discovery/runs/mapped/finalize') return { materialized_count: 3, skipped_candidates: [] };
     if (url === '/p/ontology') return { id: 'published', summary: summary('published') };
+    if (url === '/p/ontology-discovery' && options.waitForOverview) await options.waitForOverview;
     if (url === '/p/ontology-discovery') return options.discovery || { published: true, latest_run: options.mappingOnly
       ? { id: 'mapped', status: 'ready_to_finalize', result_kind: 'mapping_only' }
       : { unified_draft_id: 'new', status: 'draft_created' } };
@@ -92,6 +95,24 @@ test('candidate tasks precede both catalogs outside the closed hierarchy in ever
   f.taskButtons.get('om-view-draft-work').click();
   assert.deepEqual(f.workspaceCalls,['facts']);
   assert.equal(f.calls.length,0,'viewing candidate/draft work never writes or selects a draft');
+});
+
+test('a slow candidate overview does not block opening the graph or current draft', async () => {
+  let finish;
+  const waitForOverview = new Promise(resolve => {finish = resolve;});
+  let deadline;
+  const f=fixture({withRoot:true,withSidebar:true,waitForOverview,captureOverviewDeadline:d=>{deadline=d;},
+    discovery:{published:true,candidate_status_counts:{pending:17,included_in_draft:0}}});
+  const reading=f.model.refresh();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(deadline.timeoutMs >= 120000);
+  assert.equal(f.model.S.loading,false);
+  assert.equal(f.model.S.draft.id,'new');
+  assert.match(f.tasks.innerHTML,/查看草案与关联知识/);
+  assert.match(f.tasks.innerHTML,/按资料处理/);
+  assert.doesNotMatch(f.tasks.innerHTML,/暂无待核对候选/);
+  finish();await reading;await new Promise(resolve=>setImmediate(resolve));
+  assert.match(f.tasks.innerHTML,/17 条候选/);
 });
 
 test('permanent candidate tasks distinguish loading, failed reads, unknown counts and empty work', () => {

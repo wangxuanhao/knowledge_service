@@ -58,7 +58,8 @@ def test_term_groups_bind_published_aliases_without_merging_source_facts(monkeyp
     ]
     inputs = {'documents': [], 'assertions': [], 'materialized': []}
     monkeypatch.setattr(module, '_candidates', lambda *_: candidates)
-    monkeypatch.setattr(module, 'PageReads', lambda _: SimpleNamespace(discovery_inputs=lambda _: inputs))
+    monkeypatch.setattr(module, 'PageReads', lambda _: SimpleNamespace(
+        discovery_inputs=lambda _, **kw: inputs, discovery_directory=lambda _: (candidates, [])))
     repo = SimpleNamespace(independent_read_view=lambda: nullcontext(repo),
         list_ontologies=lambda _: [{'id': 'published', 'turtle': turtle}],
         get_artifact=lambda *_: {'project_id': 'project', 'ontology_id': 'published', 'bindings': {}},
@@ -115,13 +116,20 @@ def test_inventory_directory_counts_full_eligible_scope_before_pagination(monkey
     ]
     inputs = {'documents': [], 'assertions': [], 'materialized': [{'metadata': {'discovery_candidate_ids': ['b', 'done']}}]}
     monkeypatch.setattr(module, '_candidates', lambda *_: candidates)
-    monkeypatch.setattr(module, 'PageReads', lambda _: SimpleNamespace(discovery_inputs=lambda _: inputs))
-    repo = SimpleNamespace(read_snapshot=nullcontext, list_ontologies=lambda _: [], list_intake_runs=lambda _: [
+    pages = []
+    def details(_, **kw):
+        pages.append(kw)
+        return inputs
+    monkeypatch.setattr(module, 'PageReads', lambda _: SimpleNamespace(discovery_inputs=details,
+        discovery_directory=lambda _, **kw: (candidates, inputs['materialized'])))
+    repo = SimpleNamespace(independent_read_view=lambda: nullcontext(repo), list_ontologies=lambda _: [], list_intake_runs=lambda _: [
         {'id': 'run', 'status': 'draft_created', 'unified_draft_id': 'draft-id', 'candidate_snapshot': [{'id': 'draft'}, {'id': 'b'}]},
     ])
     intake = object.__new__(OntologyIntake)
     intake.repository = repo
     result = intake.inventory('project', offset=1, limit=1)
+    assert pages == [{'document_ids': {'two'}}]
+    assert result['items'][0]['id'] == 'b' and result['items'][0]['required_by'] == ['c']
     assert len(result['items']) == 1 and result['total'] == 4
     assert result['documents'] == [
         {'document_id': 'one', 'document_title': '资料一', 'total': 1, 'pending_count': 1, 'draft_count': 0, 'dependency_count': 0},

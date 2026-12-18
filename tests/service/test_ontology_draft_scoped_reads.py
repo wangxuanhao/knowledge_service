@@ -193,7 +193,8 @@ class ScopedDraftReadTests(unittest.TestCase):
             counts['quality'] += 1
             return {'passed': True, 'issues': []}
 
-        def timeline(rows):
+        def timeline(rows, *, historical_snapshot=False):
+            self.assertIs(historical_snapshot, True)
             counts['timeline'] += 1
             self.assertEqual(rows, records)
             return {'conforms': True, 'errors': []}

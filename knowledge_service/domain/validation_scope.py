@@ -1,11 +1,57 @@
 """Finite applicability contexts for ontology checks; unknown is conservative."""
 # 将适用性转换为有限的本体验证上下文。未知范围保留保守判断，以免跳过可能受影响的记录。
+from collections import Counter, defaultdict
 from itertools import product
+from math import prod
 
 from .applicability import DIMENSIONS,normalize_applicability
 
 
 MAX_SCOPE_CONTEXTS=256
+
+
+def check_context_count(count):
+    if count > MAX_SCOPE_CONTEXTS:
+        raise ValueError(f'适用范围校验需要{count}个上下文，超过有界上限{MAX_SCOPE_CONTEXTS}；请缩小本体/实体融合批次')
+
+
+def check_timeline_budget(rows, scopes, reference_ids, instants):
+    """Count concurrent scope values without materializing any contexts.
+
+    Only called after the shape-free row/endpoint proof. Reference entities
+    contribute during both their own lifetime and every incident fact's life.
+    """
+    events = defaultdict(list)
+    active = {d: Counter() for d in DIMENSIONS}
+
+    def change(scope, delta):
+        for dimension, counter in active.items():
+            for value in scope[dimension]['values']:
+                counter[value] += delta
+                if not counter[value]:
+                    del counter[value]
+
+    for row in rows:
+        start, end = row['valid_from'], row['valid_until']
+        if start and end and start >= end:
+            continue
+        members = [row['id']]
+        if row['kind'] != 'entity':
+            for field in ('subject_id', 'object_id') if row['kind'] == 'relation' else ('subject_id',):
+                if row.get(field) in reference_ids:
+                    members.append(row[field])
+        for identifier in members:
+            scope = scopes[identifier]
+            if start:
+                events[start].append((scope, 1))
+            else:
+                change(scope, 1)
+            if end:
+                events[end].append((scope, -1))
+    for instant in sorted(instants):
+        for scope, delta in events.get(instant, ()):
+            change(scope, delta)
+        check_context_count(prod(max(1, len(values)) for values in active.values()))
 
 
 def validation_contexts(records):
@@ -20,8 +66,7 @@ def validation_contexts(records):
     for dimension in DIMENSIONS:
         values=sorted({value for scope in normalized.values() for value in scope[dimension]['values']})
         choices.append(values or [None]);count*=len(values) or 1
-    if count>MAX_SCOPE_CONTEXTS:
-        raise ValueError(f'适用范围校验需要{count}个上下文，超过有界上限{MAX_SCOPE_CONTEXTS}；请缩小本体/实体融合批次')
+    check_context_count(count)
     incident=set()
     for row in records:
         if row['kind'] in {'attribute','relation'}:

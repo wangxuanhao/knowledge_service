@@ -323,7 +323,97 @@ test('overview arrowhead uses the relation color and ends beside the object with
   const [x,y]=renderer.camera.worldToScreen(...renderer.dataset.positions.slice(0,2),renderer.width,renderer.height);
   const tipGap=Math.hypot(points[0][0]-x,points[0][1]-y)-renderer.nodeScreenSize(0)/2;
   assert.ok(tipGap>=0&&tipGap<=3,`arrow tip gap: ${tipGap}`);
-  assert.equal(renderer.labelContext.fillStyle,'#819db4');
+  assert.equal(renderer.labelContext.fillStyle,load(true).appearance.tokens.edge);
+});
+
+test('overlapping curves soften as the graph grows and recede further on selection',()=>{
+  const {renderer:r,draws}=bufferScene();
+  r.dataset.addNodes([{id:'a'},{id:'b'}],new Float32Array([-.5,0,.5,0]));
+  r.dataset.addEdges(Array.from({length:2000},(_,i)=>({id:'e'+i,subject_id:'a',object_id:'b'})));
+  r.sync();
+  const opacity=()=>draws.findLast(row=>row.program===r.strokeProgram&&row.count===12000).color[3];
+  r.draw();const normal=opacity();
+  assert.ok(normal>=.3&&normal<.55);
+  r.selected=0;r.draw();assert.ok(opacity()<normal/2);
+});
+
+test('dense navigation pans past unselected dots, drills into types and keeps a raw-edge option',()=>{
+  const {renderer:r}=denseScene();
+  r.layoutMode='regions';r.regionLayout={fitBounds:{x:0,y:0,rx:1,ry:1}};
+  r.smartEdges=true;
+  assert.equal(r.groupOverview,true);
+  assert.equal(r.dragTarget(8),-1);
+  r.selected=8;assert.equal(r.dragTarget(8),8);
+  assert.equal(r.dragTarget(2),-1);
+  r.selected=-1;r.camera.scale=5;assert.equal(r.groupOverview,false);
+  assert.equal(r.backgroundEdges,false);
+  r.smartEdges=false;assert.equal(r.backgroundEdges,true);
+  r.camera.scale=1;assert.equal(r.groupOverview,false);
+});
+
+test('selecting a dense relation keeps both ends clickable above faded background dots',()=>{
+  const {renderer:r,drawn}=labelScene(220),d=r.dataset;
+  Object.assign(r,{smartEdges:true,layoutMode:'regions',regionLayout:{},showEdges:true,selectedEdge:0});
+  d.positions.set([-.5,0,.5,0,.51,0]);
+  d.addEdges([{id:'e',type:'links',subject_id:'n0',object_id:'n1'}]);
+  Object.assign(r.labelContext,{save(){},restore(){},fillRect(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},
+    quadraticCurveTo(){},arc(){},stroke(){},closePath(){},fill(){}});
+  r.drawLabels();
+  assert.deepEqual(drawn.map(row=>row.text),['Label 0','Label 1','links']);
+  assert.equal(r.nearestNode(553,300),1);
+  r.selectedEdge=-1;r.selected=0;r.regionSelection={records:[d.edges[0]]};
+  assert.equal(r.nearestNode(553,300),1);
+  assert.equal(r.nearestNode(400,300),-1);
+});
+
+test('large overview uses type targets instead of ellipses and never picks hidden entities',()=>{
+  const {renderer:r,drawn}=labelScene(220);
+  const areas=[{type:'A',count:200,x:-.5,y:0,rx:.4,ry:.4},{type:null,count:20,typeCount:19,x:.5,y:0,rx:.4,ry:.4}];
+  let opened=false;
+  Object.assign(r,{smartEdges:true,layoutMode:'regions',regionLayout:{areas:()=>areas},showEdges:false,selectedEdge:-1,
+    onDirectory:()=>{opened=true;},requestDraw(){},clearHover(){}});
+  Object.assign(r.labelContext,{save(){},restore(){},fillRect(){},beginPath(){},roundRect(){},arc(){},stroke(){},fill(){}});
+  r.drawLabels();
+  assert.equal(r.labelTargets.length,2);assert.equal(r.nearestNode(160,510),-1);
+  assert.ok(drawn.some(row=>row.text.includes('更多类型')));
+  r.pick(550,300);assert.equal(opened,true);assert.equal(r.camera.scale,1);
+  r.pick(250,300);assert.ok(r.camera.scale>1.8);
+});
+
+test('fitting direct links includes distant endpoints and ignores unrelated entities',()=>{
+  const {renderer:r}=labelScene(4);
+  r.dataset.positions.set([-.6,.4,.6,-.4,-.3,0,9,9]);
+  r.selected=0;r.camera.scale=12;
+  r.fitDirectLinks([{subject_id:'n0',object_id:'n1'},{subject_id:'n2',object_id:'n0'}]);
+  assert.ok(r.camera.scale>1);
+  for(const i of [0,1,2]){
+    const [x,y]=r.camera.worldToScreen(...r.dataset.positions.slice(i*2,i*2+2),r.width,r.height);
+    assert.ok(x>30&&x<r.width-30&&y>30&&y<r.height-30);
+  }
+});
+
+test('dense overview keeps a visible cached layer in both themes',()=>{
+  const {renderer,draws}=denseScene();
+  for(const tone of ['dark','light']){
+    renderer.setCanvasTone(tone);renderer.sync();
+    assert.ok(renderer.cacheOpacity>=.25&&renderer.cacheOpacity<.6,'6000 edges need a translucent but visible layer');
+    const opacity=()=>draws.findLast(row=>row.program===renderer.cacheProgram).uniforms.get('u_opacity');
+    renderer.selected=-1;renderer.draw();assert.equal(opacity(),1);
+    renderer.selected=0;renderer.draw();assert.ok(opacity()<=.5);
+  }
+});
+
+test('dense original layout draws directed one-hop highlights with names off',()=>{
+  const {renderer}=labelScene(801),d=renderer.dataset;
+  d.addEdges(Array.from({length:4001},(_,i)=>({id:'e'+i,subject_id:'n0',object_id:'n2'})));
+  renderer.selected=0;renderer.showEdges=true;renderer.showLabels=false;
+  renderer.selectedRegionEdges=()=>[d.edges[0]];
+  const strokes=[],arrows=[];
+  Object.assign(renderer.labelContext,{save(){},restore(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},arc(){},
+    stroke(){strokes.push(this.lineWidth);},closePath(){arrows.push(this.fillStyle);},fill(){}});
+  renderer.drawLabels();
+  assert.ok(strokes[0]>=2.5);
+  assert.equal(arrows.length,1);
 });
 
 test('manual node drag keeps dense relation endpoints visible outside the fixed overview texture',()=>{
@@ -443,16 +533,18 @@ function smallRelationshipScene(){
 const canvasPath={beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){}};
 
 test('small full-graph names leave the underlying relationships visible',()=>{
-  const {renderer}=smallRelationshipScene();let plates=0,names=0;
+  const {renderer}=smallRelationshipScene();let plates=0,names=0,halos=0;
   renderer.labelContext={...canvasPath,setTransform(){},clearRect(){},measureText:text=>({width:text.length*6}),
-    fillRect(){plates++;},fillText(){names++;}};
+    fillRect(){plates++;},strokeText(){halos++;},fillText(){names++;}};
   load().Renderer.prototype.drawLabels.call(renderer);
+  assert.equal(halos,names,'letters remain legible where lines run behind them');
   assert.ok(names>0);assert.equal(plates,0,'entity names must not erase relationship lines with opaque backplates');
 });
 
 test('selecting a small-graph entity emphasizes its own relationships only',()=>{
   const {renderer,draws}=smallRelationshipScene();renderer.selected=0;renderer.draw();
-  const highlighted=draws.filter(row=>row.program===renderer.strokeProgram&&row.uniforms.get('u_width')===2);
+  const width=load(true).appearance.tokens.selectedEdgeWidth;
+  const highlighted=draws.filter(row=>row.program===renderer.strokeProgram&&row.uniforms.get('u_width')===width);
   assert.equal(highlighted.length,24,'only the selected hub’s 24 relationships receive the focus stroke');
 });
 

@@ -248,12 +248,51 @@ class PageReads:
         return {'values': [row['issuer'] for row in rows[:50]], 'has_more': len(rows) > 50}
 
     @_snapshot_read
+    def discovery_directory(self, project, *, dependencies=False):
+        """Read current candidate identities and states without loading evidence."""
+        self.repo.get_project(project)
+        extra = ',i.subject_id,i.object_id,i.entity_id,d.title AS document_title' if dependencies else ''
+        fields = ',subject_id text, object_id text, entity_id text' if dependencies else ''
+        sql = """
+            WITH docs AS NOT MATERIALIZED (
+                SELECT r.id, m.title, m.discovery_candidates AS items
+                FROM record_versions r
+                CROSS JOIN LATERAL jsonb_to_record(r.payload::jsonb->'metadata')
+                    AS m(discovery_candidates jsonb, title text, _deleted boolean)
+                WHERE r.project_id=? AND r.read_kind='document' AND r.read_visible
+                    AND r.superseded_at IS NULL AND m._deleted IS NOT TRUE
+            )
+            SELECT i.id,i.kind,i.proposed_type,i.iri,d.id AS document_id,
+                a.id AS assertion_id,a.status AS assertion_status,a.document_id AS assertion_document_id,
+                a.document_version_id AS assertion_document_version_id,
+                (rv.id IS NOT NULL) AS materialized """ + extra + """
+            FROM docs d CROSS JOIN LATERAL jsonb_to_recordset(
+                CASE WHEN jsonb_typeof(d.items)='array' THEN d.items ELSE '[]'::jsonb END)
+                AS i(id text, kind text, proposed_type text, iri text """ + fields + """)
+            LEFT JOIN assertions a ON a.project_id=? AND a.id=i.id
+            LEFT JOIN record_versions rv ON a.status='accepted' AND rv.project_id=?
+                AND rv.id=a.canonical_record_id AND rv.superseded_at IS NULL AND rv.read_visible
+            WHERE i.kind IN ('entity','attribute','relation')
+        """
+        # A server cursor bounds each FETCH and its wire buffer while retaining
+        # the same read-only snapshot for lifecycle counts and page details.
+        with self.repo._db.raw.cursor(name='discovery_directory_' + uuid4().hex) as cursor:
+            cursor.itersize = 8192
+            cursor.execute(translate(sql), (project, project, project))
+            rows = list(cursor)
+        return rows, [{'metadata': {'discovery_candidate_ids': [
+            row['id'] for row in rows if row['materialized']]}}]
+
+    @_snapshot_read
     def discovery_inputs(self, project, *, include_assertion_payload=True,
-                         document_id=None, run_id=None, batch_id=None):
+                         document_id=None, run_id=None, batch_id=None, document_ids=None):
         """Read candidate-bearing documents and only their materialized facts."""
         self.repo.get_project(project)
         filters, params = [], [project]
-        if document_id is not None:
+        if document_ids is not None:
+            filters.append('id=ANY(?::text[])')
+            params.append(list(document_ids))
+        elif document_id is not None:
             filters.append('id=?')
             params.append(document_id)
         elif run_id is not None:

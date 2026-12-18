@@ -31,21 +31,26 @@ class OntologyDiscoveryWorkflow:
     def _runs(repository, project):
         return repository.list_intake_runs(project)
 
-    def overview(self, p):
+    def overview(self, p, *, compact=False):
         with self.service.repository.independent_read_view() as repository:
-            return self._overview_from(repository, p)
+            return self._overview_from(repository, p, compact=compact)
 
-    def _overview_from(self, repository, p):
-        inputs = PageReads(repository).discovery_inputs(p)
-        candidates = _candidates(inputs['documents'], inputs['assertions'])
+    def _overview_from(self, repository, p, *, compact=False):
+        if compact:
+            candidates, materialized = PageReads(repository).discovery_directory(p)
+            summary = {'candidate_count': len(candidates)}
+        else:
+            inputs = PageReads(repository).discovery_inputs(p)
+            candidates = _candidates(inputs['documents'], inputs['assertions'])
+            materialized = inputs['materialized']
+            summary = {**_summary(candidates), 'quality_warnings': _quality_warnings(candidates)}
         runs = self._runs(repository, p)
-        states, counts = _candidate_lifecycle(candidates, runs, inputs['materialized'])
+        states, counts = _candidate_lifecycle(candidates, runs, materialized)
         ontologies = repository.list_ontologies(p)
         ontology = ontologies[-1] if ontologies else None
         groups = self._term_groups(repository, p, candidates, states, ontology)
         latest = next(iter(runs), None)
-        return {**_summary(candidates),
-            'quality_warnings': _quality_warnings(candidates),
+        return {**summary,
             'relation_constraint_policy': 'open_no_domain_range',
             'published': bool(ontologies),
             'ontology_id': ontologies[-1]['id'] if ontologies else None,
@@ -65,21 +70,24 @@ class OntologyDiscoveryWorkflow:
 
     def term_groups(self, p, *, state=None, query='', group_id=None, offset=0, limit=30):
         with self.service.repository.independent_read_view() as repository:
-            inputs = PageReads(repository).discovery_inputs(p)
-            candidates = _candidates(inputs['documents'], inputs['assertions'])
-            states, _ = _candidate_lifecycle(candidates, self._runs(repository, p), inputs['materialized'])
+            reads = PageReads(repository)
+            candidates, materialized = reads.discovery_directory(p)
+            states, _ = _candidate_lifecycle(candidates, self._runs(repository, p), materialized)
             versions = repository.list_ontologies(p)
             latest = versions[-1] if versions else None
             groups = self._term_groups(repository, p, candidates, states, latest)
-
-        if group_id:
-            group = next((row for row in groups if row['id'] == group_id), None)
-            if group is None:
-                raise KeyError(group_id)
-            members = sorted(group['candidates'], key=lambda row: (row['document_id'], row['id']))
-            return {'items': [_term_group_member(row) for row in members[offset:offset + limit]],
-                    'total': len(members), 'offset': offset, 'limit': limit,
-                    'ontology_id': latest['id'] if latest else None}
+            if group_id:
+                group = next((row for row in groups if row['id'] == group_id), None)
+                if group is None:
+                    raise KeyError(group_id)
+                members = sorted(group['candidates'], key=lambda row: (row['document_id'], row['id']))
+                page = members[offset:offset + limit]
+                details = reads.discovery_inputs(p, document_ids={row['document_id'] for row in page})
+                indexed = {(row['document_id'],row['id']):row for row in
+                           _candidates(details['documents'],details['assertions'])}
+                return {'items': [_term_group_member(indexed[row['document_id'],row['id']]) for row in page],
+                        'total': len(members), 'offset': offset, 'limit': limit,
+                        'ontology_id': latest['id'] if latest else None}
 
         name = canonical_name(query)
         matches = [row for row in groups if (state is None or row['state'] == state)

@@ -151,7 +151,8 @@ body :is(#graph-settings-drawer,#full-graph-settings-drawer) p{font-size:12px;li
  body main #tab-search #graph-workspace-header .search-options>summary{justify-content:center;width:34px;padding:6px}
  body main #tab-search #graph-workspace-header .search-options>summary::after{display:none}
  body main #tab-search #graph-workspace-header .retrieval-settings-label{display:none}
- body main #tab-search #graph-workspace-surface :is(#graph-stage,#graph-stage.is-graph-fullscreen){grid-template-rows:max-content 76px minmax(120px,1fr) auto 0 20px 16px;padding:0 8px 4px}
+ /* Both modes reserve the same toolbar height, based on actual canvas space. */
+ body main #tab-search #graph-workspace-surface :is(#graph-stage,#graph-stage.is-graph-fullscreen){container:graph-stage / inline-size;grid-template-rows:max-content max-content minmax(120px,1fr) auto 0 20px 16px;padding:0 8px 4px}
  body main #tab-search #graph-workspace-surface .retrieval-footer-tools{flex-wrap:nowrap;min-height:44px;padding:3px 0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}
  body main #tab-search #graph-workspace-surface .retrieval-footer-tools>:is(#graph-type-buttons,.full-graph-types){flex:0 0 auto;max-width:100%}
  body main #tab-search #graph-workspace-surface .retrieval-footer-tools>:is(#graph-timeline,.full-graph-footer){flex:0 0 360px}
@@ -167,8 +168,12 @@ body :is(#graph-settings-drawer,#full-graph-settings-drawer) p{font-size:12px;li
  body main #tab-search #graph-workspace-surface #graph-path-toggle{grid-row:2;grid-column:1}
  body main #tab-search #graph-workspace-surface #graph-settings{grid-row:2;grid-column:2}
  body main #tab-search #graph-workspace-surface .graph-toolbar #graph-neighbors{grid-row:2;grid-column:3;justify-self:start}
- body main #tab-search #graph-workspace-surface #graph-stage[data-graph-mode="full"]{grid-template-rows:max-content 44px minmax(120px,1fr) auto 0 20px 16px}
- body main #tab-search #graph-workspace-surface #graph-stage[data-graph-mode="full"] .full-graph-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:34px;align-items:center;align-content:center;height:44px;min-height:44px;gap:5px}
+ body main #tab-search #graph-workspace-surface #graph-stage[data-graph-mode="full"] .full-graph-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-rows:34px;align-items:center;align-content:center;gap:5px}
+ @container graph-stage (min-width:520px){
+  body main #tab-search #graph-workspace-surface :is(.graph-toolbar,.full-graph-toolbar){height:44px;min-height:44px}
+  body main #tab-search #graph-workspace-surface .graph-toolbar{display:flex;flex-wrap:nowrap}
+  body main #tab-search #graph-workspace-surface #graph-expand-target{flex:1 1 0;width:auto}
+ }
  body main #tab-search #graph-workspace-surface #graph-stage .full-graph-toolbar .full-graph-locate{grid-area:1/1;display:flex;width:100%;max-width:none;min-width:0;margin:0;order:0}
  body main #tab-search #graph-workspace-surface #graph-stage .full-graph-locate input{flex:1 1 0%;width:0;min-width:0}
  body main #tab-search #graph-workspace-surface #graph-stage .full-graph-toolbar .full-graph-options{grid-area:1/2}

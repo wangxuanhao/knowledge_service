@@ -675,6 +675,31 @@ class _SourceSelection:
     archived_entities: set = field(default_factory=set)
 
 
+def _with_reviewed_supplements(document, assertions, decisions):
+    """Project explicitly reviewed, source-pinned links into the local plan only."""
+    if not decisions:
+        return document
+    original = document['metadata'].get('discovery_candidates', [])
+    known = {row['id'] for row in original}
+    extra = []
+    for row in assertions:
+        cid = row['id']
+        if cid in known or cid not in decisions or not cid.startswith('history-link:'):
+            continue
+        payload = row.get('payload') or {}
+        metadata = payload.get('metadata') or {}
+        if (row.get('actor') == 'history-isolated-v36' and row.get('status') == 'pending'
+                and row.get('kind') == payload.get('kind') == 'relation' and cid == payload.get('id')
+                and metadata.get('extraction_method') == row['actor']
+                and metadata.get('review_current') == document['version_id']
+                and row['document_id'] == document['id']
+                and row['document_version_id'] == decisions[cid]['document_version_id']):
+            extra.append(payload)
+    if not extra:
+        return document
+    return {**document, 'metadata': {**document['metadata'], 'discovery_candidates': original + extra}}
+
+
 def _select_source(repo, project, source, ontology, terms, *, include_attributes, relations_only,
                    reviewed_relations=None):
     document = repo.get_record(project, source['document_id'])
@@ -688,6 +713,7 @@ def _select_source(repo, project, source, ontology, terms, *, include_attributes
                   if row['document_version_id'] == version]
     kinds = ('entity', 'relation', 'attribute') if include_attributes else ('entity', 'relation')
     title = (frozen.get('metadata') or {}).get('title', document['id'])
+    document = _with_reviewed_supplements(document, assertions, reviewed_relations)
     candidates = [{**row, 'document_title': title} for row in _candidates([document], assertions)
                   if row.get('assertion_id') and row['kind'] in kinds
                   and (reviewed_relations is None or row['kind'] != 'relation' or row['id'] in reviewed_relations)]

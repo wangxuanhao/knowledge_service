@@ -1,7 +1,7 @@
 /* Full entity graph: compact buffers, bounded labels and shared record details. */
 (function(root){
   'use strict';
-  const tokens=root.GraphAppearance?.tokens||{background:'#ffffff',edge:'#819db4',text:'#4e646c',outline:'#ffffff',selected:'#1689e9',nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.55,edgeWidth:1.2,edgeCurveness:.1,edgeArrowSize:[5,8],selectedEdgeWidth:2};
+  const tokens=root.GraphAppearance?.tokens||{background:'#ffffff',edge:'#496984',text:'#4e646c',outline:'#ffffff',selected:'#1689e9',nodeOpacity:1,nodeOutlineWidth:1.2,edgeOpacity:.82,edgeWidth:1.8,edgeCurveness:.1,edgeArrowSize:[7,10],selectedEdgeWidth:3};
   const rgb=hex=>new Uint8Array([1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)));
   const fallbackColors=new Map();
   // CSS pixels, independent of backing-store resolution and camera zoom.
@@ -25,7 +25,7 @@
     return [(ax+bx)/2+dy*bend,(ay+by)/2-dx*bend];
   }
   function traceArrow(ctx,ax,ay,bx,by,cx,cy,objectRadius,width,height){
-    const [breadth,depth]=tokens.edgeArrowSize||[5,8],gap=objectRadius+1.5;
+    const [breadth,depth]=tokens.edgeArrowSize,gap=objectRadius+1.5;
     if(bx<-gap||bx>width+gap||by<-gap||by>height+gap||Math.hypot(bx-ax,by-ay)<gap+depth+5)return false;
     const point=t=>{const s=1-t;return [s*s*ax+2*s*t*cx+t*t*bx,s*s*ay+2*s*t*cy+t*t*by];};
     let outside=0,inside=1;
@@ -74,11 +74,16 @@
     }
     return {...colors,vectors};
   }
-  const lightPaint=canvasPaint({...tokens,selectedText:'#233c46',smallSelectedText:'#18181b',minimumEdgeOpacity:.018});
+  function drawName(ctx,text,x,y,paint){
+    ctx.strokeStyle=paint.background;ctx.lineWidth=3;ctx.lineJoin='round';
+    ctx.strokeText?.(text,x,y);
+    ctx.fillText(text,x,y);
+  }
+  const lightPaint=canvasPaint({...tokens,selectedText:'#233c46',smallSelectedText:'#18181b',minimumEdgeOpacity:.035});
   const darkPaint=canvasPaint({
-    background:'#101d27',edge:'#7196a9',outline:'#243a47',selected:'#72e6d0',
+    background:'#101d27',edge:'#95bdd5',outline:'#243a47',selected:'#72e6d0',
     text:'#b6cbd4',selectedText:'#f0fafb',smallSelectedText:'#f0fafb',
-    edgeOpacity:.34,minimumEdgeOpacity:.012
+    edgeOpacity:.74,minimumEdgeOpacity:.03
   });
   const goldenAngle=Math.PI*(3-Math.sqrt(5));
   function hashFraction(value){
@@ -243,7 +248,9 @@
     zoomAt(factor,x,y,w,h){const before=this.screenToWorld(x,y,w,h);this.scale=Math.max(.15,Math.min(1000,this.scale*factor));const after=this.screenToWorld(x,y,w,h);this.x+=before[0]-after[0];this.y+=before[1]-after[1];}
   }
   class Renderer{
-    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null,canvasTone='light',layoutMode='original',regionTypeLabel}={}){
+    constructor(host,{onSelect=()=>{},onError=()=>{},onHover=()=>null,onDirectory,canvasTone='light',layoutMode='original',regionTypeLabel,smartEdges=false}={}){
+      this.onDirectory=onDirectory;
+      this.smartEdges=smartEdges;
       this.host=host;this.dataset=new GraphDataset();this.typeFilter=null;this.typeProjection=null;this.explorationFocus=null;this.camera=new Camera();this.onSelect=onSelect;this.onError=onError;this.onHover=onHover;this.selected=-1;this.selectedEdge=-1;this.hovered=-1;this.showEdges=true;this.showLabels=true;this.destroyed=false;this.pendingFrame=0;this.durations=[];
       host.innerHTML='<canvas class="fg-gl" aria-label="全量实体图谱，可拖动平移和滚轮缩放；拖动实体调整位置" tabindex="0"></canvas><canvas class="fg-labels" aria-hidden="true"></canvas>';
       this.canvas=host.querySelector('.fg-gl');this.labels=host.querySelector('.fg-labels');this.labelContext=this.labels.getContext('2d');
@@ -260,7 +267,7 @@
       this.cancelPointerDrag=()=>{drag=null;this.pendingNodeMove=null;};
       this.canvas.addEventListener('pointerdown',e=>{
         if(e.button!==0||e.isPrimary===false)return;
-        this.clearHover();const box=this.canvas.getBoundingClientRect(),x=e.clientX-box.left,y=e.clientY-box.top,index=this.nearestNode(x,y),world=this.camera.screenToWorld(x,y,this.width,this.height),positions=this.renderPositions||this.displayDataset.positions;
+        this.clearHover();const box=this.canvas.getBoundingClientRect(),x=e.clientX-box.left,y=e.clientY-box.top,index=this.dragTarget(this.nearestNode(x,y)),world=this.camera.screenToWorld(x,y,this.width,this.height),positions=this.renderPositions||this.displayDataset.positions;
         drag={x:e.clientX,y:e.clientY,originX:e.clientX,originY:e.clientY,index,dataset:this.displayDataset,moved:false,
           offset:index<0?null:[positions[index*2]-world[0],positions[index*2+1]-world[1]]};
         this.canvas.setPointerCapture(e.pointerId);
@@ -291,9 +298,37 @@
       this.canvas.addEventListener('webglcontextrestored',()=>{this.lost=false;this.setupGL();this.sync();},{signal});
       this.observer=new ResizeObserver(()=>this.resize());this.observer.observe(host);this.resize();
     }
-    clearHover(){const changed=this.hovered>=0;this.hovered=-1;this.hoverPreview?.clear();if(this.hoverCard)this.hoverCard.hidden=true;if(changed&&this.smallSession)this.requestDraw();}
+    clearHover(){
+      const redraw=this.hovered>=0&&this.smallSession||this.hoverType!==undefined;
+      this.hovered=-1;this.hoverType=undefined;this.hoverPreview?.clear();
+      if(this.hoverCard)this.hoverCard.hidden=true;
+      if(redraw)this.requestDraw();
+    }
     hoverAt(x,y){
       const d=this.displayDataset;
+      if(this.smartScene){
+        const target=this.labelAt(x,y);
+        this.canvas.style.cursor=target?'pointer':'grab';
+        if(this.groupOverview&&target?.area){
+          if(this.hoverType!==target.area.type){this.hoverType=target.area.type;this.requestDraw();}
+          return;
+        }
+        if(target?.area||target?.edge||this.groupOverview||this.selected>=0||this.selectedEdge>=0||d.nodeCount>100000){this.clearHover();return;}
+        // The large view only previews the name already in memory. Never
+        // scan relationships or fetch attributes on pointer movement.
+        const i=target?.index??this.nearestNode(x,y);
+        if(i<0){this.clearHover();return;}
+        const card=this.hoverCard,row=d.records[i];
+        this.hovered=i;this.canvas.style.cursor='pointer';
+        card.querySelector('.fg-hover-kind').textContent=this.regionTypeLabel?.(row.type)||row.type||'实体';
+        card.querySelector('.fg-hover-name').textContent=row.text||row.id;
+        for(const part of ['links','attributes','id'])card.querySelector('.fg-hover-'+part).textContent='';
+        card.hidden=false;
+        card.style.left=Math.max(6,x+card.offsetWidth+20<this.width?x+14:x-card.offsetWidth-14)+'px';
+        card.style.top=Math.max(6,Math.min(y+12,this.height-card.offsetHeight-6))+'px';
+        return;
+      }
+      this.canvas.style.cursor='';
       // Hover decoration follows the small visible scene; the complete 300k
       // dataset never acquires an extra per-pointer node/edge scan or draw loop.
       if(d.nodeCount>2000||d.edgeCount>4000){this.clearHover();return;}
@@ -348,10 +383,10 @@
       // motion transforms that complete layer instead of overdrawing millions
       // of long transparent segments on each frame. Entity points remain live.
       const cv=shader(gl.VERTEX_SHADER,'attribute vec2 a_position;uniform vec2 u_center;uniform vec2 u_scale;uniform vec2 u_extent;varying vec2 v_uv;void main(){v_uv=a_position*.5+.5;gl_Position=vec4((a_position*u_extent-u_center)*u_scale,0.,1.);}');
-      const cf=shader(gl.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D u_layer;varying vec2 v_uv;void main(){gl_FragColor=texture2D(u_layer,v_uv);}');
+      const cf=shader(gl.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D u_layer;uniform float u_opacity;varying vec2 v_uv;void main(){gl_FragColor=texture2D(u_layer,v_uv)*u_opacity;}');
       this.cacheProgram=gl.createProgram();gl.attachShader(this.cacheProgram,cv);gl.attachShader(this.cacheProgram,cf);gl.linkProgram(this.cacheProgram);gl.deleteShader(cv);gl.deleteShader(cf);
       if(!gl.getProgramParameter(this.cacheProgram,gl.LINK_STATUS))throw new Error('完整关系图层创建失败');
-      this.cacheLocations={position:gl.getAttribLocation(this.cacheProgram,'a_position'),center:gl.getUniformLocation(this.cacheProgram,'u_center'),scale:gl.getUniformLocation(this.cacheProgram,'u_scale'),extent:gl.getUniformLocation(this.cacheProgram,'u_extent'),layer:gl.getUniformLocation(this.cacheProgram,'u_layer')};
+      this.cacheLocations={position:gl.getAttribLocation(this.cacheProgram,'a_position'),center:gl.getUniformLocation(this.cacheProgram,'u_center'),scale:gl.getUniformLocation(this.cacheProgram,'u_scale'),extent:gl.getUniformLocation(this.cacheProgram,'u_extent'),layer:gl.getUniformLocation(this.cacheProgram,'u_layer'),opacity:gl.getUniformLocation(this.cacheProgram,'u_opacity')};
       this.quadBuffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,this.quadBuffer);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
       this.cacheTexture=gl.createTexture();this.cacheFramebuffer=gl.createFramebuffer();this.cachedDataset=null;this.cachedRelations=0;this.cacheSize=Math.min(2048,gl.getParameter(gl.MAX_TEXTURE_SIZE));this.viewMaxSize=Math.min(4096,gl.getParameter(gl.MAX_TEXTURE_SIZE));gl.bindTexture(gl.TEXTURE_2D,this.cacheTexture);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,this.cacheSize,this.cacheSize,0,gl.RGBA,gl.UNSIGNED_BYTE,null);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);gl.bindFramebuffer(gl.FRAMEBUFFER,this.cacheFramebuffer);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,this.cacheTexture,0);if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('完整关系图层显存不足');gl.bindFramebuffer(gl.FRAMEBUFFER,null);
     }
@@ -439,6 +474,27 @@
       this.sessionManifest=manifest;this.smallSession=small;
     }
     get activeRegions(){return this.layoutMode==='regions'?this.regionLayout:null;}
+    get smartScene(){
+      return Boolean(this.smartEdges&&this.activeRegions&&!this.explorationFocus&&
+        (this.displayDataset.nodeCount>200||this.displayDataset.edgeCount>400));
+    }
+    get groupOverview(){
+      if(!this.smartScene||this.typeFilter!=null||this.directFocus)return false;
+      const frame=this.activeRegions.fitBounds;
+      const fit=frame?Math.min(1,this.width/(frame.rx*Math.min(this.width,this.height))):1;
+      return this.camera.scale<1.8*fit;
+    }
+    get backgroundEdges(){return this.showEdges&&!this.smartScene;}
+    get directFocus(){return this.smartScene&&this.showEdges&&(this.selected>=0||this.selectedEdge>=0);}
+    directEdges(){
+      const edge=this.displayDataset.edges[this.selectedEdge];
+      return edge?[edge]:this.regionSelection?.records||[];
+    }
+    dragTarget(index){return this.smartScene&&index!==this.selected?-1:index;}
+    labelAt(x,y){return this.labelTargets?.find(box=>x>=box.left&&x<=box.right&&y>=box.top&&y<=box.bottom);}
+    setSmartEdges(value){
+      this.smartEdges=value;this.clearHover();this.invalidateViewCache();this.requestDraw();
+    }
     setLayoutMode(mode){
       if(!['regions','original'].includes(mode)||mode===this.layoutMode)return false;
       this.layoutMode=mode;
@@ -725,12 +781,16 @@
       for(let i=0;i<endpoints.length;i+=4)writeStroke(vertices,i*9,endpoints[i],endpoints[i+1],endpoints[i+2],endpoints[i+3]);
       gl.bindBuffer(gl.ARRAY_BUFFER,this.strokeBuffer);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
     }
+    get curveOpacity(){
+      if(this.focusNodes||this.selected>=0||this.selectedEdge>=0)return .1;
+      return this.canvasPaint.edgeOpacity/Math.sqrt(Math.max(1,this.displayDataset.edgeCount/400));
+    }
     drawStrokes(first,count,selected=false){
-      const {vectors,edgeOpacity}=this.canvasPaint;
+      const {vectors}=this.canvasPaint;
       const gl=this.gl,p=this.strokeLocations,min=Math.min(this.width,this.height);gl.useProgram(this.strokeProgram);gl.disableVertexAttribArray(this.locations.position);gl.disableVertexAttribArray(this.pointLocations.position);gl.disableVertexAttribArray(this.cacheLocations.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.strokeBuffer);
       for(const [offset,name] of ['position','target','corner'].entries()){gl.enableVertexAttribArray(p[name]);gl.vertexAttribPointer(p[name],2,gl.FLOAT,false,24,offset*8);}
       gl.uniform1f(p.curveness,tokens.edgeCurveness);gl.uniform1f(p.maxBend,maxCurveControlOffset*this.dpr);
-      gl.uniform2f(p.center,this.camera.x,this.camera.y);gl.uniform2f(p.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(p.viewport,this.canvas.width,this.canvas.height);gl.uniform1f(p.width,(selected?tokens.selectedEdgeWidth:tokens.edgeWidth)*this.dpr);gl.uniform4f(p.color,...(selected?vectors.selected:vectors.edge),selected ? 1 : this.focusNodes ? .1 : edgeOpacity);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLES,first*6,count*6);
+      gl.uniform2f(p.center,this.camera.x,this.camera.y);gl.uniform2f(p.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(p.viewport,this.canvas.width,this.canvas.height);gl.uniform1f(p.width,(selected?tokens.selectedEdgeWidth:tokens.edgeWidth)*this.dpr);gl.uniform4f(p.color,...(selected?vectors.selected:vectors.edge),selected ? 1 : this.curveOpacity);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLES,first*6,count*6);
       for(const name of ['position','target','corner'])gl.disableVertexAttribArray(p[name]);
     }
     invalidateViewCache(){this.viewSnapshot=null;this.viewStableFrames=0;this.usedViewCache=false;}
@@ -797,7 +857,7 @@
       const paint=this.canvasPaint;
       // Sparse first batches need readable lines. Rebuild only when density
       // crosses a power-of-two bucket; otherwise append the new line segments.
-      const bucket=Math.max(0,Math.floor(Math.log2(Math.max(1,count/400))));
+      const bucket=Math.max(0,Math.floor(Math.log2(Math.max(1,count/800))));
       const opacity=Math.max(paint.minimumEdgeOpacity,paint.edgeOpacity/Math.sqrt(2**bucket));
       const bounds=this.nodeBounds,edited=this.manualPositions?.size&&bounds,frame=this.activeRegions?.fitBounds;
       const extent=[Math.max(1,frame?Math.abs(frame.x)+frame.rx:0,edited?Math.max(Math.abs(bounds.minX),Math.abs(bounds.maxX)):0)*1.05,
@@ -818,26 +878,33 @@
       gl.bindTexture(gl.TEXTURE_2D,this.cacheTexture);gl.generateMipmap(gl.TEXTURE_2D);
       this.cachedDataset=this.displayDataset;this.cachedRelations=count;this.cacheOpacity=opacity;
     }
-    reset(){this.camera=new Camera();if(this.activeRegions)this.fitRegion(this.activeRegions.fitBounds);this.requestDraw();}
+    reset(){
+      if(this.smartScene){this.selected=-1;this.selectedEdge=-1;this.regionSelection=null;this.clearHover();}
+      this.camera=new Camera();if(this.activeRegions)this.fitRegion(this.activeRegions.fitBounds);this.requestDraw();
+    }
     zoom(factor){if(!Number.isFinite(factor)||factor<=0)return;this.camera.zoomAt(factor,this.width/2,this.height/2,this.width,this.height);this.requestDraw();}
     requestDraw(){if(!this.pendingFrame&&!this.destroyed)this.pendingFrame=requestAnimationFrame(()=>{this.flushNodeMove();this.pendingFrame=0;this.draw();});}
     draw(){
       if(this.destroyed||this.lost)return;
       const theme=this.canvasPaint.vectors;
       const started=performance.now(),gl=this.gl,l=this.locations,min=Math.min(this.width,this.height);gl.viewport(0,0,this.canvas.width,this.canvas.height);gl.clearColor(...theme.background,1);gl.clear(gl.COLOR_BUFFER_BIT);this.usedViewCache=false;
-      if(this.drawViewCache()){this.finishFrame(started);return;}
+      if(this.groupOverview||this.drawViewCache()){this.finishFrame(started);return;}
       const active=this.smallSession&&this.hovered>=0?this.hovered:this.selected;
       const focus=this.smallSession&&active>=0?new Set([active]):null;
       if(focus){const id=this.displayDataset.records[active]?.id;for(const edge of this.displayDataset.edges)if(edge.subject_id===id||edge.object_id===id){focus.add(this.displayDataset.nodeIndex.get(edge.subject_id));focus.add(this.displayDataset.nodeIndex.get(edge.object_id));}}
       this.focusIndex=active;this.focusNodes=focus;
       if(this.viewLocations)gl.disableVertexAttribArray(this.viewLocations.position);gl.useProgram(this.program);gl.disableVertexAttribArray(this.pointLocations.position);gl.uniform2f(l.center,this.camera.x,this.camera.y);gl.uniform2f(l.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);
       const showCurves=this.displayDataset.edgeCount>0&&this.displayDataset.edgeCount<=curveEdgeLimit&&this.strokeBuffer;
-      if(this.showEdges&&showCurves){this.drawStrokes(0,this.displayDataset.edgeCount);
+      if(this.backgroundEdges&&showCurves){this.drawStrokes(0,this.displayDataset.edgeCount);
         // A certified small scene can reveal one-hop structure without a force
         // animation. The large-session path never scans edges for focus styling.
         if(this.smallSession&&active>=0){const id=this.displayDataset.records[active]?.id;
           this.displayDataset.edges.forEach((edge,i)=>{if(edge.subject_id===id||edge.object_id===id)this.drawStrokes(i,1,true);});}
-      }else if(this.showEdges&&this.displayDataset.edgeCount){const c=this.cacheLocations;gl.useProgram(this.cacheProgram);gl.disableVertexAttribArray(l.position);gl.enableVertexAttribArray(c.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.quadBuffer);gl.vertexAttribPointer(c.position,2,gl.FLOAT,false,0,0);gl.uniform2f(c.center,this.camera.x,this.camera.y);gl.uniform2f(c.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(c.extent,...this.cacheExtent);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,this.cacheTexture);gl.uniform1i(c.layer,0);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);}
+      }else if(this.backgroundEdges&&this.displayDataset.edgeCount){
+        const c=this.cacheLocations;gl.useProgram(this.cacheProgram);
+        gl.uniform1f(c.opacity,this.selected>=0||this.selectedEdge>=0 ? .38 : 1);
+        gl.disableVertexAttribArray(l.position);gl.enableVertexAttribArray(c.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.quadBuffer);gl.vertexAttribPointer(c.position,2,gl.FLOAT,false,0,0);gl.uniform2f(c.center,this.camera.x,this.camera.y);gl.uniform2f(c.scale,min/this.width*this.camera.scale,min/this.height*this.camera.scale);gl.uniform2f(c.extent,...this.cacheExtent);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,this.cacheTexture);gl.uniform1i(c.layer,0);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+      }
       if(this.showEdges&&this.selectedEdge>=0&&this.selectedEdge<this.displayDataset.edgeCount){
         if(showCurves)this.drawStrokes(this.selectedEdge,1,true);else{
         gl.useProgram(this.program);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.disableVertexAttribArray(this.cacheLocations.position);gl.enableVertexAttribArray(l.position);gl.bindBuffer(gl.ARRAY_BUFFER,this.edgeBuffer);gl.vertexAttribPointer(l.position,2,gl.FLOAT,false,0,0);gl.uniform1i(l.point,false);gl.uniform4f(l.color,...theme.selected,1);gl.drawArrays(gl.LINES,this.selectedEdge*2,2);
@@ -873,19 +940,80 @@
       const selected=d.edges[this.selectedEdge];
       const focusId=this.focusNodes?d.records[this.focusIndex]?.id:null;
       const highlighted=selected?[selected]:[];
-      if(curved){
+      if(curved&&this.backgroundEdges){
         ctx.beginPath();let drawn=0;
         for(const edge of d.edges){
           if(edge===selected)continue;
           if(focusId&&(edge.subject_id===focusId||edge.object_id===focusId))highlighted.push(edge);
           else if(arrow(edge)&&++drawn===400)break;
         }
-        ctx.fillStyle=paint.edge;ctx.globalAlpha=focusId?.1:paint.edgeOpacity;ctx.fill();
+        ctx.fillStyle=paint.edge;ctx.globalAlpha=this.curveOpacity;ctx.fill();
         ctx.globalAlpha=1;
       }
       if(highlighted.length){ctx.beginPath();highlighted.forEach(arrow);ctx.fillStyle=paint.selected;ctx.fill();}
     }
+    drawRegionLinks(ctx,regions){
+      const project=area=>this.camera.worldToScreen(area.x,area.y,this.width,this.height);
+      const related=new Map();
+      ctx.save();ctx.lineCap='round';
+      for(const {from,to,count} of regions.connections(this.displayDataset)){
+        const [x,y]=project(from),[u,v]=project(to);
+        const weight=Math.min(1,Math.log2(1+count)/10);
+        const active=this.hoverType===from.type||this.hoverType===to.type;
+        if(active)related.set(this.hoverType===from.type?to.type:from.type,count);
+        ctx.strokeStyle=active?this.canvasPaint.selected:this.canvasPaint.edge;
+        ctx.lineWidth=(active?2:1)+3*weight;
+        ctx.globalAlpha=this.hoverType===undefined?.23+.4*weight:active?.9:.08;
+        ctx.beginPath();ctx.moveTo(x,y);
+        ctx.quadraticCurveTo((x+u)/2+(v-y)*.12,(y+v)/2-(u-x)*.12,u,v);ctx.stroke();
+      }
+      ctx.restore();
+      return related;
+    }
+    drawTypeOverview(ctx,regions){
+      const areas=regions.areas(),paint=this.canvasPaint,unit=this.camera.unit(this.width,this.height);
+      const related=this.showEdges?this.drawRegionLinks(ctx,regions):null;
+      ctx.save();ctx.textBaseline='middle';
+      for(const area of areas){
+        const [x,y]=this.camera.worldToScreen(area.x,area.y,this.width,this.height);
+        const w=Math.min(208,area.rx*unit*2),h=Math.min(68,area.ry*unit*2);
+        const left=x-w/2,top=y-h/2,right=left+w,bottom=top+h;
+        if(right<0||left>this.width||bottom<0||top>this.height||w<26||h<18)continue;
+        const more=area.type===null,compact=w<156||h<52;
+        const color=more?paint.selected:'rgb('+Array.from(nodeRGB({type:area.type})).join(',')+')';
+        const name=more?'更多类型':this.regionTypeLabel?.(area.type)||area.type||'未知类型';
+        ctx.beginPath();ctx.roundRect(left,top,w,h,Math.min(12,h/3));
+        ctx.fillStyle=paint.background;ctx.fill();
+        ctx.fillStyle=color;ctx.globalAlpha=.055;ctx.fill();ctx.globalAlpha=.45;
+        const active=this.hoverType===area.type,links=related?.get(area.type);
+        if(active||links)ctx.globalAlpha=1;
+        ctx.lineWidth=active?2:1;ctx.strokeStyle=active||links?paint.selected:color;ctx.stroke();ctx.globalAlpha=1;
+        const marker=compact?5:Math.min(15,5+Math.log2(area.count+1)*.8);
+        const mx=left+(compact?13:29);
+        ctx.beginPath();ctx.arc(mx,y,marker,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+        const tx=left+(compact?24:55),room=right-tx-(compact?6:24);
+        const fit=text=>{
+          if(ctx.measureText(text).width<=room)return text;
+          while(text.length&&ctx.measureText(text+'…').width>room)text=text.slice(0,-1);
+          return text?text+'…':'';
+        };
+        ctx.font='600 '+(compact?13:16)+'px "Microsoft YaHei",sans-serif';
+        ctx.fillStyle=paint.selectedText;ctx.fillText(fit(name),tx,y-(h>=40?10:0));
+        if(h>=40){
+          ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.text;
+          const count=area.count.toLocaleString();
+          const detail=links?links.toLocaleString()+' 条关系':more?area.typeCount.toLocaleString()+' 类'+(compact?'':' · '+count+' 个实体'):count+' 个实体';
+          if(links)ctx.fillStyle=paint.selected;
+          ctx.fillText(fit(detail),tx,y+11);
+        }
+        if(!compact){ctx.fillStyle=paint.text;ctx.font='18px sans-serif';ctx.fillText('›',right-18,y);}
+        this.labelTargets.push({left,right,top,bottom,area});
+      }
+      ctx.restore();
+      return this.labelTargets;
+    }
     drawRegionAreas(ctx,regions){
+      if(this.groupOverview)return this.drawTypeOverview(ctx,regions);
       const camera=this.camera,unit=camera.unit(this.width,this.height),occupied=[];
       const areas=this.typeFilter!=null?[regions.areaForType(this.typeFilter)].filter(Boolean):[...regions.areas()];
       if(this.typeFilter==null&&camera.scale>=6&&areas.some(area=>area.type===null)){
@@ -899,30 +1027,53 @@
         const [x,y]=camera.worldToScreen(area.x,area.y,this.width,this.height),rx=area.rx*unit,ry=area.ry*unit;
         if(!area.count||rx<6||ry<6||x+rx<0||x-rx>this.width||y+ry<0||y-ry>this.height)continue;
         const color=area.type===null?(dark?'#aecad3':'#577880'):'rgb('+Array.from(nodeRGB({type:area.type})).join(',')+')';
-        ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,2*Math.PI);
-        ctx.fillStyle=color;ctx.globalAlpha=dark?.10:.065;ctx.fill();
-        ctx.strokeStyle=color;ctx.globalAlpha=dark?.42:.31;ctx.lineWidth=1;ctx.stroke();
+        if(!this.smartScene){
+          ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,2*Math.PI);
+          ctx.fillStyle=color;ctx.globalAlpha=dark?.10:.065;ctx.fill();
+          ctx.strokeStyle=color;ctx.globalAlpha=dark?.42:.31;ctx.lineWidth=1;ctx.stroke();
+        }
         if(rx<25||ry<15)continue;
-        const left=Math.max(5,x-rx*.70),top=Math.max(4,y-ry*.75);
+        let left=Math.max(5,x-rx*.70),top=Math.max(4,y-ry*.75);
         if(left>=this.width-35||top>=this.height-20)continue;
         const room=Math.min(rx*1.42,this.width-left-7);
         const name=area.type===null?'更多类型':this.regionTypeLabel?.(area.type)||String(area.type||'未知类型').split(/[\/#]/).pop();
         const text=area.type===null?name+' · '+area.typeCount.toLocaleString()+' 类':name+' · '+area.count.toLocaleString();
-        ctx.font='600 12px "Microsoft YaHei",sans-serif';
+        const drill=this.smartScene&&(area.type===null||rx<this.width*.4&&ry<this.height*.42);
+        ctx.font=drill?'600 14px "Microsoft YaHei",sans-serif':'600 12px "Microsoft YaHei",sans-serif';
         let label=text;
         if(ctx.measureText(text).width>room-14){
           label=text.slice(0,32);
           while(label.length>1&&ctx.measureText(label+'…').width>room-14)label=label.slice(0,-1);
           label+='…';
         }
-        const width=ctx.measureText(label).width+14,right=left+width,bottom=top+19;
+        if(drill)label+='  ›';
+        const width=ctx.measureText(label).width+(drill?22:14),height=drill?32:19;
+        if(drill&&area.type!==null){left=Math.max(4,x-width/2);top=Math.max(4,y-height/2);}
+        const right=left+width,bottom=top+height;
         if(right>this.width-2||occupied.some(box=>left<box.right+3&&right+3>box.left&&top<box.bottom+2&&bottom+2>box.top))continue;
-        ctx.globalAlpha=.94;ctx.fillStyle=paint.background;ctx.beginPath();ctx.roundRect(left,top,width,19,5);ctx.fill();
-        ctx.globalAlpha=1;ctx.fillStyle=paint.selectedText;ctx.textBaseline='middle';ctx.fillText(label,left+7,top+9.5);
+        ctx.globalAlpha=.97;ctx.fillStyle=paint.background;ctx.beginPath();ctx.roundRect(left,top,width,height,drill?8:5);ctx.fill();
+        if(drill){
+          ctx.strokeStyle=color;ctx.globalAlpha=.8;ctx.stroke();
+          this.labelTargets.push({left,right,top,bottom,area});
+        }
+        ctx.globalAlpha=1;ctx.fillStyle=paint.selectedText;ctx.textBaseline='middle';ctx.fillText(label,left+(drill?11:7),top+height/2);
         occupied.push({left,right,top,bottom});
       }
       ctx.restore();
       return occupied;
+    }
+    fitDirectLinks(edges){
+      if(!edges.length)return;
+      const d=this.displayDataset,p=this.renderPositions||d.positions;
+      const bounds={minX:Infinity,maxX:-Infinity,minY:Infinity,maxY:-Infinity};
+      for(const e of edges)for(const id of [e.subject_id,e.object_id]){
+        const i=d.nodeIndex.get(id)*2;
+        includeNodeInBounds(bounds,p[i],p[i+1]);
+      }
+      const {minX,maxX,minY,maxY}=bounds;
+      const unit=Math.min(this.width,this.height)/2;
+      const scale=Math.min(24,this.width*.72/(unit*(maxX-minX)),this.height*.68/(unit*(maxY-minY)));
+      this.camera.x=(minX+maxX)/2;this.camera.y=(minY+maxY)/2;this.camera.scale=Math.max(.15,scale);
     }
     selectedRegionEdges(data){
       const row=data.records[this.selected];
@@ -933,8 +1084,9 @@
       if(!selection.pending&&selection.edgeCount!==data.edgeCount){
         selection.pending=true;
         data.getNeighborIndexAsync().then(index=>{
-          if(this.destroyed||this.regionSelection!==selection)return;
+          if(this.destroyed||this.regionSelection!==selection||data.records[this.selected]!==row)return;
           selection.records=index.focus(row.id,{hops:1,maxNodes:65,maxEdges:64,maxScannedEdges:384}).edgeRecords;
+          if(this.smartScene&&selection.edgeCount<0&&this.showEdges)this.fitDirectLinks(selection.records);
           selection.edgeCount=data.edgeCount;this.requestDraw();
         }).catch(()=>{
           selection.edgeCount=data.edgeCount;
@@ -943,41 +1095,55 @@
       return selection.records;
     }
     drawRegionSelection(ctx,data,positions){
-      const edges=this.selectedRegionEdges(data),related=new Set();
-      if(!edges.length)return related;
+      const selectedEdge=this.smartScene&&this.showEdges&&data.edges[this.selectedEdge];
+      const edges=selectedEdge?[selectedEdge]:this.selectedRegionEdges(data),related=new Set();
+      if(!edges.length&&!(this.smartScene&&this.showEdges&&this.selected>=0))return related;
       const project=i=>this.camera.worldToScreen(positions[i*2],positions[i*2+1],this.width,this.height);
       const curved=data.edgeCount<=curveEdgeLimit;
-      ctx.save();ctx.lineCap='round';ctx.strokeStyle=this.canvasPaint.selected;
+      ctx.save();ctx.lineCap='round';ctx.strokeStyle=ctx.fillStyle=this.canvasPaint.selected;
       for(const edge of edges){
         const a=data.nodeIndex.get(edge.subject_id),b=data.nodeIndex.get(edge.object_id);
         if(a===undefined||b===undefined||a===b)continue;
         const [ax,ay]=project(a),[bx,by]=project(b);
-        const cross=String(data.records[a].type||'')!==String(data.records[b].type||'');
-        ctx.globalAlpha=cross?.95:.72;ctx.lineWidth=cross?2.3:1.6;ctx.setLineDash(cross?[6,4]:[]);
+        const cross=this.activeRegions&&String(data.records[a].type||'')!==String(data.records[b].type||'');
+        const [cx,cy]=curved?curveControlPoint(ax,ay,bx,by):[(ax+bx)/2,(ay+by)/2];
+        ctx.globalAlpha=1;ctx.lineWidth=tokens.selectedEdgeWidth;ctx.setLineDash(cross?[7,4]:[]);
         ctx.beginPath();ctx.moveTo(ax,ay);
-        if(curved)ctx.quadraticCurveTo(...curveControlPoint(ax,ay,bx,by),bx,by);
+        if(curved)ctx.quadraticCurveTo(cx,cy,bx,by);
         else ctx.lineTo(bx,by);
         ctx.stroke();
-        related.add(a===this.selected?b:a);
+        ctx.beginPath();
+        const radius=this.smartScene?Math.max(6,this.nodeScreenSize(b)/2):this.nodeScreenSize(b)/2;
+        if(traceArrow(ctx,ax,ay,bx,by,cx,cy,radius,this.width,this.height))ctx.fill();
+        if(a!==this.selected)related.add(a);
+        if(b!==this.selected)related.add(b);
       }
       ctx.setLineDash([]);ctx.globalAlpha=1;
-      for(const index of related){
-        const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,Math.max(3,this.nodeScreenSize(index)/2),0,Math.PI*2);
+      for(const index of selectedEdge?related:[this.selected,...related]){
+        const [x,y]=project(index);ctx.beginPath();ctx.arc(x,y,Math.max(this.smartScene?6:3,this.nodeScreenSize(index)/2),0,Math.PI*2);
         ctx.fillStyle='rgb('+Array.from(nodeRGB(data.records[index])).join(',')+')';ctx.fill();
         ctx.strokeStyle=this.canvasPaint.background;ctx.lineWidth=1;ctx.stroke();
+        if(this.smartScene&&index===this.selected){
+          ctx.beginPath();ctx.arc(x,y,10,0,Math.PI*2);ctx.strokeStyle=this.canvasPaint.selected;ctx.lineWidth=2;ctx.stroke();
+        }
       }
       ctx.restore();
       return related;
     }
     drawLabels(){
+      this.labelTargets=[];
       const ctx=this.labelContext,d=this.displayDataset,positions=this.renderPositions||d.positions;ctx.setTransform(this.dpr,0,0,this.dpr,0,0);ctx.clearRect(0,0,this.width,this.height);
-      const regions=this.activeRegions,occupied=regions?this.drawRegionAreas(ctx,regions):[],areaLabels=occupied.length;
+      const focused=this.directFocus;
+      if(focused){ctx.save();ctx.globalAlpha=.88;ctx.fillStyle=this.canvasPaint.background;ctx.fillRect(0,0,this.width,this.height);ctx.restore();}
+      const regions=this.activeRegions,occupied=regions&&!focused?this.drawRegionAreas(ctx,regions):[],areaLabels=occupied.length;
       if(this.explorationFocus){this.drawExplorationFocus(ctx,positions);return;}
-      if(this.showEdges&&d.edgeCount&&(d.edgeCount<=curveEdgeLimit||this.selectedEdge>=0))this.drawRelationDirections(ctx,d,positions);
-      const regionNeighbors=regions?this.drawRegionSelection(ctx,d,positions):null;
+      if(this.backgroundEdges&&d.edgeCount&&(d.edgeCount<=curveEdgeLimit||this.selectedEdge>=0))this.drawRelationDirections(ctx,d,positions);
+      // Small scenes already emphasize incident curves in WebGL. For larger
+      // scenes reuse the bounded neighbor index in either layout.
+      const regionNeighbors=focused||(regions||!this.smallSession)&&this.selected>=0?this.drawRegionSelection(ctx,d,positions):null;
       if(this.showLabels===false||this.width<16||this.height<24)return;
       const paint=this.canvasPaint;
-      ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.text;
+      ctx.font=focused?'600 14px "Microsoft YaHei",sans-serif':'12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.text;
       if(this.smallSession&&!regions){this.drawSmallLabels(ctx,positions);return;}
       const small=d.nodeCount<=800,budget=(small?50:70)+areaLabels;
       const label=(i,selected=false)=>{
@@ -985,10 +1151,12 @@
         if(!selected&&(x<0||x>this.width||y<0||y>this.height))return;
         let text=String(d.records[i].text||d.records[i].id).slice(0,45),width=ctx.measureText(text).width;
         if(width>this.width-8){while(text.length&&ctx.measureText(text+'…').width>this.width-8)text=text.slice(0,-1);text+='…';width=ctx.measureText(text).width;}
-        const left=selected?Math.max(4,Math.min(x+8,this.width-width-4)):x+8,top=selected?Math.max(4,Math.min(y-19,this.height-20)):y-19;
+        const anchor=focused&&x+width+14>this.width?x-width-12:x+8;
+        const left=selected?Math.max(4,Math.min(anchor,this.width-width-4)):anchor,top=selected?Math.max(4,Math.min(y-19,this.height-20)):y-19;
         if(!selected&&(left<4||left+width>this.width-4||top<4||top+16>this.height-4||occupied.some(box=>left<box.right+4&&left+width+4>box.left&&top<box.bottom+4&&top+20>box.top)))return;
         if(selected){ctx.shadowColor=paint.background;ctx.shadowBlur=4;ctx.fillStyle=paint.selectedText;}
-        ctx.fillText(text,left,top+12);occupied.push({left,right:left+width,top,bottom:top+16});
+        drawName(ctx,text,left,top+12,paint);occupied.push({left,right:left+width,top,bottom:top+16});
+        if(this.smartScene)this.labelTargets.push({left,right:left+width,top,bottom:top+16,index:i});
         if(selected){ctx.shadowBlur=0;ctx.fillStyle=paint.text;}
       };
       // Reserve the selected name first. Sampling and accepted labels stay
@@ -998,7 +1166,29 @@
         let count=0;
         for(const index of regionNeighbors){if(count++>=12)break;label(index);}
       }
-      if(small||this.camera.scale>8){const stride=small?1:Math.max(1,Math.ceil(d.nodeCount/12000));for(let i=0;i<d.nodeCount&&occupied.length<budget;i+=stride)if(i!==this.selected&&!regionNeighbors?.has(i))label(i);}
+      if(focused){
+        const edges=this.directEdges();
+        ctx.font='12px "Microsoft YaHei",sans-serif';ctx.fillStyle=paint.selected;
+        if(!edges.length&&(!d.edgeCount||this.regionSelection?.edgeCount===d.edgeCount)){
+          ctx.fillStyle=paint.text;
+          drawName(ctx,'当前已加载范围内无直连关系',12,24,paint);
+        }
+        for(const edge of edges.slice(0,12)){
+          const a=d.nodeIndex.get(edge.subject_id)*2,b=d.nodeIndex.get(edge.object_id)*2;
+          const [ax,ay]=this.camera.worldToScreen(positions[a],positions[a+1],this.width,this.height);
+          const [bx,by]=this.camera.worldToScreen(positions[b],positions[b+1],this.width,this.height);
+          const [cx,cy]=d.edgeCount<=curveEdgeLimit?curveControlPoint(ax,ay,bx,by):[(ax+bx)/2,(ay+by)/2];
+          const text=String(edge.type_label||this.regionTypeLabel?.(edge.type)||edge.type||'关系').slice(0,18);
+          const w=ctx.measureText(text).width,left=(ax+2*cx+bx)/4-w/2,top=(ay+2*cy+by)/4-9;
+          if(Math.hypot(ax-bx,ay-by)<w+50||occupied.some(box=>left<box.right+5&&left+w+5>box.left&&top<box.bottom+4&&top+21>box.top))continue;
+          drawName(ctx,text,left,top+13,paint);occupied.push({left,right:left+w,top,bottom:top+18});
+          this.labelTargets.push({left,right:left+w,top,bottom:top+18,edge});
+        }
+      }else if(!this.groupOverview&&(small||this.camera.scale>8||this.smartScene)){
+        const stride=small?1:Math.max(1,Math.ceil(d.nodeCount/12000));
+        const limit=this.smartScene?Math.min(budget,areaLabels+Math.max(6,Math.floor(this.width*this.height/42000))):budget;
+        for(let i=0;i<d.nodeCount&&occupied.length<limit;i+=stride)if(i!==this.selected&&!regionNeighbors?.has(i))label(i);
+      }
     }
     drawExplorationFocus(ctx,positions){
       const focus=this.explorationFocus,d=this.displayDataset;if(focus.dataset!==d)return;
@@ -1033,7 +1223,7 @@
           const left=selected?Math.max(4,Math.min(x+radius(index)+5,this.width-width-4)):x+radius(index)+5,top=selected?Math.max(4,Math.min(y-19,this.height-20)):y-19;
           if(!selected&&(left<4||left+width>this.width-4||top<4||top+16>this.height-4||occupied.some(box=>left<box.right+4&&left+width+4>box.left&&top<box.bottom+4&&top+20>box.top)))continue;
           ctx.fillStyle=selected?paint.selectedText:paint.text;
-          ctx.fillText(text,left,top+12);occupied.push({left,right:left+width,top,bottom:top+16});
+          drawName(ctx,text,left,top+12,paint);occupied.push({left,right:left+width,top,bottom:top+16});
         }
       }
       ctx.restore();
@@ -1061,33 +1251,56 @@
           if(selected){left=Math.max(4,Math.min(left,this.width-width-4));top=Math.max(4,Math.min(top,this.height-20));}
           const box={left,right:left+width,top,bottom:top+16};
           if(!selected&&(left<4||box.right>this.width-4||top<4||box.bottom>this.height-4||occupied.some(other=>overlaps(box,other))||centers.some(([nx,ny],j)=>j!==i&&overlaps(box,{left:nx-this.nodeScreenSize(j)/2,right:nx+this.nodeScreenSize(j)/2,top:ny-this.nodeScreenSize(j)/2,bottom:ny+this.nodeScreenSize(j)/2},1))))continue;
-          ctx.globalAlpha=this.focusNodes&&!this.focusNodes.has(i) ? .12 : 1;ctx.fillStyle=selected?paint.smallSelectedText:paint.text;ctx.fillText(text,left,top+12);ctx.globalAlpha=1;occupied.push(box);break;
+          ctx.globalAlpha=this.focusNodes&&!this.focusNodes.has(i) ? .12 : 1;ctx.fillStyle=selected?paint.smallSelectedText:paint.text;drawName(ctx,text,left,top+12,paint);ctx.globalAlpha=1;occupied.push(box);break;
         }
       }
     }
     nearestNode(x,y){
+      if(this.groupOverview)return -1;
       const d=this.displayDataset,positions=this.renderPositions||d.positions,unit=this.camera.unit(this.width,this.height);
       const [wx,wy]=this.camera.screenToWorld(x,y,this.width,this.height),r=(this.smallSession?22:nodeHitRadius)/unit;
       let best=r*r,index=-1;
-      for(let i=0;i<d.nodeCount;i++){
+      const consider=i=>{
         const dx=positions[i*2]-wx,dy=positions[i*2+1]-wy,dist=dx*dx+dy*dy;
         if(dist<best&&(!this.smallSession||dist<(Math.max(nodeHitRadius,this.nodeScreenSize(i)/2+4)/unit)**2)){best=dist;index=i;}
+      };
+      if(this.directFocus){
+        // Only visible endpoints compete for the click, even in a dense cluster.
+        if(this.selected>=0)consider(this.selected);
+        for(const edge of this.directEdges()){
+          consider(d.nodeIndex.get(edge.subject_id));
+          consider(d.nodeIndex.get(edge.object_id));
+        }
+      }else{
+        for(let i=0;i<d.nodeCount;i++)consider(i);
       }
       return index;
     }
     pick(x,y){
       const started=performance.now(),d=this.displayDataset,positions=this.renderPositions||d.positions;
+      const hit=this.smartScene&&this.labelAt(x,y);
+      if(hit?.edge){
+        this.selected=-1;this.selectedEdge=d.edges.indexOf(hit.edge);
+        this.requestDraw();this.onSelect(hit.edge);return hit.edge;
+      }
+      if(hit?.area){
+        if(hit.area.type===null&&this.onDirectory){this.onDirectory(true);return null;}
+        this.selected=-1;this.selectedEdge=-1;this.regionSelection=null;this.clearHover();
+        this.fitRegion(hit.area);this.requestDraw();return null;
+      }
       const [wx,wy]=this.camera.screenToWorld(x,y,this.width,this.height),unit=this.camera.unit(this.width,this.height);
-      const index=this.nearestNode(x,y);this.selected=index;this.selectedEdge=-1;
+      const visible=this.smartScene?this.directFocus?this.directEdges():[]:d.edges;
+      const index=hit?.index??this.nearestNode(x,y);
+      this.selected=index;this.selectedEdge=-1;
       let record=index>=0?d.records[index]:null;
-      if(!record&&this.showEdges){
+      if(!record&&this.showEdges&&visible.length){
         const radius=edgeHitRadius/unit;
         let nearest=radius**2;
         const curved=d.edgeCount<=curveEdgeLimit,focusEdges=this.explorationFocus?.edgeEndpoints;
         const liveBend=maxCurveControlOffset/unit;
         const cachedBend=this.usedViewCache?liveBend*this.camera.scale/this.viewSnapshot.scale:liveBend;
-        for(let i=0;i<d.edgeCount;i++){
-          const edge=d.edges[i],a=d.nodeIndex.get(edge.subject_id)*2,b=d.nodeIndex.get(edge.object_id)*2;
+        for(let i=0;i<visible.length;i++){
+          const edge=visible[i],a=d.nodeIndex.get(edge.subject_id)*2,b=d.nodeIndex.get(edge.object_id)*2;
           const ax=positions[a],ay=positions[a+1],dx=positions[b]-ax,dy=positions[b+1]-ay,length=dx*dx+dy*dy;
           const x=wx-ax,y=wy-ay;
           let dist;
@@ -1103,7 +1316,9 @@
           }
           if(dist<nearest){nearest=dist;record=edge;this.selectedEdge=i;}
         }
+        if(record&&visible!==d.edges)this.selectedEdge=d.edges.indexOf(record);
       }
+      if(!record)this.regionSelection=null;
       this.lastPickMs=performance.now()-started;this.requestDraw();if(record)this.onSelect(record);return record;
     }
     locate(id){const i=this.displayDataset.nodeIndex.get(id);if(i===undefined)return false;const positions=this.renderPositions||this.displayDataset.positions;this.selected=i;this.selectedEdge=-1;this.camera.x=positions[i*2];this.camera.y=positions[i*2+1];this.camera.scale=Math.max(8,this.camera.scale);this.requestDraw();this.onSelect(this.displayDataset.records[i]);return true;}

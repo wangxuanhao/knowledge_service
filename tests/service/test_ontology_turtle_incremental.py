@@ -34,7 +34,8 @@ def graph(ttl):
 
 def compiler(records=()):
     service = DraftCommandMixin()
-    service.repository = SimpleNamespace(current_records=Mock(return_value=list(records)),
+    service.repository = SimpleNamespace(ontology_impact_records=Mock(return_value=list(records)),
+                                         current_records=Mock(return_value=list(records)),
                                          unit_of_work=nullcontext)
     service._authoritative_evidence = Mock(return_value=[{'source': 'review-evidence'}])
     return service
@@ -63,7 +64,8 @@ ex:Z a owl:Class ; ex:reference ex:Y ; rdfs:subClassOf ex:Y .'''
     service = compiler(records)
     command = {'action': 'diff_turtle', 'edited_turtle': edited, 'reason': 'review', 'confidence': .99}
     actual = service._compile_command('p', DRAFT, command, caller)
-    service.repository.current_records.assert_called_once_with('p')
+    service.repository.ontology_impact_records.assert_called_once()
+    service.repository.current_records.assert_not_called()
     # The control follows precisely the old per-atom Turtle round trip.
     reference = service._rebuild_operations('p', DRAFT, rdf_ops.canonical_turtle_diff(
         caller.graph.serialize(format='turtle'), edited, published=False), caller,
@@ -159,7 +161,8 @@ def test_named_diff_does_not_round_trip_or_validate_whole_graph_per_atom(monkeyp
         result = service._compile_command('p', DRAFT, {'action': 'diff_turtle',
             'edited_turtle': edited}, Ontology(''))
         assert len(result) == 2 * size
-        service.repository.current_records.assert_called_once_with('p')
+        service.repository.ontology_impact_records.assert_called_once()
+        service.repository.current_records.assert_not_called()
         observations.append(calls.copy())
     assert observations[0] == observations[1]
     assert observations[1]['serialize'] < 10 and observations[1]['validate'] < 10

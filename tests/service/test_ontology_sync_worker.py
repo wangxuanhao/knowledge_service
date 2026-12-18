@@ -167,3 +167,22 @@ def test_worker_return_without_reaching_projection_watermark_cannot_complete(tmp
             assert result['status']=='retry_wait' and result['attempts']==0
     assert not repo.projection_ready(project, 'milvus', SCHEMA)
     assert not worker.reconcile(project)['ready']
+
+
+def test_ontology_signature_reads_only_version_pairs(tmp_path, monkeypatch):
+    repo, service, project = system(tmp_path)
+    repo.put_record(project, {'id': 'doc', 'kind': 'document', 'text': '跳过资料'})
+    repo.put_record(project, {'id': 'chunk', 'kind': 'chunk', 'text': '旧版'})
+    repo.put_record(project, {'id': 'chunk', 'kind': 'chunk', 'text': '新版'})
+    repo.put_record(project, {'id': 'dead', 'kind': 'chunk', 'text': '删除',
+                              'metadata': {'_deleted': True}})
+    expected = [row for row in repo.current_records(project, kinds=('entity','relation','attribute','chunk'))
+                if not row.get('metadata', {}).get('_deleted')]
+    assert [row['id'] for row in expected] == ['chunk']
+    def unexpected(*args, **kwargs):
+        raise AssertionError('index comparison should not decode all project payloads')
+    monkeypatch.setattr(Repository, 'current_records', unexpected)
+    with repo.independent_read_view() as reader:
+        actual = OntologySync._index_records(reader, project)
+    assert OntologySync._signature(actual) == OntologySync._signature(expected)
+    assert all(set(row.keys()) == {'id', 'version_id'} for row in actual)

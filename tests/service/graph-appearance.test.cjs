@@ -17,10 +17,9 @@ function appearance(){
 test('both renderers share readable small-graph node and relation treatment',()=>{
   const {subject}=appearance();
   assert.equal(subject.tokens.nodeOpacity,1);
-  assert.equal(subject.tokens.edgeOpacity,.55);
-  assert.equal(subject.tokens.edgeWidth,1.2);
-  assert.deepEqual(Array.from(subject.tokens.edgeArrowSize),[5,8]);
-  assert.equal(subject.tokens.selectedEdgeWidth,2);
+  assert.ok(subject.tokens.edgeWidth>=1.6);
+  assert.ok(subject.tokens.edgeArrowSize[0]>=6&&subject.tokens.edgeArrowSize[1]>=9);
+  assert.ok(subject.tokens.selectedEdgeWidth>=subject.tokens.edgeWidth+1);
 });
 
 test('canonical entity types retain the same color with translated names and partial/full records',()=>{
@@ -42,6 +41,10 @@ test('focused content and blue focus strokes remain legible on a white constella
   assert.ok(contrast('#18181b')>=7,'the hover card and focused name require high contrast');
   assert.ok(contrast(subject.tokens.text)>=4.5,'ordinary entity names remain legible against the canvas');
   assert.ok(contrast(subject.tokens.selected)>=3,'focus rings and selected relationships must be visible');
+  const {edge,edgeOpacity,background}=subject.tokens;
+  const composite=[1,3,5].map(i=>Math.round(parseInt(edge.slice(i,i+2),16)*edgeOpacity+
+    parseInt(background.slice(i,i+2),16)*(1-edgeOpacity)).toString(16).padStart(2,'0')).join('');
+  assert.ok(contrast('#'+composite)>=3,'ordinary lines need 3:1 contrast after blending');
 });
 
 test('only bounded small graphs add degree-based node hierarchy',()=>{

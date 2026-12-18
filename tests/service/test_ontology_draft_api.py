@@ -111,16 +111,34 @@ def test_canvas_read_excludes_audit_payload_and_keeps_structure_and_revision(wor
     assert len(response.content) < len(client.get(path).content) / 5
 
 
-def test_compact_discovery_overview_keeps_counts_without_draft_snapshots(workbench):
+def test_compact_discovery_overview_keeps_counts_without_draft_snapshots(workbench, monkeypatch):
     client, project_id, ontology = workbench
     full = client.get(f'/api/projects/{project_id}/ontology-discovery').json()
+    from knowledge_service.repository.page_reads import PageReads
+    import psycopg
+    cursors = []
+    original = psycopg.Connection.cursor
+
+    def track_cursor(connection, *args, **kwargs):
+        cursor = original(connection, *args, **kwargs)
+        if kwargs.get('name', '').startswith('discovery_directory_'):
+            cursors.append(cursor)
+        return cursor
+
+    monkeypatch.setattr(psycopg.Connection, 'cursor', track_cursor)
+
+    def no_payloads(*args, **kwargs):
+        raise AssertionError('overview fetched full evidence')
+    monkeypatch.setattr(PageReads, 'discovery_inputs', no_payloads)
     response = client.get(f'/api/projects/{project_id}/ontology-discovery', params={'compact': True})
     assert response.status_code == 200, response.text
     compact = response.json()
-    for key in ('published', 'candidate_count', 'candidate_status_counts', 'latest_run',
+    for key in ('published', 'candidate_count', 'candidate_status_counts', 'latest_run', 'term_group_counts',
                 'unpublished_candidate_count'):
         assert compact[key] == full[key]
     assert 'drafts' not in compact
+    assert len(cursors) == 1 and cursors[0].closed
+    assert 0 < cursors[0].itersize <= 10000
 
 
 def test_parent_discovery_can_repeat_without_duplicate_or_cyclic_edges(workbench, monkeypatch):

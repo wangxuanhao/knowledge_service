@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const source=name=>fs.readFileSync(path.join(__dirname,'../../knowledge_service/web',name),'utf8');
+const pendingDirectory='/p/ontology-drafts?status=pending';
 const settle=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((done,fail)=>{resolve=done;reject=fail;});return {promise,resolve,reject};};
 function element(tag='div'){
@@ -27,7 +28,7 @@ function modelFixture(read){
     endpoint:suffix=>'/'+context.current+suffix,
     api:async(url,body,method='GET')=>{calls.push(url);return read?.(url,body,method)??
       (url.endsWith('/ontology')?{id:'release',summary:{classes:[],relations:[],attributes:[]}}:
-        url.endsWith('/ontology-drafts')?{items:[{id:'selected',status:'pending',revision:1}]}:
+        url===pendingDirectory?{items:[{id:'selected',status:'pending',revision:1}]}:
         url.includes('/ontology-drafts/selected?')?{id:'selected',status:'pending',revision:1,ontology:{classes:[]}}:{});},
     document:{getElementById:id=>id==='project'?project:null,querySelector:()=>null,
       addEventListener(name,handler){events[name]=handler;}}};
@@ -38,13 +39,13 @@ function modelFixture(read){
 test('model refresh reads the draft directory exactly once even with a selected draft',async()=>{
   const f=modelFixture();f.model.S.draft={id:'selected',status:'pending',revision:1};
   await f.model.refresh();
-  assert.equal(f.calls.filter(url=>url.endsWith('/ontology-drafts')).length,1);
+  assert.deepEqual(f.calls.filter(url=>/^\/p\/ontology-drafts(?:\?|$)/.test(url)),[pendingDirectory]);
   assert.equal(f.model.S.draftChoices[0].id,'selected');
 });
 
 test('a superseded directory failure cannot replace a newer refresh and explicit refresh retries',async()=>{
   const old=deferred();let reads=0;
-  const f=modelFixture(url=>{if(url.endsWith('/ontology-drafts'))return ++reads===1?old.promise:{items:[]};});
+  const f=modelFixture(url=>{if(url===pendingDirectory)return ++reads===1?old.promise:{items:[]};});
   const first=f.model.refresh();await settle();const second=f.model.refresh();await second;
   old.reject(Error('obsolete failure'));await first;
   assert.equal(f.model.S.draftLoadError,null);

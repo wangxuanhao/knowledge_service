@@ -3,6 +3,29 @@ from scripts.history_joint import choose_definitions, joint_ids, used_definition
 
 
 class JointTests(unittest.TestCase):
+    def test_open_vocabulary_never_turns_example_roles_into_constraints(self):
+        from types import SimpleNamespace
+        from scripts.history_joint import vocabulary
+        from knowledge_service.services.ontology import Ontology
+        from rdflib import RDF, OWL, RDFS
+        class CheckedOntology(Ontology):
+            def resolve(self, name, allowed=None):
+                calls.append((name, len(self.graph)))
+                return super().resolve(name, allowed)
+        calls = []
+        pub = SimpleNamespace(Ontology=CheckedOntology, generated_term_iri=lambda p,n:'urn:r:'+n,
+                              additive_review_ontology=lambda a,b:True)
+        ttl = '@prefix owl: <http://www.w3.org/2002/07/owl#> . <urn:test:A> a owl:Class . <urn:test:B> a owl:Class .'
+        turtle, batch = vocabulary(pub, 'p', {'turtle':ttl},
+                                   {str(i):('A','B','说明') for i in range(5)}, 'note')
+        self.assertEqual(sorted(calls), [('A',2), ('B',2)])
+        graph = Ontology(turtle).graph
+        self.assertEqual(len(list(graph.subjects(RDF.type, OWL.ObjectProperty))), 5)
+        self.assertFalse(list(graph.triples((None, RDFS.domain, None))))
+        self.assertFalse(list(graph.triples((None, RDFS.range, None))))
+        self.assertEqual(len(batch['commands']), 15)
+        self.assertEqual({c['action'] for c in batch['commands']}, {'create_term','add_annotation'})
+
     def test_turtle_impact_queries_only_changed_terms_and_keeps_linked_records(self):
         from knowledge_service.services.ontology_drafts_commands import _TurtleRecordImpacts
         from unittest.mock import Mock
@@ -27,6 +50,9 @@ class JointTests(unittest.TestCase):
         owned = {str(i) for i in range(101)}
         self.assertEqual(len(additive_commands(command,owned)),101)
         for other in (dict(action="add_domain", target_iri="external"),
+                      dict(action="add_domain",target_iri="1"),
+                      dict(action="add_range",target_iri="1"),
+                      dict(action="add_annotation",target_iri="1",predicate="http://www.w3.org/2000/01/rdf-schema#domain"),
                       dict(action="retire_term",target_iri="1"),
                       dict(action="create_term",kind="class",target_iri="1")):
             with self.assertRaises(ValueError):
@@ -96,3 +122,15 @@ class JointTests(unittest.TestCase):
         confirm_joint(edges,dict(edges),1000)
         with self.assertRaises(ValueError):
             confirm_joint(edges,dict(edges,new=["1000","o","s","new-type"]),1000)
+
+
+    def test_cosmetic_final_stop_does_not_hold_every_fact_for_one_definition(self):
+        first = dict(self.row, name='要求上传标识', left='监管机构', right='商品',
+                     definition='监管机构要求特定商品上传标识')
+        other = dict(first,definition=first['definition']+'。')
+        defs, selected = choose_definitions({'a':first,'b':other},set())
+        self.assertEqual(len(defs),1)
+        self.assertEqual(set(selected),{'a','b'})
+        for conflict in (dict(first,definition='监管机构允许特定商品上传标识。'),
+                         dict(first,left='平台'),dict(first,definition=first['definition']+'？')):
+            self.assertEqual(choose_definitions({'a':first,'b':conflict},set()),({},{}))

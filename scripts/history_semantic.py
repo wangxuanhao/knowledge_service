@@ -10,6 +10,36 @@ MINIMUM_NEW_EDGES = 500
 REVIEW_WORKERS = 16
 
 
+def only_relation_constraints_removed(previous, current):
+    """Permit inference reuse only after an exact, removal-only RDF comparison."""
+    from rdflib import RDF, RDFS, OWL
+    if len(previous) <= len(current) or any(t not in previous for t in current):
+        return False
+    return all(pred in (RDFS.domain, RDFS.range) and
+               (term, RDF.type, OWL.ObjectProperty) in current
+               for term, pred, value in previous if (term, pred, value) not in current)
+
+
+class ReviewPins:
+    """Rebuild both request hashes from the same live source, choices and prompts."""
+    def __init__(self, digest, project, release, parent, inputs):
+        self.digest = digest
+        def key(version):
+            return digest(["direct-evidence-v2", project, version, *inputs])
+        self.current = key(release)
+        self.parent = key(parent) if parent else None
+
+    def advance(self, step, prompt, options):
+        self.current = self.digest([step, self.current, prompt, options])
+        if self.parent:
+            self.parent = self.digest([step, self.parent, prompt, options])
+
+    def inherit(self, read_receipt):
+        if self.parent and not read_receipt(self.current) and read_receipt(self.parent):
+            return self.parent
+        return None
+
+
 def same_review_profile(baseline, current):
     """A capacity edit alone must not invalidate semantic review receipts."""
     def identity(row):
@@ -141,6 +171,23 @@ def check_release(intent, project, release, proposed):
         raise ValueError("发布授权与本轮历史清单不一致")
 
 
+def bounded_scope_plan(keys, prepare):
+    """Shrink a read-only preflight only on a confirmed context overflow."""
+    size = len(keys)
+    for attempt in range(7):
+        try:
+            return prepare(keys[:size])
+        except ValueError as exc:
+            if not str(exc).startswith('适用范围校验需要'):
+                raise
+            if size <= MINIMUM_NEW_EDGES:
+                return None
+            size = max(MINIMUM_NEW_EDGES, size * 9 // 10 if attempt < 3 else size // 2)
+            if attempt == 5:
+                size = MINIMUM_NEW_EDGES
+    return None
+
+
 def isolate_failed(keys, prepare):
     """Read-only probes only. The final combined plan must pass all checks again."""
     try:
@@ -268,6 +315,36 @@ def ranked_choices(case, terms, roles, limit=6):
             for j, k in enumerate(ranked)}
 
 
+REUSE_PROMPT = REVIEW_PROMPT + """
+优先比较已发布关系的动作、两端角色、方向和约束强度。原文换了平台名、具体商品、数额、日期或渠道，但已有定义完整覆盖该动作时，选 reuse，把具体限定留在原文和 conditions。禁止因词面相似合并“可参与”和“已参与”、“全部”和“指定”、“设置”和“调整”。确需新增时，名称只写可重复使用的动作和必要区别，不把整句规则、具体对象或场景写成类别名。"""
+
+
+def evidence_choices(case, previous, terms, roles, aliases, candidates, limit=6):
+    """Surface published aliases and verbatim predicates for model review only."""
+    hits = []
+    for iri in candidates:
+        label, definition = terms[iri]
+        left, right = roles.get(iri, ((), ()))
+        if (not definition or (left and case["subject_type"] not in left)
+                or (right and case["object_type"] not in right) or wrong_role(case, label)):
+            continue
+        names = (label, *aliases.get(iri, ()))
+        exact = case["original"] in names
+        quoted = max((len(n) for n in names if len(n) >= 2 and n in case["quote"]), default=0)
+        if exact or quoted:
+            hits.append((exact, quoted, iri))
+    if not hits:
+        return previous
+    # Keep most of the original ranked options and the prior recommendation.
+    ids = [iri for _, _, iri in sorted(hits, reverse=True)[:2]]
+    old = [row["iri"] for row in previous.values()]
+    ids = list(dict.fromkeys(ids + old))[:limit]
+    if case.get("initial") in old and case["initial"] not in ids:
+        ids[-1] = case["initial"]
+    return {chr(65+j): dict(iri=iri, label=terms[iri][0], definition=terms[iri][1])
+            for j, iri in enumerate(ids)}
+
+
 def classify(case, item):
     def hold(reason):
         return dict(action="hold", reason=reason)
@@ -362,6 +439,15 @@ def bundle(cases, results):
     ]
 
 
+@contextmanager
+def preflight_snapshot(repository):
+    # A large plan can spend minutes in Python matching entities between SQL
+    # reads. Limit the change to this read-only transaction, never the pool.
+    with repository.read_snapshot(disable_jit=True):
+        repository._db.execute("SET LOCAL idle_in_transaction_session_timeout='15min'")
+        yield
+
+
 def retry_transient(task, sleep, paused):
     """The task always starts with durable state reconciliation, including after lost commits."""
     import psycopg
@@ -372,7 +458,8 @@ def retry_transient(task, sleep, paused):
             return None
         try:
             return task()
-        except (TimeoutError, psycopg.OperationalError, FormalWriteConflict) as exc:
+        except (TimeoutError, psycopg.OperationalError, psycopg.errors.IdleInTransactionSessionTimeout,
+                FormalWriteConflict) as exc:
             if delay is None:
                 raise
             print("retry from checkpoint", type(exc).__name__, delay, flush=True)

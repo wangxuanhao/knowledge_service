@@ -19,10 +19,40 @@ function addTypes(dataset, groups) {
   }))));
 }
 
+test('overview combines reciprocal region links, skips internal edges and updates after appends',()=>{
+  const {GraphDataset,Layout}=load(),d=new GraphDataset();
+  addTypes(d,[['A',2],['B',1]]);
+  const layout=new Layout(d,{width:1000,height:480});
+  d.addEdges([{id:'aa',subject_id:'A-0',object_id:'A-1'},{id:'ab',subject_id:'A-0',object_id:'B-0'}]);
+  const links=layout.connections(d);
+  assert.equal(links.length,1);assert.equal(links[0].count,1);
+  d.addEdges([{id:'ba',subject_id:'B-0',object_id:'A-1'}]);
+  assert.equal(layout.connections(d)[0].count,2);
+  assert.equal(layout.connections(d)[0].count,2);
+});
+
 function geometry(area) {
   const {x, y, rx, ry} = area;
   return {x, y, rx, ry};
 }
+
+test('thousands of late types share one directory and can be searched without losing their exact IDs',()=>{
+  const {Layout,GraphDataset}=load(),source=new GraphDataset();
+  addTypes(source,Array.from({length:8},(_,i)=>['Main'+i,10-i]));
+  const layout=new Layout(source,{width:1600,height:500});
+  addTypes(source,Array.from({length:2500},(_,i)=>['Later'+i,1]));
+  assert.equal(layout.areas().length,9);
+  assert.equal(new Set(layout.areas().map(a=>a.y)).size,3);
+  assert.equal(layout.areas()[0].x,0);assert.equal(layout.areas()[0].y,0);
+  const label=t=>t==='Later2499'?'特别分类':t;
+  const page=layout.directory({label,more:true,page:1,size:12});
+  assert.equal(page.total,2500);assert.equal(page.items.length,12);
+  assert.ok(page.items.every(row=>!layout.main.has(row.type)));
+  assert.equal(layout.directory({label,query:'特别'}).items[0].type,'Later2499');
+  assert.equal(layout.directory({label,query:'later2499'}).items[0].count,1);
+  assert.equal(layout.directory({label,query:'不存在'}).total,0);
+  assert.equal(layout.directory({label}).total,2508);
+});
 
 function contains(area, x, y) {
   return Math.hypot((x - area.x) / area.rx, (y - area.y) / area.ry) <= 1;

@@ -116,7 +116,7 @@ def run():
         page.evaluate('()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
         page.screenshot(path=str(OUT/'full-exploration.png'))
         page.locator('.full-graph-options > summary').click();page.uncheck('[data-fg="labels"]')
-        page.locator('.full-graph-options > summary').click()
+        page.locator('#full-graph-settings-drawer').press('Escape')
         page.wait_for_function('''()=>{const r=FullGraphView.renderer,i=r.displayDataset.nodeIndex.get('a'),p=r.renderPositions||r.displayDataset.positions;
           const [x,y]=r.camera.worldToScreen(p[i*2],p[i*2+1],r.width,r.height);
           return r.labelContext.getImageData(Math.floor(x*r.dpr),Math.floor(y*r.dpr),1,1).data[3]>0;}''')

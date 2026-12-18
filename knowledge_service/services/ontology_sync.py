@@ -63,8 +63,8 @@ class OntologySync:
 
     @staticmethod
     def _index_records(reader, project_id):
-        records = reader.current_records(project_id, kinds=('entity', 'relation', 'attribute', 'chunk'))
-        return [record for record in records if not record.get('metadata', {}).get('_deleted')]
+        from ..repository.projection_authority import ProjectionAuthorityReads
+        return ProjectionAuthorityReads(reader).ontology_index_versions(project_id)
 
     def _sync_claimed(self, task):
         started = perf_counter()

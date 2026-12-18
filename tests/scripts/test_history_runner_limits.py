@@ -3,6 +3,91 @@ from scripts import history_semantic as sem
 
 
 class RunnerLimits(unittest.TestCase):
+    def test_review_preflight_uses_a_transaction_local_deadline(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        calls = []
+        @contextmanager
+        def snapshot(*, disable_jit):
+            calls.append(('begin', disable_jit))
+            try:
+                yield
+            finally:
+                calls.append('end')
+        repo = SimpleNamespace(read_snapshot=snapshot, _db=SimpleNamespace(execute=calls.append))
+        with sem.preflight_snapshot(repo):
+            calls.append('check')
+        self.assertEqual(calls, [('begin', True),
+            "SET LOCAL idle_in_transaction_session_timeout='15min'", 'check', 'end'])
+
+    def test_idle_disconnect_restarts_from_checkpoint_without_ignoring_other_errors(self):
+        import psycopg
+        calls = []
+        def job():
+            calls.append('run')
+            if len(calls) == 1:
+                raise psycopg.errors.IdleInTransactionSessionTimeout('idle')
+            return 'ok'
+        self.assertEqual(sem.retry_transient(job, calls.append, lambda: False), 'ok')
+        self.assertEqual(calls, ['run', 5, 'run'])
+        with self.assertRaises(psycopg.errors.InFailedSqlTransaction):
+            sem.retry_transient(lambda: (_ for _ in ()).throw(
+                psycopg.errors.InFailedSqlTransaction('bad query')), calls.append, lambda: False)
+
+    def test_only_object_property_constraint_removal_can_share_model_inputs(self):
+        from rdflib import Graph, RDF, RDFS, OWL, URIRef, Literal
+        rel, cls = URIRef('urn:rel'), URIRef('urn:type')
+        original = Graph()
+        original.add((rel, RDF.type, OWL.ObjectProperty))
+        original.add((rel, RDFS.domain, cls))
+        current = Graph()
+        current.add((rel, RDF.type, OWL.ObjectProperty))
+        self.assertTrue(sem.only_relation_constraints_removed(original, current))
+        self.assertFalse(sem.only_relation_constraints_removed(current, original))
+        self.assertFalse(sem.only_relation_constraints_removed(current, current))
+        original.add((cls, RDFS.range, cls))
+        self.assertFalse(sem.only_relation_constraints_removed(original, current))
+        original.remove((cls, RDFS.range, cls))
+        current.add((rel, RDFS.label, Literal('different')))
+        self.assertFalse(sem.only_relation_constraints_removed(original, current))
+
+    def test_constraint_review_pins_preserve_hash_and_require_identical_inputs(self):
+        import hashlib, json
+        def digest(x):
+            return hashlib.sha256(json.dumps(x,sort_keys=True).encode()).hexdigest()
+        def pins(old, quote='quote', choices='choices', prompt='prompt'):
+            keys = sem.ReviewPins(digest, 'p', 'v35', old, ['model', quote])
+            keys.advance('predicate-reuse-v4', prompt, choices)
+            return keys
+        a = pins('v34')
+        self.assertEqual(a.current, digest(['predicate-reuse-v4',
+            digest(['direct-evidence-v2', 'p', 'v35', 'model', 'quote']), 'prompt', 'choices']))
+        self.assertEqual(a.parent, digest(['predicate-reuse-v4',
+            digest(['direct-evidence-v2', 'p', 'v34', 'model', 'quote']), 'prompt', 'choices']))
+        self.assertIsNone(pins(None).parent)
+        for changed in (pins('v34','other'),pins('v34',choices='other'),pins('v34',prompt='other')):
+            self.assertNotEqual(a.parent, changed.parent)
+        self.assertIsNone(a.inherit({a.current: {'action':'hold'}, a.parent: {'action':'new'}}.get))
+        self.assertIsNone(a.inherit({}.get))
+        self.assertEqual(a.inherit({a.parent:{'action':'new'}}.get), a.parent)
+
+    def test_scope_overflow_uses_largest_verified_subset_without_changing_threshold(self):
+        attempts = []
+        def plan(ids):
+            attempts.append(len(ids))
+            if len(ids) > 518:
+                raise ValueError('适用范围校验需要16560个上下文')
+            return list(ids)
+        keys = list(range(620))
+        result = sem.bounded_scope_plan(keys, plan)
+        self.assertTrue(500 <= len(result) <= 518)
+        self.assertEqual(result, keys[:len(result)])
+        self.assertLessEqual(len(attempts), 7)
+        with self.assertRaisesRegex(ValueError, 'identity_changed'):
+            sem.bounded_scope_plan(keys, lambda ids: (_ for _ in ()).throw(ValueError('identity_changed')))
+        self.assertIsNone(sem.bounded_scope_plan(keys, lambda ids: (_ for _ in ()).throw(
+            ValueError('适用范围校验需要16560个上下文'))))
+
     def test_history_workers_use_sixteen_within_profile_capacity(self):
         self.assertEqual(sem.REVIEW_WORKERS,16)
         self.assertEqual(len(sem.request_groups(list(range(64)),16,16)),16)

@@ -65,7 +65,11 @@ def choose_definitions(rows, existing):
         key = normalized(name)
         if not key or key in blocked:
             continue
-        groups[key][name, row["left"], row["right"], reviewed_description(row)].append(cid)
+        # A terminal Chinese full stop is editorial. Keep role, modality,
+        # internal punctuation and all other wording as conflict signals.
+        description = reviewed_description(row).removesuffix("。").rstrip()
+        if description:
+            groups[key][name, row["left"], row["right"], description].append(cid)
     definitions, selected = {}, {}
     names = blocked | set(groups)
     for key, variants in groups.items():
@@ -90,21 +94,29 @@ def confirm_joint(expected, actual, minimum):
 
 
 def additive_commands(command, owned):
+    from rdflib import RDFS
     commands = command["commands"]
     created = [c["target_iri"] for c in commands if c["action"] == "create_term"]
     if (not owned or set(created) != owned or len(created) != len(owned)
             or any(c["target_iri"] not in owned or
-                   c["action"] not in {"create_term","add_domain","add_range","add_annotation"}
+                   c["action"] not in {"create_term","add_annotation"}
+                   or (c["action"] == "add_annotation" and
+                       c.get("predicate") not in {str(RDFS.label), str(RDFS.comment)})
                    or (c["action"] == "create_term" and c.get("kind") != "relation") for c in commands)):
-        raise ValueError("联合发布仅允许为本批新关系添加名称、定义和两端类型")
+        raise ValueError("联合发布仅允许创建本批关系类型并添加名称和说明")
     return [dict(c, reason=command["reason"]) for c in commands]
 
 
 def vocabulary(pub, project, base, definitions, note):
     from rdflib import Literal, OWL, RDF, RDFS, URIRef
     o = pub.Ontology(base["turtle"])
+    # Endpoint types verify these examples only. Never promote their classes
+    # into global rdfs:domain or rdfs:range restrictions.
+    for label in sorted({label for left, right, _ in definitions.values() for label in (left, right)}):
+        if o.resolve(label, o.classes) not in o.classes:
+            raise ValueError("新增关系的实体类型尚未发布")
     commands = []
-    for name, (left, right, description) in sorted(definitions.items()):
+    for name, (_, _, description) in sorted(definitions.items()):
         iri = pub.generated_term_iri(project, name)
         node = URIRef(iri)
         if any(o.graph.triples((node, None, None))):
@@ -115,12 +127,6 @@ def vocabulary(pub, project, base, definitions, note):
             o.graph.add((node, pred, Literal(value, lang="zh")))
             commands.append(dict(action="add_annotation", target_iri=iri,
                                  predicate=str(pred), value=value, language="zh"))
-        for action, pred, label in (("add_domain", RDFS.domain, left), ("add_range", RDFS.range, right)):
-            kind = o.resolve(label, o.classes)
-            if kind not in o.classes:
-                raise ValueError("新增关系的实体类型尚未发布")
-            o.graph.add((node, pred, kind))
-            commands.append(dict(action=action, target_iri=iri, value=str(kind)))
     turtle = o.graph.serialize(format="turtle")
     if not pub.additive_review_ontology(base["turtle"], turtle):
         raise ValueError("本体变更超出新增关系的范围")

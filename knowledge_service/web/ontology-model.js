@@ -58,6 +58,7 @@
     publication: null,
     candidates: [],           // 待收下候选（画布上的虚线节点）
     discovery: null,          // GET /ontology-discovery：开放发现候选（published、待纳入候选数等）
+    discoveryLoading: false,
     error: null,
     loading: false,
   };
@@ -210,7 +211,7 @@
       try{
         const [published,directory,discovery]=await Promise.all([
           publishedRequest??api(base+'/ontology',undefined,'GET'),
-          api(base+'/ontology-drafts',undefined,'GET'),
+          api(base+'/ontology-drafts?status=pending',undefined,'GET'),
           api(base+'/ontology-discovery?compact=true',undefined,'GET'),
         ]);
         if(!isCurrent())return;
@@ -246,20 +247,25 @@
     S.stageAvailability = null; S.readiness = null;
     render();
     // ① 已发布本体（失败也不致命：有草案时照样能画）
-    let [published, discovery, directory] = await Promise.all([
+    S.discovery = null;
+    S.discoveryLoading = true;
+    const overview = loadDiscovery().then(discovery => {
+      if (!stillCurrent()) return;
+      S.discovery = discovery;
+      S.discoveryLoading = false;
+      if (!S.loading) renderCandidateTasks();
+    });
+    let [published, directory] = await Promise.all([
       api(endpoint('/ontology'), undefined, 'GET').catch(() => null),
-      loadDiscovery(),
-      api(endpoint('/ontology-drafts'), undefined, 'GET')
+      api(endpoint('/ontology-drafts?status=pending'), undefined, 'GET')
         .then(list => ({items:list.items || []})).catch(() => ({error:true})),
     ]);
+    if (!published && !S.draft && !directory.items?.length) await overview;
     if (!stillCurrent()) return S;
     if (directory.error) S.draftLoadError='工作草案列表读取失败，请重试后再保存。';
     else { S.draftChoices=directory.items.filter(d=>OPEN_STATES.includes(d.status)); S.draftLoadError=null; }
     S.ontologyId = published ? (published.id || null) : S.ontologyId;
     S.ontologyVersion = published ? (published.version ?? null) : null;
-    // 读开放发现概览（是否已发布本体、待纳入候选数）。它是\"没发布本体时画布该画什么\"的唯一依据，
-    // 所以先于草案选择读出来；读不到就置空，绝不因发现信息缺失挡住正常本体展示。
-    S.discovery = discovery;
 
     // ①' 只读预览历史版本：优先于草案展示（用户刚点了「查看这一版」），
     //     但**不销毁**草稿状态 —— 横幅会说明"改动没丢，点这里回去"。
@@ -333,7 +339,8 @@
   // 不能把\"接口失败\"和\"空项目\"混成一句。
   async function loadDiscovery() {
     try {
-      return await api(endpoint('/ontology-discovery'), undefined, 'GET');
+      return await api(endpoint('/ontology-discovery?compact=true'), undefined, 'GET',
+        {timeoutMs:180000,message:'候选统计读取超时'});
     } catch (e) {
       return null;
     }
@@ -988,7 +995,11 @@
     const candidateId=S.summary?'om-generate-draft-inline':'om-generate-draft';
     const candidateControl=S.summary?'id="om-generate-draft-inline"':'id="om-generate-draft"';
     let candidates;
-    if(!d)candidates='<p class="om-task-error">候选待办读取失败，数量暂不可用。</p><button type="button" id="om-retry-candidate-tasks" class="om-btn">重新读取待办</button>';
+    if(!d){
+      const disabled=S.preview?'disabled':'';
+      candidates=(S.discoveryLoading?'<p role="status">正在统计候选数量…</p>':'<p class="om-task-error">候选待办读取失败，数量暂不可用。</p><button type="button" id="om-retry-candidate-tasks" class="om-btn">重新读取待办</button>')
+        + `<button type="button" id="om-candidate-term-groups" class="om-btn" ${disabled}>按术语查重</button><button type="button" ${candidateControl} class="om-btn" ${disabled}>按资料处理</button>`;
+    }
     else if(pending===0)candidates=`<p>暂无待核对候选${d.published===false?' · 尚未发布本体':''}</p>`;
     else {
       const groups=d.term_group_counts;
@@ -1074,7 +1085,7 @@
     if (proj) proj.addEventListener('change', () => {
       ++refreshEpoch; ++gateEpoch; ++projectEpoch;
       S.discoveringParents = false;
-      S.discovery = null; S.loading = false; S.gatesLoading = false;
+      S.discovery = null; S.discoveryLoading = false; S.loading = false; S.gatesLoading = false;
       S.publication=null;
       S.summary = null; S.ontologyId = null; S.ontologyVersion = null;
       S.graph = null; S.selected = null; S.draft = null;

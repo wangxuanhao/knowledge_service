@@ -599,15 +599,16 @@ class Ontology:
         return any(isinstance(term, URIRef) and term.startswith(namespace)
                    for _, predicate, value in self.graph for term in (predicate, value))
 
-    def _proves_shape_free_timeline(self, rows, reference_ids, enforce_relationship_constraints):
+    def _proves_shape_free_timeline(self, rows, reference_ids, enforce_relationship_constraints, instants):
         from ..domain.applicability import DIMENSIONS, normalize_applicability
-        from ..domain.validation_scope import MAX_SCOPE_CONTEXTS
+        from ..domain.validation_scope import MAX_SCOPE_CONTEXTS, check_timeline_budget
 
         by_id = {row['id']: row for row in rows}
         if (len(by_id) != len(rows) or self._has_shacl_terms()
                 or any(row['kind'] not in {'entity', 'relation', 'attribute'} for row in rows)):
             return False
         choices = {dimension: set() for dimension in DIMENSIONS}
+        scopes = {}
         for row in rows:
             if row['kind'] != 'entity':
                 keys = ('subject_id', 'object_id') if row['kind'] == 'relation' else ('subject_id',)
@@ -627,17 +628,24 @@ class Ontology:
                 scope = normalize_applicability((row.get('metadata') or {}).get('applicability'))
             except ValueError:
                 return False
+            scopes[row['id']] = scope
             for dimension in DIMENSIONS:
                 choices[dimension].update(scope[dimension]['values'])
-        if prod(max(1, len(values)) for values in choices.values()) > MAX_SCOPE_CONTEXTS:
-            return False
         # Without SHACL, every check is local to a row and its endpoints. Each
         # context includes the endpoints of its facts, so the passing superset
         # proves all temporal and applicability subsets without materializing them.
-        return self.validate(rows, shacl=False,
-                             enforce_relationship_constraints=enforce_relationship_constraints)['conforms']
+        if not self.validate(rows, shacl=False,
+                             enforce_relationship_constraints=enforce_relationship_constraints)['conforms']:
+            return False
+        # A full historical snapshot cannot be split into smaller submissions.
+        # After a successful local proof there is no scope product to expand.
+        # The fallback enumerator still enforces its normal hard limit.
+        if instants is not None and prod(max(1, len(values)) for values in choices.values()) > MAX_SCOPE_CONTEXTS:
+            check_timeline_budget(rows, scopes, reference_ids, instants)
+        return True
 
-    def validate_timeline(self, records, enforce_relationship_constraints=True,*,acknowledge_report=None):
+    def validate_timeline(self, records, enforce_relationship_constraints=True,*,acknowledge_report=None,
+                          historical_snapshot=False):
         """SHACL 只看到共存事实，在每个成员变化的区间各校验一次。"""
         from ..core.time import normalize_time, utc_now
         rows = [{**r, 'valid_from': normalize_time(r.get('valid_from')),
@@ -659,7 +667,8 @@ class Ontology:
                         reference_ids.add(row['id'])
                 except UnknownOntologyTerm:
                     pass
-        if self._proves_shape_free_timeline(rows, reference_ids, enforce_relationship_constraints):
+        if self._proves_shape_free_timeline(rows, reference_ids, enforce_relationship_constraints,
+                                            None if historical_snapshot else instants):
             return {'conforms': True, 'errors': [], 'violations': [], 'segments_checked': len(instants)}
         # Other applicability buckets can stay identical at a time boundary.
         # Cache only exact sets of these unchanged local rows that passed validation.
@@ -675,7 +684,8 @@ class Ontology:
                          if row.get('kind') in {'relation', 'attribute'}
                          for key in (('subject_id','object_id') if row['kind']=='relation' else ('subject_id',))}
             active_ids = {row['id'] for row in active}
-            active.extend(row for row in rows if row['id'] in endpoints & reference_ids - active_ids)
+            missing = (endpoints & reference_ids) - active_ids
+            active.extend(row for row in rows if row['id'] in missing)
             from ..domain.validation_scope import validation_contexts
             for contextual,context in validation_contexts(active):
                 membership = frozenset(map(id, contextual)) if len(contextual) <= cache_row_limit else None

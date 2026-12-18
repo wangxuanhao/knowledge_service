@@ -623,17 +623,20 @@ class _TurtleOperationReplay:
         self.ontology = Ontology(turtle)
         self._rebuild = rebuild
         graph = self.ontology.graph
-        self.named = not any(
+        simple = not any(
             isinstance(subject, BNode) or isinstance(value, BNode)
-            or predicate in {OWL.deprecated, OWL.unionOf, DCTERMS.isReplacedBy}
+            or predicate in {OWL.unionOf, DCTERMS.isReplacedBy}
             or str(predicate).startswith(str(SH))
             for subject, predicate, value in graph)
-        if self.named:
+        self.named = simple and not any(graph.triples((None, OWL.deprecated, None)))
+        self._removals_only = simple and not self.named
+        if self.named or self._removals_only:
             try:
                 _apply_operations(self.ontology, [])
             except ValueError:
                 # An invalid starting graph may be repaired by the next atom.
                 self.named = False
+                self._removals_only = False
         self._turtle = turtle
 
     def _locally_checked(self, operation: dict) -> bool:
@@ -661,6 +664,17 @@ class _TurtleOperationReplay:
 
     def apply(self, operation: dict, *, in_place: bool = False) -> None:
         """Advance the prefix. Request-owned graphs may be discarded on failure."""
+        # Removing a single named relation constraint cannot create a dependency
+        # on a retired term. Any other edit returns to the full replay path.
+        if self._removals_only:
+            self._removals_only = (
+                operation.get('action') in {'remove_domain', 'remove_range'}
+                and URIRef(operation['target_iri']) in self.ontology.relations
+                and self._locally_checked(operation))
+            if self._removals_only:
+                _mutate_operations(self.ontology.graph, [operation], verify=True)
+                self._turtle = None
+                return
         if self.named and self._locally_checked(operation):
             _mutate_operations(self.ontology.graph, [operation], verify=True)
             self._turtle = None
@@ -679,7 +693,7 @@ class _TurtleOperationReplay:
         self.named = False
 
     def finish(self) -> None:
-        if self.named:
+        if self.named or self._removals_only:
             _apply_operations(self.ontology, [])
 
 
